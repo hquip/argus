@@ -28,10 +28,36 @@ argus scan path/to/project --format sarif -o argus.sarif --fail-on high   # CI �
 
 ## 能力
 
-- 污点分析（Go、Java、Python、JavaScript/TypeScript）：tree-sitter 解析，跨函数、跨文件追踪 source → sanitizer → sink
+- 污点分析（Go、Java、Python、JavaScript/TypeScript、PHP、C、C++、C#、Rust、Kotlin）：tree-sitter 解析，跨函数、跨文件追踪 source → sanitizer → sink
 - 模式规则、密钥检测（正则 + 熵，结果脱敏）、依赖清单解析与 OSV 漏洞查询
 - 研判状态：待确认 / 确认 / 误报 / 已修复，重新扫描后保留
 - SARIF 2.1.0 导出（误报以 suppressions 表示）
+- 规则中心：浏览、启停内置规则，编写自定义 YAML 规则并在线测试
+
+## 自定义规则
+
+在控制台「规则中心」新建，或调用 `/api/rules`（写请求需带 `X-Argus: 1` 请求头）。规则保存在数据目录的 `rules.json`，对之后的扫描生效。命令行 `argus scan` 只使用内置规则。
+
+```yaml
+id: custom/audit-log-injection   # 必须以 custom/ 开头
+title: 外部输入写入审计日志
+kind: taint                      # pattern（默认）或 taint
+severity: medium                 # critical / high / medium / low
+cwe: CWE-117
+languages: [python]              # go java python javascript php c cpp csharp rust kotlin（pattern 另支持 dockerfile）
+sinks: [audit.write]             # 函数名或点分路径
+sanitizers: [scrub]
+argument: 0                      # 可选，只检查第几个参数
+```
+
+pattern 规则用 `pattern`（逐行正则）和可选的 `pattern-not`。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET / POST | `/api/rules` | 列表 / 新建 `{yaml}` |
+| GET / PUT / DELETE | `/api/rules/{ns}/{name}` | 查看 / 修改 / 删除（内置规则只读） |
+| PUT | `/api/rules/{ns}/{name}/toggle` | `{enabled}` |
+| POST | `/api/rules/test` | `{yaml 或 id, language, code}` |
 
 ## 安全与隐私
 
@@ -42,6 +68,7 @@ argus scan path/to/project --format sarif -o argus.sarif --fail-on high   # CI �
 ## 局限（第一版）
 
 污点分析基于语法树和函数摘要，没有完整类型解析与框架建模，会有漏报和误报；依赖漏洞的离线数据很有限；
+PHP、C/C++、C#、Rust、Kotlin 共用一套简化的语法降级：不展开 C 宏，不跟踪指针别名、C++ 模板和运算符重载；
 暂无用户、权限、增量扫描和 CI 集成插件。
 
 ## 开发

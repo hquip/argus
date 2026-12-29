@@ -8,15 +8,71 @@ pub enum Lang {
     Java,
     Python,
     JavaScript,
+    Php,
+    C,
+    Cpp,
+    CSharp,
+    Rust,
+    Kotlin,
 }
 
 impl Lang {
+    pub const ALL: [Lang; 10] = [
+        Lang::Go,
+        Lang::Java,
+        Lang::Python,
+        Lang::JavaScript,
+        Lang::Php,
+        Lang::C,
+        Lang::Cpp,
+        Lang::CSharp,
+        Lang::Rust,
+        Lang::Kotlin,
+    ];
+
+    /// Identifier used by rule files and the API.
+    pub fn id(self) -> &'static str {
+        match self {
+            Lang::Go => "go",
+            Lang::Java => "java",
+            Lang::Python => "python",
+            Lang::JavaScript => "javascript",
+            Lang::Php => "php",
+            Lang::C => "c",
+            Lang::Cpp => "cpp",
+            Lang::CSharp => "csharp",
+            Lang::Rust => "rust",
+            Lang::Kotlin => "kotlin",
+        }
+    }
+
+    pub fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Lang::Go => &["go"],
+            Lang::Java => &["java"],
+            Lang::Python => &["py"],
+            Lang::JavaScript => &["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts"],
+            Lang::Php => &["php", "phtml"],
+            Lang::C => &["c", "h"],
+            Lang::Cpp => &["cpp", "cc", "cxx", "hpp", "hh"],
+            Lang::CSharp => &["cs"],
+            Lang::Rust => &["rs"],
+            Lang::Kotlin => &["kt", "kts"],
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Lang::Go => "Go",
             Lang::Java => "Java",
             Lang::Python => "Python",
             Lang::JavaScript => "JavaScript/TypeScript",
+            Lang::Php => "PHP",
+            Lang::C => "C",
+            Lang::Cpp => "C++",
+            Lang::CSharp => "C#",
+            Lang::Rust => "Rust",
+            Lang::Kotlin => "Kotlin",
         }
     }
 }

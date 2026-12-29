@@ -146,6 +146,11 @@ fn mask(secret: &str) -> String {
 }
 
 /// Secret values found during a scan, used to scrub anything that gets stored.
+/// (id, title, severity, regex) of every detector.
+pub fn rules() -> impl Iterator<Item = (&'static str, &'static str, Severity, &'static str)> {
+    RULES.iter().map(|r| (r.id, r.title, r.severity, r.pattern))
+}
+
 #[derive(Default)]
 pub struct Redactions(BTreeSet<String>);
 

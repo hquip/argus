@@ -1,167 +1,60 @@
 //! Line-oriented pattern rules for risky constructs that need no data flow.
 
-use crate::{Category, Finding, Severity};
-use regex::Regex;
+use crate::ir::Lang;
+use crate::rules::{RuleKind, RuleSpec, DOCKERFILE};
+use crate::{lower, Category, Finding};
+use regex::{Regex, RegexBuilder};
+use std::sync::OnceLock;
 
-pub struct Rule {
-    pub id: &'static str,
-    pub title: &'static str,
-    pub severity: Severity,
-    pub cwe: &'static str,
-    pub owasp: &'static str,
-    /// File extensions, or `Dockerfile`.
-    pub files: &'static [&'static str],
-    pub pattern: &'static str,
-    pub remediation: &'static str,
+const YAML: &str = include_str!("../rules/patterns.yaml");
+
+pub fn builtin() -> &'static [RuleSpec] {
+    static RULES: OnceLock<Vec<RuleSpec>> = OnceLock::new();
+    RULES.get_or_init(|| serde_yaml_ng::from_str(YAML).expect("built-in rule file"))
 }
 
-const JS: &[&str] = &["js", "jsx", "ts", "tsx", "mjs", "cjs"];
-const CODE: &[&str] = &["go", "java", "py", "js", "jsx", "ts", "tsx", "mjs", "cjs"];
-
-macro_rules! rule {
-    ($id:literal, $title:literal, $sev:ident, $cwe:literal, $owasp:literal, $files:expr, $pattern:expr, $fix:literal) => {
-        Rule {
-            id: $id,
-            title: $title,
-            severity: Severity::$sev,
-            cwe: $cwe,
-            owasp: $owasp,
-            files: $files,
-            pattern: $pattern,
-            remediation: $fix,
-        }
-    };
+/// A compiled regex with bounded memory, for untrusted rule text.
+pub fn compile(pattern: &str) -> Result<Regex, regex::Error> {
+    RegexBuilder::new(pattern).size_limit(1 << 20).build()
 }
 
-pub const RULES: &[Rule] = &[
-    rule!(
-        "pattern/weak-hash",
-        "使用弱哈希算法 (MD5/SHA-1)",
-        Medium,
-        "CWE-327",
-        "A02:2021",
-        CODE,
-        r#"\b(md5|sha1)\.(New|Sum)\b|MessageDigest\.getInstance\(\s*"(MD5|SHA-?1)"|hashlib\.(md5|sha1)\(|createHash\(\s*['"](md5|sha1)['"]"#,
-        "安全用途请使用 SHA-256 及以上；口令存储使用 bcrypt/argon2。"
-    ),
-    rule!(
-        "pattern/weak-cipher",
-        "使用弱加密算法或 ECB 模式",
-        High,
-        "CWE-327",
-        "A02:2021",
-        CODE,
-        r#"Cipher\.getInstance\(\s*"(DES|DESede|RC4|AES/ECB|AES")|\bdes\.NewCipher\b|\brc4\.NewCipher\b|DES\.new\(|MODE_ECB|createCipher(iv)?\(\s*['"](des|rc4|aes-\d+-ecb)"#,
-        "使用 AES-GCM 或 ChaCha20-Poly1305。"
-    ),
-    rule!(
-        "pattern/tls-verify-disabled",
-        "关闭了 TLS 证书校验",
-        High,
-        "CWE-295",
-        "A02:2021",
-        CODE,
-        r#"InsecureSkipVerify:\s*true|verify\s*=\s*False|rejectUnauthorized:\s*false|NoopHostnameVerifier|ALLOW_ALL_HOSTNAME_VERIFIER|NODE_TLS_REJECT_UNAUTHORIZED"#,
-        "保持证书校验开启；私有 CA 应加入信任链。"
-    ),
-    rule!(
-        "pattern/insecure-random",
-        "安全场景使用了可预测随机数",
-        Medium,
-        "CWE-338",
-        "A02:2021",
-        CODE,
-        r#"(?i)(token|secret|password|session|nonce|otp|salt)\w*\s*(:=|=)\s*.*(math\.Random\(|Math\.random\(|new Random\(|rand\.(Intn|Int63|Int31|Int)\(|random\.(random|randint|choice)\()"#,
-        "使用 crypto/rand、SecureRandom、secrets 或 crypto.randomBytes。"
-    ),
-    rule!(
-        "pattern/cors-wildcard",
-        "CORS 允许任意来源",
-        Medium,
-        "CWE-942",
-        "A05:2021",
-        CODE,
-        r#"Access-Control-Allow-Origin["']\s*,\s*["']\*["']|@CrossOrigin\(\s*(origins\s*=\s*)?"\*"|AllowAllOrigins:\s*true|origin:\s*['"]\*['"]"#,
-        "显式列出允许的来源。"
-    ),
-    rule!(
-        "pattern/debug-enabled",
-        "生产代码开启了调试模式",
-        Medium,
-        "CWE-489",
-        "A05:2021",
-        &["py"],
-        r#"\.run\([^)]*debug\s*=\s*True|^DEBUG\s*=\s*True"#,
-        "生产环境关闭 debug。"
-    ),
-    rule!(
-        "pattern/react-dangerous-html",
-        "直接注入 HTML (dangerouslySetInnerHTML)",
-        Medium,
-        "CWE-79",
-        "A03:2021",
-        JS,
-        r#"dangerouslySetInnerHTML"#,
-        "避免直接注入 HTML，或先用 DOMPurify 净化。"
-    ),
-    rule!(
-        "pattern/xxe",
-        "XML 解析器可能允许外部实体",
-        Medium,
-        "CWE-611",
-        "A05:2021",
-        &["java"],
-        r#"(DocumentBuilderFactory|SAXParserFactory|XMLInputFactory)\.newInstance\(\)"#,
-        "禁用 DTD 与外部实体 (disallow-doctype-decl)。"
-    ),
-    rule!(
-        "pattern/docker-latest",
-        "基础镜像未固定版本",
-        Low,
-        "CWE-1104",
-        "A06:2021",
-        &["Dockerfile"],
-        r#"(?i)^FROM\s+(\S+:latest|[^\s:@$]+)(\s+AS\s+\S+)?\s*$"#,
-        "固定镜像版本或摘要。"
-    ),
-    rule!(
-        "pattern/docker-curl-pipe",
-        "构建时直接执行远程脚本",
-        High,
-        "CWE-494",
-        "A08:2021",
-        &["Dockerfile"],
-        r#"(curl|wget)\b[^|]*\|\s*(sudo\s+)?(ba|z)?sh\b"#,
-        "下载后校验摘要再执行。"
-    ),
-];
-
-fn applies(rule: &Rule, path: &str) -> bool {
+fn applies(rule: &RuleSpec, path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
-    rule.files.iter().any(|f| {
-        if *f == "Dockerfile" {
+    rule.languages.iter().any(|id| {
+        if id == DOCKERFILE {
             name == "Dockerfile" || name.ends_with(".Dockerfile") || name.starts_with("Dockerfile.")
         } else {
-            name.rsplit_once('.').is_some_and(|(_, e)| e == *f)
+            lower::language_of(name).is_some_and(|l| l.id() == id)
         }
     })
 }
 
-fn is_comment(line: &str) -> bool {
+fn is_comment(path: &str, line: &str) -> bool {
     let t = line.trim_start();
-    ["//", "#", "*", "/*", "<!--"]
-        .iter()
-        .any(|p| t.starts_with(p))
+    // `#` starts a preprocessor line or an attribute in these languages
+    let hash = !matches!(
+        lower::language_of(path),
+        Some(Lang::C | Lang::Cpp | Lang::CSharp | Lang::Rust)
+    );
+    // a block comment continuation, not a pointer dereference
+    let star = t == "*" || t.starts_with("* ") || t.starts_with("*/");
+    star || (hash && t.starts_with('#')) || ["//", "/*", "<!--"].iter().any(|p| t.starts_with(p))
 }
 
-pub fn scan(files: &[(String, String)]) -> Vec<Finding> {
-    let compiled: Vec<_> = RULES
+/// Matches the built-in pattern rules and the given user-defined ones.
+pub fn scan(files: &[(String, String)], custom: &[RuleSpec]) -> Vec<Finding> {
+    let compiled: Vec<_> = builtin()
         .iter()
-        .map(|r| (r, Regex::new(r.pattern).expect("built-in rule regex")))
+        .chain(custom.iter().filter(|r| r.kind == RuleKind::Pattern))
+        .filter_map(|r| {
+            let pattern = compile(r.pattern.as_deref()?).ok()?;
+            let not = r.pattern_not.as_deref().and_then(|p| compile(p).ok());
+            Some((r, pattern, not))
+        })
         .collect();
     let mut out = Vec::new();
     for (path, text) in files {
-        let rules: Vec<_> = compiled.iter().filter(|(r, _)| applies(r, path)).collect();
+        let rules: Vec<_> = compiled.iter().filter(|(r, ..)| applies(r, path)).collect();
         if rules.is_empty() {
             continue;
         }
@@ -172,11 +65,11 @@ pub fn scan(files: &[(String, String)]) -> Vec<Finding> {
             .map(|(_, s)| s.trim())
             .collect();
         for (i, line) in text.lines().enumerate() {
-            if is_comment(line) {
+            if is_comment(path, line) {
                 continue;
             }
-            for (rule, re) in &rules {
-                if !re.is_match(line) {
+            for (rule, re, not) in &rules {
+                if !re.is_match(line) || not.as_ref().is_some_and(|n| n.is_match(line)) {
                     continue;
                 }
                 if rule.id == "pattern/docker-latest" {
@@ -187,16 +80,20 @@ pub fn scan(files: &[(String, String)]) -> Vec<Finding> {
                 }
                 out.push(Finding {
                     fingerprint: String::new(),
-                    rule_id: rule.id.into(),
+                    rule_id: rule.id.clone(),
                     category: Category::Pattern,
-                    title: rule.title.into(),
+                    title: rule.title.clone(),
                     severity: rule.severity,
-                    cwe: rule.cwe.into(),
-                    owasp: rule.owasp.into(),
+                    cwe: rule.cwe.clone(),
+                    owasp: rule.owasp.clone(),
                     file: path.clone(),
                     line: i + 1,
-                    message: format!("匹配规则：{}", rule.title),
-                    remediation: rule.remediation.into(),
+                    message: if rule.message.is_empty() {
+                        format!("匹配规则：{}", rule.title)
+                    } else {
+                        rule.message.clone()
+                    },
+                    remediation: rule.remediation.clone(),
                     snippet: line.trim().chars().take(300).collect(),
                     trace: vec![],
                 });

@@ -1,5 +1,6 @@
 //! Tree-sitter parsing and lowering into [`crate::ir`].
 
+mod clike;
 mod go;
 mod java;
 mod js;
@@ -12,14 +13,10 @@ use tree_sitter::{Node, Parser};
 const MAX_DEPTH: usize = 200;
 
 pub fn language_of(path: &str) -> Option<Lang> {
-    let ext = path.rsplit('.').next()?;
-    Some(match ext {
-        "go" => Lang::Go,
-        "java" => Lang::Java,
-        "py" => Lang::Python,
-        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" => Lang::JavaScript,
-        _ => return None,
-    })
+    let ext = path.rsplit_once('.')?.1;
+    Lang::ALL
+        .into_iter()
+        .find(|l| l.extensions().contains(&ext))
 }
 
 pub fn lower(path: &str, source: &str) -> Option<Module> {
@@ -33,6 +30,12 @@ pub fn lower(path: &str, source: &str) -> Option<Module> {
             tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
         }
         Lang::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
+        Lang::Php => tree_sitter_php::LANGUAGE_PHP.into(),
+        Lang::C => tree_sitter_c::LANGUAGE.into(),
+        Lang::Cpp => tree_sitter_cpp::LANGUAGE.into(),
+        Lang::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
+        Lang::Rust => tree_sitter_rust::LANGUAGE.into(),
+        Lang::Kotlin => tree_sitter_kotlin_ng::LANGUAGE.into(),
     };
     let mut parser = Parser::new();
     parser.set_language(&grammar).ok()?;
@@ -55,6 +58,7 @@ pub fn lower(path: &str, source: &str) -> Option<Module> {
         Lang::Java => java::lower(&mut ctx, root),
         Lang::Python => python::lower(&mut ctx, root),
         Lang::JavaScript => js::lower(&mut ctx, root),
+        _ => clike::lower(&mut ctx, root),
     }
     Some(ctx.module)
 }

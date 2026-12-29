@@ -1,0 +1,143 @@
+- id: pattern/weak-hash
+  title: '使用弱哈希算法 (MD5/SHA-1)'
+  severity: medium
+  cwe: CWE-327
+  owasp: 'A02:2021'
+  languages: [go, java, python, javascript, php, c, cpp, csharp, rust, kotlin]
+  pattern: '\b(md5|sha1)\.(New|Sum)\b|MessageDigest\.getInstance\(\s*"(MD5|SHA-?1)"|hashlib\.(md5|sha1)\(|createHash\(\s*[''"](md5|sha1)[''"]|\bmd5\(|\bsha1\(|\b(MD5|SHA1)(_Init)?\s*\(|\b(MD5|SHA1)\.(Create|HashData)\b|\b(Md5|Sha1)::(new|digest)'
+  remediation: '安全用途请使用 SHA-256 及以上；口令存储使用 bcrypt/argon2。'
+
+- id: pattern/weak-cipher
+  title: '使用弱加密算法或 ECB 模式'
+  severity: high
+  cwe: CWE-327
+  owasp: 'A02:2021'
+  languages: [go, java, python, javascript, php, c, cpp, csharp, kotlin]
+  pattern: 'Cipher\.getInstance\(\s*"(DES|DESede|RC4|AES/ECB|AES")|\bdes\.NewCipher\b|\brc4\.NewCipher\b|DES\.new\(|MODE_ECB|createCipher(iv)?\(\s*[''"](des|rc4|aes-\d+-ecb)|\b(DES|RC4)_(ecb_encrypt|set_key)|EVP_(des|rc4|aes_\d+_ecb)|\bDES\.Create\(|CipherMode\.ECB|MCRYPT_(DES|RIJNDAEL)'
+  remediation: '使用 AES-GCM 或 ChaCha20-Poly1305。'
+
+- id: pattern/tls-verify-disabled
+  title: '关闭了 TLS 证书校验'
+  severity: high
+  cwe: CWE-295
+  owasp: 'A02:2021'
+  languages: [go, java, python, javascript, php, c, cpp, csharp, rust, kotlin]
+  pattern: 'InsecureSkipVerify:\s*true|verify\s*=\s*False|rejectUnauthorized:\s*false|NoopHostnameVerifier|ALLOW_ALL_HOSTNAME_VERIFIER|NODE_TLS_REJECT_UNAUTHORIZED|CURLOPT_SSL_VERIFY(PEER|HOST)\s*,\s*(0L?|false)\b|danger_accept_invalid_certs\(\s*true|ServerCertificate(Custom)?ValidationCallback\s*\+?=.*true|SSL_VERIFY_NONE'
+  remediation: '保持证书校验开启；私有 CA 应加入信任链。'
+
+- id: pattern/insecure-random
+  title: '安全场景使用了可预测随机数'
+  severity: medium
+  cwe: CWE-338
+  owasp: 'A02:2021'
+  languages: [go, java, python, javascript]
+  pattern: '(?i)(token|secret|password|session|nonce|otp|salt)\w*\s*(:=|=)\s*.*(math\.Random\(|Math\.random\(|new Random\(|rand\.(Intn|Int63|Int31|Int)\(|random\.(random|randint|choice)\()'
+  remediation: '使用 crypto/rand、SecureRandom、secrets 或 crypto.randomBytes。'
+
+- id: pattern/cors-wildcard
+  title: 'CORS 允许任意来源'
+  severity: medium
+  cwe: CWE-942
+  owasp: 'A05:2021'
+  languages: [go, java, python, javascript]
+  pattern: 'Access-Control-Allow-Origin["'']\s*,\s*["'']\*["'']|@CrossOrigin\(\s*(origins\s*=\s*)?"\*"|AllowAllOrigins:\s*true|origin:\s*[''"]\*[''"]'
+  remediation: '显式列出允许的来源。'
+
+- id: pattern/debug-enabled
+  title: '生产代码开启了调试模式'
+  severity: medium
+  cwe: CWE-489
+  owasp: 'A05:2021'
+  languages: [python]
+  pattern: '\.run\([^)]*debug\s*=\s*True|^DEBUG\s*=\s*True'
+  remediation: '生产环境关闭 debug。'
+
+- id: pattern/react-dangerous-html
+  title: '直接注入 HTML (dangerouslySetInnerHTML)'
+  severity: medium
+  cwe: CWE-79
+  owasp: 'A03:2021'
+  languages: [javascript]
+  pattern: 'dangerouslySetInnerHTML'
+  remediation: '避免直接注入 HTML，或先用 DOMPurify 净化。'
+
+- id: pattern/xxe
+  title: 'XML 解析器可能允许外部实体'
+  severity: medium
+  cwe: CWE-611
+  owasp: 'A05:2021'
+  languages: [java, kotlin]
+  pattern: '(DocumentBuilderFactory|SAXParserFactory|XMLInputFactory)\.newInstance\(\)'
+  remediation: '禁用 DTD 与外部实体 (disallow-doctype-decl)。'
+
+- id: pattern/docker-latest
+  title: '基础镜像未固定版本'
+  severity: low
+  cwe: CWE-1104
+  owasp: 'A06:2021'
+  languages: [dockerfile]
+  pattern: '(?i)^FROM\s+(\S+:latest|[^\s:@$]+)(\s+AS\s+\S+)?\s*$'
+  remediation: '固定镜像版本或摘要。'
+
+- id: pattern/docker-curl-pipe
+  title: '构建时直接执行远程脚本'
+  severity: high
+  cwe: CWE-494
+  owasp: 'A08:2021'
+  languages: [dockerfile]
+  pattern: '(curl|wget)\b[^|]*\|\s*(sudo\s+)?(ba|z)?sh\b'
+  remediation: '下载后校验摘要再执行。'
+
+- id: pattern/c-unsafe-function
+  title: '使用无边界检查的 C 函数'
+  severity: high
+  cwe: CWE-242
+  owasp: 'A03:2021'
+  languages: [c, cpp]
+  pattern: '\b(gets|strcpy|strcat|sprintf|vsprintf)\s*\('
+  remediation: '改用 fgets、snprintf、strlcpy 等带长度限制的接口。'
+
+- id: pattern/c-tmpnam
+  title: '可被竞争利用的临时文件'
+  severity: medium
+  cwe: CWE-377
+  owasp: 'A01:2021'
+  languages: [c, cpp]
+  pattern: '\b(tmpnam|tempnam|mktemp)\s*\('
+  remediation: '使用 mkstemp 创建临时文件。'
+
+- id: pattern/php-dangerous-config
+  title: '危险的 PHP 运行配置'
+  severity: medium
+  cwe: CWE-16
+  owasp: 'A05:2021'
+  languages: [php]
+  pattern: 'ini_set\(\s*[''\"](display_errors|allow_url_include)[''\"]\s*,\s*[''\"]?(1|on|true)|\bextract\s*\(\s*\$_(GET|POST|REQUEST)'
+  remediation: '生产环境关闭错误回显与远程包含，不要对请求数组使用 extract。'
+
+- id: pattern/csharp-insecure-deserializer
+  title: '使用不安全的反序列化器'
+  severity: high
+  cwe: CWE-502
+  owasp: 'A08:2021'
+  languages: [csharp]
+  pattern: 'new\s+(BinaryFormatter|NetDataContractSerializer|SoapFormatter|LosFormatter)\b|TypeNameHandling\s*=\s*TypeNameHandling\.(All|Auto|Objects)'
+  remediation: '改用 System.Text.Json 并限定目标类型。'
+
+- id: pattern/rust-unsafe-transmute
+  title: '使用 transmute 绕过类型系统'
+  severity: low
+  cwe: CWE-704
+  owasp: 'A04:2021'
+  languages: [rust]
+  pattern: '\b(mem::)?transmute\s*(::<|\()'
+  remediation: '优先使用安全的类型转换接口。'
+
+- id: pattern/android-webview-js
+  title: 'WebView 启用 JavaScript 接口'
+  severity: medium
+  cwe: CWE-749
+  owasp: 'A05:2021'
+  languages: [kotlin, java]
+  pattern: 'javaScriptEnabled\s*=\s*true|addJavascriptInterface\s*\('
+  remediation: '仅加载可信内容，避免向网页暴露原生接口。'

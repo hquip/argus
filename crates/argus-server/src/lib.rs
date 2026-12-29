@@ -1,6 +1,7 @@
 //! Argus HTTP server: JSON API plus the embedded single-page console.
 
 mod intake;
+mod registry;
 mod store;
 
 use argus_engine::{sarif, Options};
@@ -43,6 +44,7 @@ pub struct Config {
 struct App {
     config: Config,
     store: Store,
+    rules: registry::Registry,
     workers: Semaphore,
 }
 
@@ -108,6 +110,7 @@ fn execute(app: &App, id: &str, input: Input) -> io::Result<()> {
     };
     let options = Options {
         online: app.config.online,
+        rules: app.rules.rule_set(),
     };
     let result = argus_engine::scan(&root, options)?;
     app.store.finish(id, &result)
@@ -482,9 +485,11 @@ async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response 
 
 pub fn router(config: Config) -> io::Result<Router> {
     let store = Store::open(&config.data_dir)?;
+    let rules = registry::Registry::open(&config.data_dir)?;
     let app = Arc::new(App {
         config,
         store,
+        rules,
         workers: Semaphore::new(2),
     });
     Ok(Router::new()
@@ -499,6 +504,7 @@ pub fn router(config: Config) -> io::Result<Router> {
         .route("/api/scans/{id}/source", get(source))
         .route("/api/scans/{id}/triage", put(triage))
         .route("/api/scans/{id}/sarif", get(export_sarif))
+        .merge(registry::routes())
         .fallback(assets)
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app))

@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { api, type Meta, type Scan } from "./api";
 import { ScanDetail } from "./detail";
 import { Dashboard, Scans } from "./pages";
+import { Rules } from "./rules";
 import { ThemeContext, useThemeState } from "./theme";
 import { Icon } from "./ui";
 import "./themes/shared.css";
@@ -84,7 +85,7 @@ function NewScan({ meta, onClose }: { meta?: Meta; onClose: () => void }) {
           </label>
         )}
         {source === "demo" && (
-          <div className="note">内置一个故意包含漏洞的 Go / Java / Python / TypeScript 示例项目，用来快速体验。</div>
+          <div className="note">内置一个故意包含漏洞的示例项目（Go、Java、Python、TypeScript、PHP、C/C++、C#、Rust、Kotlin），用来快速体验。</div>
         )}
         {error && <div className="alert">{error}</div>}
         <footer>
@@ -110,6 +111,9 @@ function App() {
   }, []);
   const id = hash.match(/^#\/scans\/([\w-]+)/)?.[1];
   const scans = hash.startsWith("#/scans");
+  const rules = hash.startsWith("#/rules");
+  const overview = !scans && !rules;
+  const title = rules ? "规则中心" : scans ? "扫描任务" : "安全总览";
   const [theme, toggleTheme] = useThemeState();
   const light = theme === "light";
   const themeLabel = light ? "切换到深色主题" : "切换到浅色主题";
@@ -132,8 +136,9 @@ function App() {
               Argus
             </a>
             <nav>
-              <a href="#/" className={scans ? "" : "on"}>总览</a>
+              <a href="#/" className={overview ? "on" : ""}>总览</a>
               <a href="#/scans" className={scans ? "on" : ""}>扫描任务</a>
+              <a href="#/rules" className={rules ? "on" : ""}>规则中心</a>
             </nav>
             <span className="engine">
               <i className={`dot ${meta ? "bg-ok" : "bg-critical"}`} />
@@ -148,8 +153,9 @@ function App() {
               <img src="/favicon-dark.svg" alt="Argus" width="28" height="28" />
             </a>
             <nav>
-              <a href="#/" className={scans ? "" : "on"} title="总览"><Icon name="dashboard" size={18} /><span>总览</span></a>
+              <a href="#/" className={overview ? "on" : ""} title="总览"><Icon name="dashboard" size={18} /><span>总览</span></a>
               <a href="#/scans" className={scans ? "on" : ""} title="扫描任务"><Icon name="scans" size={18} /><span>扫描</span></a>
+              <a href="#/rules" className={rules ? "on" : ""} title="规则中心"><Icon name="rules" size={18} /><span>规则</span></a>
             </nav>
             <footer title={`${engine} · ${meta?.online ? "OSV 在线" : "离线"}`}>
               <i className={`dot ${meta ? "ready" : ""}`} />
@@ -159,13 +165,13 @@ function App() {
         )}
         <main>
           {light ? (
-            !id && <h1>{scans ? "扫描任务" : "安全总览"}</h1>
+            !id && <h1>{title}</h1>
           ) : (
             <header className="topbar">
               <h1>
                 <span>Argus</span>
                 <em>/</em>
-                {id ? <><a href="#/scans">扫描任务</a><em>/</em>扫描结果</> : scans ? "扫描任务" : "安全总览"}
+                {id ? <><a href="#/scans">扫描任务</a><em>/</em>扫描结果</> : title}
               </h1>
               <div className="actions">
                 {themeToggle}
@@ -173,7 +179,7 @@ function App() {
               </div>
             </header>
           )}
-          {id ? <ScanDetail key={id} id={id} /> : scans ? <Scans /> : <Dashboard onNew={() => setModal(true)} />}
+          {id ? <ScanDetail key={id} id={id} /> : rules ? <Rules /> : scans ? <Scans /> : <Dashboard onNew={() => setModal(true)} />}
         </main>
         {modal && <NewScan meta={meta} onClose={() => setModal(false)} />}
       </div>

@@ -93,7 +93,13 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
             offline,
             fail_on,
         } => {
-            let result = argus_engine::scan(&path, Options { online: !offline })?;
+            let result = argus_engine::scan(
+                &path,
+                Options {
+                    online: !offline,
+                    ..Default::default()
+                },
+            )?;
             let text = match format {
                 Format::Json => serde_json::to_string_pretty(&result)?,
                 Format::Sarif => serde_json::to_string_pretty(&sarif::export(

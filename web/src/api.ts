@@ -70,6 +70,22 @@ export interface Overview {
   recent: Scan[];
 }
 
+export type RuleKind = "pattern" | "taint" | "secret";
+
+export interface Rule {
+  id: string;
+  title: string;
+  kind: RuleKind;
+  severity: Severity;
+  cwe: string;
+  owasp: string;
+  languages: string[];
+  remediation: string;
+  yaml: string;
+  source: "builtin" | "custom";
+  enabled: boolean;
+}
+
 export interface Meta {
   version: string;
   online: boolean;
@@ -104,6 +120,15 @@ export const api = {
   },
   source: (id: string, path: string) =>
     request<{ content: string }>(`/api/scans/${id}/source?path=${encodeURIComponent(path)}`),
+  rules: () => request<{ rules: Rule[] }>("/api/rules"),
+  createRule: (yaml: string) => request<Rule>("/api/rules", { method: "POST", body: JSON.stringify({ yaml }) }),
+  updateRule: (id: string, yaml: string) =>
+    request<Rule>(`/api/rules/${id}`, { method: "PUT", body: JSON.stringify({ yaml }) }),
+  removeRule: (id: string) => request<void>(`/api/rules/${id}`, { method: "DELETE" }),
+  toggleRule: (id: string, enabled: boolean) =>
+    request<Rule>(`/api/rules/${id}/toggle`, { method: "PUT", body: JSON.stringify({ enabled }) }),
+  testRule: (body: { yaml?: string; id?: string; language: string; code: string }) =>
+    request<{ findings: Finding[] }>("/api/rules/test", { method: "POST", body: JSON.stringify(body) }),
   triage: (id: string, fingerprints: string[], status: Status, note?: string) =>
     request<void>(`/api/scans/${id}/triage`, {
       method: "PUT",

@@ -15,7 +15,14 @@ pub enum Vuln {
     Redirect,
     Jndi,
     Template,
+    Overflow,
+    Format,
+    /// Index into the user-defined taint rules.
+    Custom(u16),
 }
+
+/// How many user-defined taint rules fit in the sanitizer bit mask.
+pub const MAX_CUSTOM: usize = 48;
 
 pub struct VulnInfo {
     pub id: &'static str,
@@ -27,8 +34,31 @@ pub struct VulnInfo {
 }
 
 impl Vuln {
-    pub fn bit(self) -> u32 {
-        1 << self as u32
+    pub const BUILTIN: [Vuln; 12] = [
+        Vuln::Sql,
+        Vuln::Command,
+        Vuln::Code,
+        Vuln::Deserialization,
+        Vuln::Path,
+        Vuln::Ssrf,
+        Vuln::Xss,
+        Vuln::Redirect,
+        Vuln::Jndi,
+        Vuln::Template,
+        Vuln::Overflow,
+        Vuln::Format,
+    ];
+
+    pub fn bit(self) -> u64 {
+        match self {
+            Vuln::Custom(i) => 1 << (16 + i as u64),
+            v => {
+                1 << Vuln::BUILTIN
+                    .iter()
+                    .position(|b| *b == v)
+                    .unwrap_or_default()
+            }
+        }
     }
 
     pub fn info(self) -> VulnInfo {
@@ -114,6 +144,24 @@ impl Vuln {
                 Critical,
                 "模板内容应为常量，用户数据仅作为模板变量传入。",
             ),
+            Vuln::Overflow => (
+                "taint/buffer-overflow",
+                "缓冲区溢出",
+                "CWE-120",
+                "A03:2021",
+                High,
+                "使用带长度限制的接口 (snprintf/strlcpy/std::string)，并校验输入长度。",
+            ),
+            Vuln::Format => (
+                "taint/format-string",
+                "格式化字符串漏洞",
+                "CWE-134",
+                "A03:2021",
+                High,
+                "格式串必须是常量，外部数据只能作为参数传入。",
+            ),
+            // described by the rule that defines it
+            Vuln::Custom(_) => ("custom/taint", "自定义污点规则", "", "", Medium, ""),
         };
         VulnInfo {
             id,
@@ -139,6 +187,8 @@ pub enum Matcher {
         &'static [&'static str],
     ),
     New(&'static str),
+    /// A user-supplied callee name or dotted path.
+    Callee(String),
 }
 
 pub enum Args {
@@ -442,13 +492,263 @@ pub fn sinks() -> Vec<Sink> {
     add(Js, Code, New("Function"), From(0));
     add(Js, Code, Func("vm.runInNewContext"), At(0));
     add(Js, Code, Func("vm.runInThisContext"), At(0));
+    more_sinks(&mut out);
     out
 }
 
-/// Vulnerability classes a call neutralizes, as a bit mask.
-pub fn sanitizer(lang: Lang, path: &str) -> u32 {
+/// Sinks for PHP, C, C++, C#, Rust and Kotlin.
+fn more_sinks(out: &mut Vec<Sink>) {
+    use Args::{At, From};
+    use Lang::{CSharp as Cs, Cpp, Kotlin as Kt, Php, Rust as Rs, C};
+    use Matcher::{Builtin, Func, Method, New};
     use Vuln::*;
-    let all = u32::MAX;
+    let mut add = |lang, vuln, matcher, args| {
+        out.push(Sink {
+            lang,
+            vuln,
+            matcher,
+            args,
+        })
+    };
+
+    for f in ["mysqli_query", "mysqli_real_query", "mysqli_multi_query"] {
+        add(Php, Sql, Builtin(f), At(1));
+    }
+    for f in ["mysql_query", "sqlite_query"] {
+        add(Php, Sql, Builtin(f), At(0));
+    }
+    add(Php, Sql, Builtin("pg_query"), From(0));
+    for m in ["query", "exec", "prepare", "multi_query"] {
+        add(
+            Php,
+            Sql,
+            Method(m, &["PDO", "mysqli"], &["db", "pdo", "mysqli", "conn"]),
+            At(0),
+        );
+    }
+    for f in ["DB.raw", "DB.select", "DB.statement"] {
+        add(Php, Sql, Func(f), At(0));
+    }
+    add(Php, Sql, Method("whereRaw", &[], &[]), At(0));
+    for f in [
+        "system",
+        "exec",
+        "shell_exec",
+        "passthru",
+        "popen",
+        "proc_open",
+    ] {
+        add(Php, Command, Builtin(f), At(0));
+    }
+    for f in ["eval", "assert", "create_function"] {
+        add(Php, Code, Builtin(f), From(0));
+    }
+    add(Php, Deserialization, Builtin("unserialize"), At(0));
+    for f in [
+        "include",
+        "fopen",
+        "file_get_contents",
+        "file_put_contents",
+        "readfile",
+        "unlink",
+        "file",
+    ] {
+        add(Php, Path, Builtin(f), At(0));
+    }
+    add(Php, Ssrf, Builtin("curl_init"), At(0));
+    for f in ["echo", "print", "printf"] {
+        add(Php, Xss, Builtin(f), From(0));
+    }
+    add(Php, Redirect, Builtin("header"), At(0));
+    add(Php, Redirect, Builtin("redirect"), At(0));
+
+    for lang in [C, Cpp] {
+        for f in ["system", "popen"] {
+            add(lang, Command, Builtin(f), At(0));
+        }
+        for f in ["execl", "execlp", "execle", "execv", "execve", "execvp"] {
+            add(lang, Command, Builtin(f), From(0));
+        }
+        for f in [
+            "fopen", "open", "remove", "unlink", "opendir", "ifstream", "ofstream",
+        ] {
+            add(lang, Path, Builtin(f), At(0));
+        }
+        for f in ["ifstream", "ofstream", "fstream"] {
+            add(lang, Path, New(f), At(0));
+        }
+        add(lang, Sql, Builtin("sqlite3_exec"), At(1));
+        add(lang, Sql, Builtin("mysql_query"), At(1));
+        add(lang, Sql, Builtin("PQexec"), At(1));
+        for f in ["strcpy", "strcat"] {
+            add(lang, Overflow, Builtin(f), At(1));
+        }
+        add(lang, Overflow, Builtin("sprintf"), From(1));
+        add(lang, Format, Builtin("printf"), At(0));
+        for f in ["fprintf", "syslog"] {
+            add(lang, Format, Builtin(f), At(1));
+        }
+    }
+
+    add(Cs, Sql, New("SqlCommand"), At(0));
+    add(Cs, Sql, New("SqliteCommand"), At(0));
+    add(Cs, Sql, New("MySqlCommand"), At(0));
+    add(Cs, Sql, New("NpgsqlCommand"), At(0));
+    for m in [
+        "ExecuteSqlRaw",
+        "ExecuteSqlRawAsync",
+        "FromSqlRaw",
+        "SqlQueryRaw",
+    ] {
+        add(Cs, Sql, Method(m, &[], &[]), At(0));
+    }
+    add(Cs, Command, Func("Process.Start"), From(0));
+    add(Cs, Command, New("ProcessStartInfo"), From(0));
+    for f in [
+        "File.ReadAllText",
+        "File.ReadAllBytes",
+        "File.ReadAllLines",
+        "File.WriteAllText",
+        "File.Open",
+        "File.OpenRead",
+        "File.Delete",
+    ] {
+        add(Cs, Path, Func(f), At(0));
+    }
+    add(Cs, Path, New("FileStream"), At(0));
+    add(Cs, Path, New("StreamReader"), At(0));
+    for m in ["GetAsync", "GetStringAsync", "PostAsync", "DownloadString"] {
+        add(Cs, Ssrf, Method(m, &[], &["client", "http"]), At(0));
+    }
+    add(Cs, Xss, Func("Response.WriteAsync"), At(0));
+    add(Cs, Xss, Func("Response.Write"), At(0));
+    add(Cs, Xss, Method("Raw", &[], &["=html"]), At(0));
+    add(Cs, Redirect, Builtin("Redirect"), At(0));
+    add(Cs, Redirect, Func("Response.Redirect"), At(0));
+    add(
+        Cs,
+        Deserialization,
+        Method("Deserialize", &["BinaryFormatter"], &["formatter"]),
+        At(0),
+    );
+
+    add(Rs, Command, Func("Command.new"), At(0));
+    for m in ["arg", "args"] {
+        add(Rs, Command, Method(m, &["Command"], &["command"]), At(0));
+    }
+    for f in [
+        "sqlx.query",
+        "sqlx.query_as",
+        "sqlx.query_scalar",
+        "sql_query",
+    ] {
+        add(Rs, Sql, Func(f), At(0));
+    }
+    for m in ["execute", "query", "query_row", "prepare", "batch_execute"] {
+        add(
+            Rs,
+            Sql,
+            Method(
+                m,
+                &["Connection", "Client"],
+                &["conn", "db", "client", "pool"],
+            ),
+            At(0),
+        );
+    }
+    for f in [
+        "fs.read_to_string",
+        "fs.read",
+        "fs.write",
+        "fs.remove_file",
+        "File.open",
+        "File.create",
+    ] {
+        add(Rs, Path, Func(f), At(0));
+    }
+    add(Rs, Ssrf, Func("reqwest.get"), At(0));
+    add(Rs, Xss, Func("Html"), At(0));
+    add(Rs, Redirect, Func("Redirect.to"), At(0));
+    add(Rs, Redirect, Func("Redirect.temporary"), At(0));
+
+    for m in [
+        "executeQuery",
+        "executeUpdate",
+        "prepareStatement",
+        "createQuery",
+        "createNativeQuery",
+        "rawQuery",
+        "execSQL",
+    ] {
+        add(Kt, Sql, Method(m, &[], &[]), At(0));
+    }
+    for m in [
+        "execute",
+        "query",
+        "queryForObject",
+        "queryForList",
+        "update",
+    ] {
+        add(Kt, Sql, Method(m, JDBC, JDBC_HINTS), At(0));
+    }
+    add(
+        Kt,
+        Command,
+        Method("exec", &["Runtime"], &["runtime"]),
+        At(0),
+    );
+    add(Kt, Command, Builtin("ProcessBuilder"), From(0));
+    for f in ["File", "FileInputStream", "FileOutputStream", "FileReader"] {
+        add(Kt, Path, Builtin(f), From(0));
+    }
+    add(Kt, Path, Func("Paths.get"), From(0));
+    add(Kt, Ssrf, Builtin("URL"), At(0));
+    add(Kt, Redirect, Method("sendRedirect", &[], &[]), At(0));
+    add(Kt, Redirect, Method("respondRedirect", &[], &[]), At(0));
+    for m in ["print", "println", "write"] {
+        add(Kt, Xss, Method(m, &["PrintWriter"], &["writer"]), From(0));
+    }
+    add(Kt, Deserialization, Builtin("ObjectInputStream"), At(0));
+}
+
+/// Where a standard-library input function puts the data it reads.
+pub enum Input {
+    Returns,
+    /// Writes into the arguments in this index range.
+    Writes(usize, usize),
+}
+
+pub fn input_function(lang: Lang, path: &str) -> Option<Input> {
+    use Input::{Returns, Writes};
+    Some(match (lang, path) {
+        (Lang::C | Lang::Cpp, "getenv" | "cin") => Returns,
+        (Lang::C | Lang::Cpp, "gets" | "fgets") => Writes(0, 1),
+        (Lang::C | Lang::Cpp, "read" | "recv" | "recvfrom") => Writes(1, 2),
+        (Lang::C | Lang::Cpp, "scanf") => Writes(1, 16),
+        (Lang::C | Lang::Cpp, "fscanf") => Writes(2, 16),
+        (Lang::Cpp, "getline") => Writes(1, 2),
+        (Lang::C, "getline") => Writes(0, 1),
+        (Lang::Rust, "env.args" | "std.env.args" | "env.var" | "std.env.var") => Returns,
+        (Lang::Rust, p) if p.ends_with(".read_line") => Writes(0, 1),
+        (Lang::Kotlin, "readLine" | "readln") => Returns,
+        (Lang::CSharp, "Console.ReadLine") => Returns,
+        _ => return None,
+    })
+}
+
+/// C string functions that copy their later arguments into the first.
+pub fn copies_into_first(lang: Lang, path: &str) -> bool {
+    matches!(lang, Lang::C | Lang::Cpp)
+        && matches!(
+            path,
+            "strcpy" | "strncpy" | "strcat" | "strncat" | "sprintf" | "snprintf" | "memcpy"
+        )
+}
+
+/// Vulnerability classes a call neutralizes, as a bit mask.
+pub fn sanitizer(lang: Lang, path: &str) -> u64 {
+    use Vuln::*;
+    let all = u64::MAX;
     let matches = |list: &[&str]| {
         list.iter()
             .any(|s| path == *s || path.ends_with(&format!(".{s}")))
@@ -507,6 +807,36 @@ pub fn sanitizer(lang: Lang, path: &str) -> u32 {
             &["path.basename"],
             &["shellQuote.quote"],
         ),
+        Lang::Php => (
+            &["intval", "floatval", "boolval"],
+            &["htmlspecialchars", "htmlentities", "strip_tags"],
+            &["basename"],
+            &["escapeshellarg", "escapeshellcmd"],
+        ),
+        Lang::C | Lang::Cpp => (
+            &["atoi", "atol", "atoll", "strtol", "strtoul", "stoi", "stol"],
+            &[],
+            &["basename"],
+            &[],
+        ),
+        Lang::CSharp => (
+            &["int.Parse", "long.Parse", "Guid.Parse", "Convert.ToInt32"],
+            &["HtmlEncode", "Encode"],
+            &["Path.GetFileName"],
+            &[],
+        ),
+        Lang::Rust => (
+            &["parse"],
+            &["encode_text", "encode_safe"],
+            &["file_name"],
+            &[],
+        ),
+        Lang::Kotlin => (
+            &["toInt", "toLong", "toBoolean", "UUID.fromString"],
+            &["escapeHtml4", "htmlEscape", "escapeHTML"],
+            &["FilenameUtils.getName"],
+            &[],
+        ),
     };
     if matches(full) {
         all
@@ -525,7 +855,11 @@ pub fn is_request_type(lang: Lang, ty: &str) -> bool {
     let list: &[&str] = match lang {
         Lang::Go => &["http.Request", "gin.Context", "echo.Context", "fiber.Ctx"],
         Lang::Java => &["HttpServletRequest", "ServletRequest", "WebRequest"],
-        Lang::Python | Lang::JavaScript => &[],
+        Lang::Php => &["Request"],
+        Lang::CSharp => &["HttpRequest"],
+        Lang::Rust => &["HttpRequest"],
+        Lang::Kotlin => &["HttpServletRequest", "ApplicationRequest"],
+        Lang::Python | Lang::JavaScript | Lang::C | Lang::Cpp => &[],
     };
     list.iter().any(|t| ty.trim_start_matches('*') == *t)
 }

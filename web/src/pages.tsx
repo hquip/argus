@@ -142,7 +142,7 @@ export function Dashboard({ onNew }: { onNew: () => void }) {
       <div className="hero">
         <div className="hero-mark"><Icon name="shield" size={40} /></div>
         <h2>开始第一次代码审计</h2>
-        <p>支持 Go、Java、Python、JavaScript/TypeScript 的跨函数污点分析、模式规则、密钥与依赖风险检测。</p>
+        <p>支持 Go、Java、Python、JavaScript/TypeScript、PHP、C/C++、C#、Rust、Kotlin 的跨函数污点分析、模式规则、密钥与依赖风险检测。</p>
         <button className="btn primary" onClick={onNew}>
           <Icon name="plus" /> 新建扫描
         </button>

@@ -44,7 +44,7 @@ enum Origin {
 struct Taint {
     origin: Origin,
     /// Vulnerability classes already neutralised along this path.
-    cleared: u32,
+    cleared: u64,
     trace: Vec<Step>,
 }
 
@@ -79,7 +79,7 @@ fn step(mut t: Taint, loc: Loc, kind: StepKind, note: String) -> Taint {
 struct SinkHit {
     param: usize,
     vuln: Vuln,
-    cleared: u32,
+    cleared: u64,
     trace: Vec<Step>,
 }
 
@@ -90,7 +90,7 @@ struct Summary {
 }
 
 impl Summary {
-    fn shape(&self) -> (Vec<(Origin2, u32)>, usize) {
+    fn shape(&self) -> (Vec<(Origin2, u64)>, usize) {
         let ret = self
             .ret
             .iter()
@@ -134,6 +134,7 @@ impl State {
 struct Engine<'a> {
     modules: &'a [Module],
     sinks: Vec<Sink>,
+    sanitizers: Vec<(Lang, String, u64)>,
     by_name: HashMap<(Lang, &'a str), Vec<FuncId>>,
     summaries: HashMap<FuncId, Summary>,
     findings: BTreeMap<(Vuln, usize, usize), Flow>,
@@ -146,7 +147,14 @@ struct Frame<'a> {
     summary: Summary,
 }
 
-pub fn analyze(modules: &[Module]) -> Vec<Flow> {
+/// Sinks and sanitizers contributed by user-defined rules.
+#[derive(Default)]
+pub struct Extra {
+    pub sinks: Vec<Sink>,
+    pub sanitizers: Vec<(Lang, String, u64)>,
+}
+
+pub fn analyze(modules: &[Module], extra: Extra) -> Vec<Flow> {
     let mut by_name: HashMap<(Lang, &str), Vec<FuncId>> = HashMap::new();
     for (m, module) in modules.iter().enumerate() {
         for (f, func) in module.funcs.iter().enumerate() {
@@ -158,7 +166,8 @@ pub fn analyze(modules: &[Module]) -> Vec<Flow> {
     }
     let mut engine = Engine {
         modules,
-        sinks: catalog::sinks(),
+        sinks: catalog::sinks().into_iter().chain(extra.sinks).collect(),
+        sanitizers: extra.sanitizers,
         by_name,
         summaries: HashMap::new(),
         findings: BTreeMap::new(),
@@ -444,12 +453,18 @@ impl<'a> Engine<'a> {
                 let local = filter(&|id| {
                     let f = func(id);
                     match lang {
-                        Lang::Java => f.class.as_deref() == own_class && id.0 == frame.module,
+                        Lang::Java | Lang::CSharp | Lang::Kotlin => {
+                            f.class.as_deref() == own_class && id.0 == frame.module
+                        }
                         _ => id.0 == frame.module && f.class.is_none(),
                     }
                 });
                 if !local.is_empty() {
                     return local;
+                }
+                // C, C++ and PHP functions share one global namespace
+                if matches!(lang, Lang::C | Lang::Cpp | Lang::Php) {
+                    return filter(&|id| func(id).class.is_none());
                 }
                 if lang == Lang::Go {
                     let dir = dir_of(&module.path);
@@ -517,9 +532,18 @@ impl<'a> Engine<'a> {
     fn is_request(&self, frame: &Frame<'a>, state: &State, e: &Expr) -> bool {
         let lang = self.modules[frame.module].lang;
         match lang {
-            Lang::Go | Lang::Java => self
+            Lang::CSharp
+                if matches!(
+                    self.path_of(frame.module, e).as_str(),
+                    "Request" | "HttpContext.Request"
+                ) =>
+            {
+                true
+            }
+            Lang::Go | Lang::Java | Lang::Php | Lang::CSharp | Lang::Rust | Lang::Kotlin => self
                 .type_of(frame, state, e)
                 .is_some_and(|t| catalog::is_request_type(lang, &t)),
+            Lang::C | Lang::Cpp => false,
             Lang::Python => {
                 let path = self.path_of(frame.module, e);
                 path == "flask.request" || matches!(e, Expr::Ident(n) if n == "request")
@@ -540,12 +564,31 @@ impl<'a> Engine<'a> {
         {
             return matches!(name, "query" | "params" | "request");
         }
+        if self.modules[frame.module].lang == Lang::Kotlin
+            && matches!(base, Expr::Ident(n) if n == "call")
+        {
+            return matches!(
+                name,
+                "parameters" | "receive" | "receiveText" | "receiveParameters"
+            );
+        }
         !catalog::is_safe_request_member(name) && self.is_request(frame, state, base)
     }
 
     fn eval(&mut self, frame: &mut Frame<'a>, state: &mut State, e: &Expr) -> Val {
         match e {
-            Expr::Ident(n) => state.vars.get(n).cloned().unwrap_or_default(),
+            Expr::Ident(n) => match state.vars.get(n) {
+                Some(v) => v.clone(),
+                None if self.modules[frame.module].lang == Lang::Php
+                    && matches!(
+                        n.as_str(),
+                        "_GET" | "_POST" | "_REQUEST" | "_COOKIE" | "_FILES"
+                    ) =>
+                {
+                    self.source(frame, &format!("${n}"))
+                }
+                None => vec![],
+            },
             Expr::Field(base, name) => {
                 if self.request_member(frame, state, base, name) {
                     let desc = format!("{}.{name}", self.path_of(frame.module, base));
@@ -606,7 +649,38 @@ impl<'a> Engine<'a> {
         };
         let io_sink = self.check_sinks(frame, state, call, &path, &args);
 
-        let cleared = catalog::sanitizer(lang, &path);
+        let cleared = self
+            .sanitizers
+            .iter()
+            .filter(|(l, name, _)| *l == lang && names(&path, &call.name, name))
+            .fold(catalog::sanitizer(lang, &path), |mask, s| mask | s.2);
+        if let Some(input) = catalog::input_function(lang, &path) {
+            let source = self.source(frame, &format!("{path}()"));
+            match input {
+                catalog::Input::Returns => return source,
+                catalog::Input::Writes(from, to) => {
+                    for a in call.args.iter().take(to).skip(from) {
+                        if let Some(root) = root_ident(a) {
+                            state.vars.insert(root.to_string(), source.clone());
+                        }
+                    }
+                    return source;
+                }
+            }
+        }
+        if catalog::copies_into_first(lang, &path) {
+            if let Some(root) = call.args.first().and_then(root_ident) {
+                let loc = Loc {
+                    module: frame.module,
+                    line: call.line,
+                };
+                for t in args.iter().skip(1).flatten() {
+                    let note = format!("污点写入缓冲区 {root}");
+                    let t = step(t.clone(), loc.clone(), StepKind::Propagate, note);
+                    merge(state.vars.entry(root.to_string()).or_default(), vec![t]);
+                }
+            }
+        }
         let targets = self.resolve(frame, state, call);
         let mut out = Val::new();
 
@@ -722,6 +796,7 @@ impl<'a> Engine<'a> {
                 }
                 Matcher::Builtin(name) => call.recv.is_none() && !call.is_new && path == *name,
                 Matcher::New(name) => call.is_new && call.name == *name,
+                Matcher::Callee(name) => names(path, &call.name, name),
                 Matcher::Method(name, types, hints) => {
                     call.name == *name
                         && call
@@ -803,6 +878,11 @@ impl<'a> Engine<'a> {
                 .first()
                 .and_then(|a| self.type_of(frame, state, a))
                 .is_some_and(|t| base_name(&t) == "ResponseWriter"),
+            // only a `Location:` header is a redirect
+            (Lang::Php, Vuln::Redirect) if path == "header" => call
+                .args
+                .first()
+                .is_some_and(|a| mentions_literal(a, "location:")),
             (Lang::Python, Vuln::Command) if path.starts_with("subprocess.") => {
                 let shell = call.args.iter().any(|a| {
                     matches!(a, Expr::Kw(k, v) if k == "shell" && matches!(&**v, Expr::Lit(l) if l == "True"))
@@ -877,6 +957,19 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+    }
+}
+
+/// Does a user-written name (`run` or `Db.run`) refer to this call?
+fn names(path: &str, callee: &str, name: &str) -> bool {
+    callee == name || path == name || path.ends_with(&format!(".{name}"))
+}
+
+fn mentions_literal(e: &Expr, needle: &str) -> bool {
+    match e {
+        Expr::Lit(l) => l.to_lowercase().contains(needle),
+        Expr::Union(parts) => parts.iter().any(|p| mentions_literal(p, needle)),
+        _ => false,
     }
 }
 

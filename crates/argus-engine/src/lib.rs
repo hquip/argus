@@ -3,6 +3,7 @@
 mod ir;
 mod lower;
 mod patterns;
+mod rules;
 pub mod sarif;
 mod sca;
 mod secrets;
@@ -14,7 +15,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::time::Instant;
 
+pub use rules::{
+    builtin as builtin_rules, dry_run, dry_run_builtin, parse_rule, RuleInfo, RuleKind, RuleSet,
+    RuleSpec,
+};
 pub use sca::Dependency;
+pub use taint::catalog::MAX_CUSTOM as MAX_CUSTOM_TAINT;
 
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_FILES: usize = 20_000;
@@ -103,10 +109,11 @@ pub struct ScanResult {
     pub files: BTreeMap<String, String>,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Options {
     /// Query api.osv.dev with dependency names and versions.
     pub online: bool,
+    pub rules: RuleSet,
 }
 
 /// Reads scannable text files under `root`. Symlinks are never followed.
@@ -170,17 +177,22 @@ fn code_line(lines: &[&str], line: usize) -> String {
     text.chars().take(300).collect()
 }
 
-fn taint_findings(files: &[(String, String)]) -> Vec<Finding> {
+fn taint_findings(files: &[(String, String)], rules: &RuleSet) -> Vec<Finding> {
     let modules: Vec<_> = files
         .iter()
         .filter_map(|(path, text)| lower::lower(path, text).map(|m| (m, text)))
         .collect();
     let lines: Vec<Vec<&str>> = modules.iter().map(|(_, t)| t.lines().collect()).collect();
     let modules: Vec<_> = modules.into_iter().map(|(m, _)| m).collect();
-    taint::analyze(&modules)
+    let (extra, custom) = rules::taint_extra(rules);
+    taint::analyze(&modules, extra)
         .into_iter()
         .filter_map(|flow| {
             let info = flow.vuln.info();
+            let spec = match flow.vuln {
+                taint::catalog::Vuln::Custom(i) => custom.get(i as usize),
+                _ => None,
+            };
             let trace: Vec<TraceStep> = flow
                 .trace
                 .iter()
@@ -194,7 +206,7 @@ fn taint_findings(files: &[(String, String)]) -> Vec<Finding> {
                 .collect();
             let sink = trace.last()?.clone();
             let source = trace.first()?.clone();
-            Some(Finding {
+            let mut finding = Finding {
                 fingerprint: String::new(),
                 rule_id: info.id.into(),
                 category: Category::Taint,
@@ -211,7 +223,19 @@ fn taint_findings(files: &[(String, String)]) -> Vec<Finding> {
                 remediation: info.remediation.into(),
                 snippet: sink.code,
                 trace,
-            })
+            };
+            if let Some(spec) = spec {
+                finding.rule_id = spec.id.clone();
+                finding.title = spec.title.clone();
+                finding.severity = spec.severity;
+                finding.cwe = spec.cwe.clone();
+                finding.owasp = spec.owasp.clone();
+                finding.remediation = spec.remediation.clone();
+                if !spec.message.is_empty() {
+                    finding.message = spec.message.clone();
+                }
+            }
+            Some(finding)
         })
         .collect()
 }
@@ -262,14 +286,16 @@ pub fn scan(root: &Path, options: Options) -> std::io::Result<ScanResult> {
         }
     }
 
-    let mut findings = taint_findings(&files);
-    findings.extend(patterns::scan(&files));
+    let rules = &options.rules;
+    let mut findings = taint_findings(&files, rules);
+    findings.extend(patterns::scan(&files, &rules.custom));
     let (secret_findings, redacted) = secrets::scan(&files);
     findings.extend(secret_findings);
     let (dependencies, dependency_findings) =
         sca::scan(&files, options.online, &mut result.warnings);
     result.dependencies = dependencies;
     findings.extend(dependency_findings);
+    findings.retain(|f| !rules.disabled.contains(&f.rule_id));
 
     // Secrets must not leak through snippets of other findings.
     for f in &mut findings {

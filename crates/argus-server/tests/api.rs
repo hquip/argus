@@ -183,3 +183,110 @@ async fn rejects_cross_site_rebinding_and_bad_input() {
     let (code, _) = call(&router, "GET", "/api/scans/..%2F..%2Fetc", None).await;
     assert_eq!(code, StatusCode::NOT_FOUND);
 }
+
+const RULE: &str = "id: custom/no-md5-name\ntitle: 禁止 md5 命名\nseverity: critical\nlanguages: [python]\npattern: 'legacy_md5'\n";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rules_center_crud_toggle_test_and_persistence() {
+    let data = temp("rules");
+    let router1 = app(data.clone());
+    let (code, list) = call(&router1, "GET", "/api/rules", None).await;
+    assert_eq!(code, StatusCode::OK);
+    let builtin = list["rules"].as_array().unwrap().len();
+    assert!(builtin > 25);
+
+    let (code, created) = call(&router1, "POST", "/api/rules", Some(json!({"yaml": RULE}))).await;
+    assert_eq!(code, StatusCode::CREATED, "{created}");
+    assert_eq!(created["source"], "custom");
+    assert_eq!(created["enabled"], true);
+    let (code, _) = call(&router1, "POST", "/api/rules", Some(json!({"yaml": RULE}))).await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    let (code, error) = call(
+        &router1,
+        "POST",
+        "/api/rules",
+        Some(json!({"yaml": "id: custom/x"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert!(error["error"].as_str().unwrap().contains("YAML"));
+
+    let (code, tested) = call(
+        &router1,
+        "POST",
+        "/api/rules/test",
+        Some(json!({"yaml": RULE, "language": "python", "code": "a = 1\nlegacy_md5(a)\n"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{tested}");
+    assert_eq!(tested["findings"][0]["line"], 2);
+    let (_, tested) = call(
+        &router1,
+        "POST",
+        "/api/rules/test",
+        Some(json!({"id": "taint/command-injection", "language": "php",
+                    "code": "<?php\nsystem($_GET['c']);\n"})),
+    )
+    .await;
+    assert_eq!(tested["findings"].as_array().unwrap().len(), 1, "{tested}");
+
+    let edited = RULE.replace("critical", "low");
+    let (code, updated) = call(
+        &router1,
+        "PUT",
+        "/api/rules/custom/no-md5-name",
+        Some(json!({"yaml": edited})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(updated["severity"], "low");
+    for (path, yaml) in [
+        (
+            "/api/rules/custom/no-md5-name",
+            RULE.replace("no-md5-name", "other"),
+        ),
+        ("/api/rules/pattern/weak-hash", edited.clone()),
+    ] {
+        let (code, _) = call(&router1, "PUT", path, Some(json!({"yaml": yaml}))).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{path}");
+    }
+    let (code, _) = call(&router1, "DELETE", "/api/rules/pattern/weak-hash", None).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+
+    let (code, toggled) = call(
+        &router1,
+        "PUT",
+        "/api/rules/taint/sql-injection/toggle",
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(toggled["enabled"], false);
+    let (code, _) = call(
+        &router1,
+        "PUT",
+        "/api/rules/taint/nope/toggle",
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+
+    // both the switch and the custom rule survive a restart and shape new scans
+    let router2 = app(data.clone());
+    let (_, entry) = call(&router2, "GET", "/api/rules/taint/sql-injection", None).await;
+    assert_eq!(entry["enabled"], false);
+    let (_, entry) = call(&router2, "GET", "/api/rules/custom/no-md5-name", None).await;
+    assert_eq!(entry["severity"], "low");
+    let scan = demo_scan(&router2).await;
+    let findings = scan["findings"].as_array().unwrap();
+    assert!(!findings.is_empty());
+    assert!(findings
+        .iter()
+        .all(|f| f["rule_id"] != "taint/sql-injection"));
+
+    let (code, _) = call(&router2, "DELETE", "/api/rules/custom/no-md5-name", None).await;
+    assert_eq!(code, StatusCode::NO_CONTENT);
+    let (_, list) = call(&router2, "GET", "/api/rules", None).await;
+    assert_eq!(list["rules"].as_array().unwrap().len(), builtin);
+    std::fs::remove_dir_all(data).unwrap();
+}
