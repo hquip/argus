@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, CATEGORY_LABEL, formatTime, SEVERITIES, SEVERITY_LABEL, STATUSES, STATUS_LABEL, type Category, type Overview, type Scan } from "./api";
-import { Card, Empty, Icon, SeverityCounts, StateBadge } from "./ui";
+import { useTheme } from "./theme";
+import { Card, Empty, Icon, SeverityBar, SeverityCounts, StateBadge } from "./ui";
 
 /** Loads data and keeps polling while `busy` says work is still in progress. */
 export function useLoad<T>(load: () => Promise<T>, busy: (data: T) => boolean) {
@@ -31,37 +32,6 @@ export function useLoad<T>(load: () => Promise<T>, busy: (data: T) => boolean) {
 
 const pending = (s: Scan) => s.state === "queued" || s.state === "running";
 
-function Donut({ counts }: { counts: Overview["severity"] }) {
-  const total = SEVERITIES.reduce((n, s) => n + (counts[s] ?? 0), 0);
-  let offset = 0;
-  return (
-    <div className="donut">
-      <svg viewBox="0 0 42 42">
-        <circle cx="21" cy="21" r="15.915" className="track" />
-        {SEVERITIES.map((s) => {
-          const share = total ? ((counts[s] ?? 0) / total) * 100 : 0;
-          const ring = (
-            <circle key={s} cx="21" cy="21" r="15.915" className={`ring ring-${s}`} strokeDasharray={`${share} ${100 - share}`} strokeDashoffset={25 - offset} />
-          );
-          offset += share;
-          return share ? ring : null;
-        })}
-        <text x="21" y="21.5" className="donut-n">{total}</text>
-        <text x="21" y="26.5" className="donut-l">未关闭</text>
-      </svg>
-      <ul>
-        {SEVERITIES.map((s) => (
-          <li key={s}>
-            <i className={`dot bg-${s}`} />
-            {SEVERITY_LABEL[s]}
-            <b>{counts[s] ?? 0}</b>
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
-}
-
 function Bars({ rows }: { rows: { label: string; value: number; tone?: string }[] }) {
   const max = Math.max(1, ...rows.map((r) => r.value));
   return (
@@ -80,16 +50,50 @@ function Bars({ rows }: { rows: { label: string; value: number; tone?: string }[
   );
 }
 
+function Rows({ rows }: { rows: { label: string; value: number; tone?: string }[] }) {
+  return (
+    <ul className="rows">
+      {rows.map((r) => (
+        <li key={r.label}>
+          {r.tone && <i className={`dot bg-${r.tone}`} />}
+          <span>{r.label}</span>
+          <b>{r.value}</b>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function Breakdown({ counts }: { counts: Overview["severity"] }) {
+  const max = Math.max(1, ...SEVERITIES.map((s) => counts[s] ?? 0));
+  return (
+    <ul className="breakdown">
+      {SEVERITIES.map((s) => (
+        <li key={s}>
+          <span><i className={`dot bg-${s}`} />{SEVERITY_LABEL[s]}</span>
+          <svg viewBox="0 0 100 6" preserveAspectRatio="none">
+            <rect className="track" width="100" height="6" />
+            <rect className={`seg-${s}`} width={((counts[s] ?? 0) / max) * 100} height="6" />
+          </svg>
+          <b>{counts[s] ?? 0}</b>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 export function ScanTable({ scans, onDelete }: { scans: Scan[]; onDelete?: (s: Scan) => void }) {
   if (!scans.length) return <Empty>还没有扫描记录。点击右上角「新建扫描」开始。</Empty>;
+  const light = useTheme() === "light";
+  const languages = light || !!onDelete;
   return (
     <table className="table">
       <thead>
         <tr>
           <th>项目</th>
           <th>状态</th>
-          <th>未关闭问题（严重 / 高 / 中 / 低）</th>
-          <th>语言</th>
+          <th>{light ? "未关闭问题（严重 / 高 / 中 / 低）" : "严重 / 高 / 中 / 低"}</th>
+          {languages && <th>语言</th>}
           <th>时间</th>
           {onDelete && <th />}
         </tr>
@@ -106,7 +110,7 @@ export function ScanTable({ scans, onDelete }: { scans: Scan[]; onDelete?: (s: S
               {s.error && <small className="danger">{s.error}</small>}
             </td>
             <td>{s.state === "done" ? <SeverityCounts counts={s.active} /> : "—"}</td>
-            <td className="muted">{Object.keys(s.languages).join("、") || "—"}</td>
+            {languages && <td className="muted">{Object.keys(s.languages).join("、") || "—"}</td>}
             <td className="muted nowrap">{formatTime(s.created_at)}</td>
             {onDelete && (
               <td>
@@ -131,6 +135,7 @@ export function ScanTable({ scans, onDelete }: { scans: Scan[]; onDelete?: (s: S
 
 export function Dashboard({ onNew }: { onNew: () => void }) {
   const { data, error } = useLoad(api.overview, (d) => d.recent.some(pending));
+  const light = useTheme() === "light";
   if (!data) return <Empty>{error || "加载中…"}</Empty>;
   if (!data.scans)
     return (
@@ -144,34 +149,78 @@ export function Dashboard({ onNew }: { onNew: () => void }) {
       </div>
     );
   const open = SEVERITIES.reduce((n, s) => n + (data.severity[s] ?? 0), 0);
+  if (!light) {
+    const facts = [
+      { label: "项目", value: data.projects },
+      { label: "扫描次数", value: data.scans },
+      { label: "代码行数", value: Object.values(data.languages).reduce<number>((n, v) => n + (v ?? 0), 0) },
+      ...STATUSES.map((s) => ({ label: STATUS_LABEL[s], value: data.status[s] ?? 0 })),
+    ];
+    return (
+      <div className="stack">
+        <section className="card lead">
+          <div className="lead-main">
+            <div className="total">
+              <span>未关闭问题</span>
+              <strong>{open}</strong>
+              <small>{(data.severity.critical ?? 0) + (data.severity.high ?? 0)} 项为严重或高危</small>
+            </div>
+            <Breakdown counts={data.severity} />
+          </div>
+          <dl className="facts">
+            {facts.map((f) => (
+              <div key={f.label}>
+                <dt>{f.label}</dt>
+                <dd>{f.value.toLocaleString()}</dd>
+              </div>
+            ))}
+          </dl>
+        </section>
+        <div className="columns">
+          <Card title="最近扫描" extra={<a href="#/scans">查看全部</a>}>
+            <ScanTable scans={data.recent} />
+          </Card>
+          <div className="stack">
+            <Card title="高频问题类型">
+              <Rows rows={data.top.map((t) => ({ label: t.title, value: t.count, tone: t.severity }))} />
+            </Card>
+            <Card title="检测来源">
+              <Rows rows={(Object.keys(CATEGORY_LABEL) as Category[]).map((c) => ({ label: CATEGORY_LABEL[c], value: data.category[c] ?? 0 }))} />
+            </Card>
+          </div>
+        </div>
+      </div>
+    );
+  }
   const stats = [
-    { label: "未关闭问题", value: open, hint: `待确认 ${data.status.open ?? 0} · 已确认 ${data.status.confirmed ?? 0}`, tone: "accent" },
-    { label: "严重", value: data.severity.critical ?? 0, hint: "建议立即处理", tone: "critical" },
-    { label: "高危", value: data.severity.high ?? 0, hint: "建议本迭代修复", tone: "high" },
-    { label: "项目", value: data.projects, hint: `累计 ${data.scans} 次扫描`, tone: "plain" },
+    { label: "未关闭问题", value: open, hint: `待确认 ${data.status.open ?? 0} · 已确认 ${data.status.confirmed ?? 0}` },
+    { label: "严重 + 高危", value: (data.severity.critical ?? 0) + (data.severity.high ?? 0), hint: "建议优先处理" },
+    { label: "项目", value: data.projects, hint: `累计 ${data.scans} 次扫描` },
+    { label: "代码行数", value: Object.values(data.languages).reduce<number>((n, v) => n + (v ?? 0), 0), hint: Object.keys(data.languages).join(" · ") },
   ];
   return (
     <div className="stack">
-      <div className="stats">
-        {stats.map((s) => (
-          <div key={s.label} className={`stat tone-${s.tone}`}>
-            <span>{s.label}</span>
-            <strong>{s.value}</strong>
-            <small>{s.hint}</small>
-          </div>
-        ))}
-      </div>
+      <section className="summary">
+        <div className="stats">
+          {stats.map((s) => (
+            <div key={s.label}>
+              <span>{s.label}</span>
+              <strong>{s.value.toLocaleString()}</strong>
+              <small>{s.hint}</small>
+            </div>
+          ))}
+        </div>
+        <SeverityBar counts={data.severity} />
+      </section>
       <div className="grid-3">
-        <Card title="严重级别分布">
-          <Donut counts={data.severity} />
+        <Card title="高频问题类型">
+          <Bars rows={data.top.map((t) => ({ label: t.title, value: t.count, tone: `fill-${t.severity}` }))} />
         </Card>
         <Card title="检测来源">
           <Bars rows={(Object.keys(CATEGORY_LABEL) as Category[]).map((c) => ({ label: CATEGORY_LABEL[c], value: data.category[c] ?? 0 }))} />
-          <h3>处理进度</h3>
-          <Bars rows={STATUSES.map((s) => ({ label: STATUS_LABEL[s], value: data.status[s] ?? 0, tone: `st-${s}` }))} />
         </Card>
-        <Card title="高频问题类型">
-          <Bars rows={data.top.map((t) => ({ label: t.title, value: t.count, tone: `fill-${t.severity}` }))} />
+        <Card title="处理进度">
+          <Bars rows={STATUSES.map((s) => ({ label: STATUS_LABEL[s], value: data.status[s] ?? 0, tone: `st-${s}` }))} />
         </Card>
       </div>
       <Card title="最近扫描" extra={<a href="#/scans">查看全部</a>}>

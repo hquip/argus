@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, CATEGORY_LABEL, SEVERITIES, SEVERITY_LABEL, STATUSES, STATUS_LABEL, type Category, type Finding, type Scan, type Severity, type Status } from "./api";
 import { CodeView, type Mark } from "./code";
 import { useLoad } from "./pages";
+import { useTheme } from "./theme";
 import { Card, Empty, Icon, SeverityBadge, StateBadge } from "./ui";
 
 const KIND_LABEL = { source: "污点源", propagate: "传播", call: "跨函数", sink: "危险点" };
@@ -10,6 +11,7 @@ function Detail({ scan, finding, onTriage }: { scan: Scan; finding: Finding; onT
   const [step, setStep] = useState(finding.trace.length - 1);
   const [note, setNote] = useState(finding.note);
   const [sources, setSources] = useState<Record<string, string>>({});
+  const light = useTheme() === "light";
   const current = finding.trace[step];
   const file = current?.file ?? finding.file;
   const focus = current?.line ?? finding.line;
@@ -55,31 +57,47 @@ function Detail({ scan, finding, onTriage }: { scan: Scan; finding: Finding; onT
         </div>
       </div>
 
-      {finding.trace.length > 0 && (
-        <div className="flow">
-          <h3>数据流证据 · {finding.trace.length} 步</h3>
-          <ol>
-            {finding.trace.map((t, i) => (
-              <li key={i} className={`k-${t.kind} ${i === step ? "on" : ""}`}>
-                <button onClick={() => setStep(i)}>
-                  <b>{i + 1}</b>
-                  <span className="flow-kind">{KIND_LABEL[t.kind]}</span>
-                  <span className="flow-note">{t.note}</span>
-                  <span className="loc">{t.file}:{t.line}</span>
-                  <code>{t.code}</code>
-                </button>
-              </li>
-            ))}
-          </ol>
+      <div className={`evidence ${finding.trace.length ? "" : "solo"}`}>
+        {finding.trace.length > 0 && (
+          <div className="flow">
+            <h3>数据流 · {finding.trace.length} 步</h3>
+            <ol>
+              {finding.trace.map((t, i) => (
+                <li key={i} className={`k-${t.kind} ${i === step ? "on" : ""}`}>
+                  {light ? (
+                    <button onClick={() => setStep(i)}>
+                      <b>{i + 1}</b>
+                      <span className="flow-body">
+                        <span className="flow-top">
+                          <span className="flow-kind">{KIND_LABEL[t.kind]}</span>
+                          <span className="loc">{t.file}:{t.line}</span>
+                        </span>
+                        <span className="flow-note">{t.note}</span>
+                        <code>{t.code}</code>
+                      </span>
+                    </button>
+                  ) : (
+                    <button onClick={() => setStep(i)} title={`${t.note}\n${t.code}`}>
+                      <span className="flow-top">
+                        <b>{i + 1}</b>
+                        <span className="flow-kind">{KIND_LABEL[t.kind]}</span>
+                      </span>
+                      <span className="flow-note">{t.note}</span>
+                      <span className="loc">{t.file}:{t.line}</span>
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ol>
+          </div>
+        )}
+        <div className="viewer">
+          <div className="viewer-bar">
+            <span>{file}</span>
+            <span className="muted">第 {focus} 行</span>
+          </div>
+          {sources[file] === undefined ? <Empty>加载源码…</Empty> : <CodeView source={sources[file]} marks={marks} focus={focus} />}
         </div>
-      )}
-
-      <div className="viewer">
-        <div className="viewer-bar">
-          <span>{file}</span>
-          <span className="muted">第 {focus} 行</span>
-        </div>
-        {sources[file] === undefined ? <Empty>加载源码…</Empty> : <CodeView source={sources[file]} marks={marks} focus={focus} />}
       </div>
 
       <div className="fix">

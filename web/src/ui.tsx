@@ -15,6 +15,8 @@ const PATHS = {
   close: "M6 6l12 12M18 6L6 18",
   shield: "M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z",
   back: "M15 6l-6 6 6 6",
+  sun: "M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4",
+  moon: "M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z",
 };
 
 export function Icon({ name, size = 16 }: { name: keyof typeof PATHS; size?: number }) {
@@ -59,5 +61,33 @@ export const Card = ({ title, extra, children, className = "" }: { title?: React
     {children}
   </section>
 );
+
+export function SeverityBar({ counts }: { counts: Counts }) {
+  const total = SEVERITIES.reduce((n, s) => n + (counts[s] ?? 0), 0);
+  let x = 0;
+  return (
+    <div className="sevbar">
+      <svg viewBox="0 0 1000 8" preserveAspectRatio="none" role="img" aria-label="严重级别分布">
+        <rect className="track" width="1000" height="8" />
+        {SEVERITIES.map((s) => {
+          const width = total ? ((counts[s] ?? 0) / total) * 1000 : 0;
+          const part = <rect key={s} className={`seg-${s}`} x={x} width={Math.max(0, width - 2)} height="8" />;
+          x += width;
+          return part;
+        })}
+      </svg>
+      <ul>
+        {SEVERITIES.map((s) => (
+          <li key={s}>
+            <i className={`dot bg-${s}`} />
+            {SEVERITY_LABEL[s]}
+            <b>{counts[s] ?? 0}</b>
+            <small>{total ? Math.round(((counts[s] ?? 0) / total) * 100) : 0}%</small>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
 
 export const Empty = ({ children }: { children: ReactNode }) => <div className="empty">{children}</div>;

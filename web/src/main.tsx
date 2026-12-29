@@ -3,8 +3,11 @@ import { createRoot } from "react-dom/client";
 import { api, type Meta, type Scan } from "./api";
 import { ScanDetail } from "./detail";
 import { Dashboard, Scans } from "./pages";
+import { ThemeContext, useThemeState } from "./theme";
 import { Icon } from "./ui";
-import "./style.css";
+import "./themes/shared.css";
+import "./themes/light.css";
+import "./themes/dark.css";
 
 const SOURCES = [
   { id: "git", label: "Git 仓库", icon: "git" },
@@ -107,31 +110,74 @@ function App() {
   }, []);
   const id = hash.match(/^#\/scans\/([\w-]+)/)?.[1];
   const scans = hash.startsWith("#/scans");
+  const [theme, toggleTheme] = useThemeState();
+  const light = theme === "light";
+  const themeLabel = light ? "切换到深色主题" : "切换到浅色主题";
+  const themeToggle = (
+    <button type="button" className="icon-btn theme-toggle" onClick={toggleTheme} title={themeLabel} aria-label={themeLabel}>
+      <Icon name={light ? "moon" : "sun"} />
+    </button>
+  );
+  const newScan = (
+    <button className="btn primary" onClick={() => setModal(true)}><Icon name="plus" /> 新建扫描</button>
+  );
+  const engine = meta ? "引擎就绪" : "连接中";
   return (
-    <div className="app">
-      <aside>
-        <a href="#/" className="brand">
-          <img src="/favicon.svg" alt="" width="30" height="30" />
-          <span>Argus<small>代码审计平台</small></span>
-        </a>
-        <nav>
-          <a href="#/" className={scans ? "" : "on"}><Icon name="dashboard" /> 总览</a>
-          <a href="#/scans" className={scans ? "on" : ""}><Icon name="scans" /> 扫描任务</a>
-        </nav>
-        <footer>
-          <span><i className={`dot ${meta ? "bg-ok" : "bg-critical"}`} />{meta ? "引擎就绪" : "连接中"}</span>
-          <small>v{meta?.version ?? "—"} · {meta?.online ? "OSV 在线" : "离线"}</small>
-        </footer>
-      </aside>
-      <main>
-        <header className="topbar">
-          <h1>{id ? "扫描结果" : scans ? "扫描任务" : "安全总览"}</h1>
-          <button className="btn primary" onClick={() => setModal(true)}><Icon name="plus" /> 新建扫描</button>
-        </header>
-        {id ? <ScanDetail key={id} id={id} /> : scans ? <Scans /> : <Dashboard onNew={() => setModal(true)} />}
-      </main>
-      {modal && <NewScan meta={meta} onClose={() => setModal(false)} />}
-    </div>
+    <ThemeContext value={theme}>
+      <div className="app">
+        {light ? (
+          <header className="nav">
+            <a href="#/" className="brand">
+              <img src="/favicon.svg" alt="" width="22" height="22" />
+              Argus
+            </a>
+            <nav>
+              <a href="#/" className={scans ? "" : "on"}>总览</a>
+              <a href="#/scans" className={scans ? "on" : ""}>扫描任务</a>
+            </nav>
+            <span className="engine">
+              <i className={`dot ${meta ? "bg-ok" : "bg-critical"}`} />
+              {engine} · v{meta?.version ?? "—"} · {meta?.online ? "OSV 在线" : "离线"}
+            </span>
+            {themeToggle}
+            {newScan}
+          </header>
+        ) : (
+          <aside>
+            <a href="#/" className="brand" title="Argus">
+              <img src="/favicon-dark.svg" alt="Argus" width="28" height="28" />
+            </a>
+            <nav>
+              <a href="#/" className={scans ? "" : "on"} title="总览"><Icon name="dashboard" size={18} /><span>总览</span></a>
+              <a href="#/scans" className={scans ? "on" : ""} title="扫描任务"><Icon name="scans" size={18} /><span>扫描</span></a>
+            </nav>
+            <footer title={`${engine} · ${meta?.online ? "OSV 在线" : "离线"}`}>
+              <i className={`dot ${meta ? "ready" : ""}`} />
+              <small>v{meta?.version ?? "—"}</small>
+            </footer>
+          </aside>
+        )}
+        <main>
+          {light ? (
+            !id && <h1>{scans ? "扫描任务" : "安全总览"}</h1>
+          ) : (
+            <header className="topbar">
+              <h1>
+                <span>Argus</span>
+                <em>/</em>
+                {id ? <><a href="#/scans">扫描任务</a><em>/</em>扫描结果</> : scans ? "扫描任务" : "安全总览"}
+              </h1>
+              <div className="actions">
+                {themeToggle}
+                {newScan}
+              </div>
+            </header>
+          )}
+          {id ? <ScanDetail key={id} id={id} /> : scans ? <Scans /> : <Dashboard onNew={() => setModal(true)} />}
+        </main>
+        {modal && <NewScan meta={meta} onClose={() => setModal(false)} />}
+      </div>
+    </ThemeContext>
   );
 }
 
