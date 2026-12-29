@@ -1,5 +1,6 @@
 //! Argus HTTP server: JSON API plus the embedded single-page console.
 
+mod ai;
 mod intake;
 mod registry;
 mod store;
@@ -45,6 +46,8 @@ struct App {
     config: Config,
     store: Store,
     rules: registry::Registry,
+    ai: ai::Ai,
+    ai_calls: Arc<Semaphore>,
     workers: Semaphore,
 }
 
@@ -298,6 +301,7 @@ async fn get_scan(
     let mut body = summary(&scan, &triage);
     if scan.state == ScanState::Done {
         let result = app.store.result(&id)?;
+        let opinions = app.ai.opinions(&id);
         let findings: Vec<Value> = result
             .findings
             .iter()
@@ -306,6 +310,7 @@ async fn get_scan(
                 let t = triage.get(&f.fingerprint).cloned().unwrap_or_default();
                 v["status"] = json!(t.status);
                 v["note"] = json!(t.note);
+                v["ai"] = json!(opinions.get(&f.fingerprint));
                 v
             })
             .collect();
@@ -322,6 +327,7 @@ async fn delete_scan(
 ) -> ApiResult<StatusCode> {
     find(&app, &id)?;
     app.store.delete(&id)?;
+    app.ai.forget(&id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -486,10 +492,13 @@ async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response 
 pub fn router(config: Config) -> io::Result<Router> {
     let store = Store::open(&config.data_dir)?;
     let rules = registry::Registry::open(&config.data_dir)?;
+    let ai = ai::Ai::open(&config.data_dir)?;
     let app = Arc::new(App {
         config,
         store,
         rules,
+        ai,
+        ai_calls: Arc::new(Semaphore::new(2)),
         workers: Semaphore::new(2),
     });
     Ok(Router::new()
@@ -505,6 +514,7 @@ pub fn router(config: Config) -> io::Result<Router> {
         .route("/api/scans/{id}/triage", put(triage))
         .route("/api/scans/{id}/sarif", get(export_sarif))
         .merge(registry::routes())
+        .merge(ai::routes())
         .fallback(assets)
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app))

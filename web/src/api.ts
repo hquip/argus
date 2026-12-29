@@ -26,6 +26,7 @@ export interface Finding {
   remediation: string;
   snippet: string;
   trace: TraceStep[];
+  ai?: AiOpinion | null;
   status: Status;
   note: string;
 }
@@ -86,6 +87,28 @@ export interface Rule {
   enabled: boolean;
 }
 
+export type Verdict = "true_positive" | "false_positive" | "needs_review";
+
+export interface AiOpinion {
+  verdict: Verdict;
+  confidence: number;
+  summary: string;
+  remediation: string;
+  suggested_patch: string;
+  model: string;
+  created_at: number;
+}
+
+export interface AiSettings {
+  base_url: string;
+  model: string;
+  enabled: boolean;
+  timeout: number;
+  api_key_set: boolean;
+}
+
+export type AiSettingsUpdate = Partial<Omit<AiSettings, "api_key_set">> & { api_key?: string };
+
 export interface Meta {
   version: string;
   online: boolean;
@@ -129,6 +152,18 @@ export const api = {
     request<Rule>(`/api/rules/${id}/toggle`, { method: "PUT", body: JSON.stringify({ enabled }) }),
   testRule: (body: { yaml?: string; id?: string; language: string; code: string }) =>
     request<{ findings: Finding[] }>("/api/rules/test", { method: "POST", body: JSON.stringify(body) }),
+  aiSettings: () => request<AiSettings>("/api/settings/ai"),
+  saveAiSettings: (body: AiSettingsUpdate) =>
+    request<AiSettings>("/api/settings/ai", { method: "PUT", body: JSON.stringify(body) }),
+  testAiSettings: (body: AiSettingsUpdate) =>
+    request<{ model: string; reply: string }>("/api/settings/ai/test", { method: "POST", body: JSON.stringify(body) }),
+  aiTriage: (scan: string, fingerprint: string) =>
+    request<AiOpinion>(`/api/scans/${scan}/findings/${fingerprint}/ai-triage`, { method: "POST" }),
+  aiTriageBatch: (scan: string) =>
+    request<{ done: number; failed: number; remaining: number; error: string | null }>(`/api/scans/${scan}/ai-triage`, {
+      method: "POST",
+      body: "{}",
+    }),
   triage: (id: string, fingerprints: string[], status: Status, note?: string) =>
     request<void>(`/api/scans/${id}/triage`, {
       method: "PUT",

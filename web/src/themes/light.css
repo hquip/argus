@@ -222,6 +222,23 @@
   .hit small { grid-column: 2; color: var(--muted); }
   .editor pre { background: var(--subtle); }
 
+  .settings { max-width: 640px; }
+  .settings form { display: grid; gap: 14px; margin: 14px 0; }
+  .check { display: flex; gap: 8px; align-items: center; }
+  .ai-btn { margin-left: auto; white-space: nowrap; }
+  .ai-card { display: grid; gap: 8px; min-width: 0; padding: 14px 16px; border: 1px solid var(--line); border-left: 2px solid var(--medium); border-radius: 8px; }
+  .ai-card.true_positive { border-left-color: var(--critical); }
+  .ai-card.false_positive { border-left-color: var(--low); }
+  .ai-card header, .patch-bar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  .ai-card header small { margin-left: auto; }
+  .ai-card h3, .ai-card p { margin: 0; }
+  .ai-card p { white-space: pre-wrap; word-break: break-word; }
+  .patch-bar { justify-content: space-between; }
+  .patch { margin: 0; padding: 10px 14px; border: 1px solid var(--line); border-radius: 6px; font: 12.5px/1.65 var(--mono); overflow-x: auto; }
+  .patch .add { color: var(--ok, #4ade80); }
+  .patch .del { color: var(--critical); }
+  .alert a { text-decoration: underline; }
+
   @media (max-width: 1100px) {
     .grid-3, .evidence { grid-template-columns: minmax(0, 1fr); }
     .stats { grid-template-columns: repeat(2, 1fr); }

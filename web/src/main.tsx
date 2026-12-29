@@ -4,6 +4,7 @@ import { api, type Meta, type Scan } from "./api";
 import { ScanDetail } from "./detail";
 import { Dashboard, Scans } from "./pages";
 import { Rules } from "./rules";
+import { Settings } from "./settings";
 import { ThemeContext, useThemeState } from "./theme";
 import { Icon } from "./ui";
 import "./themes/shared.css";
@@ -112,8 +113,9 @@ function App() {
   const id = hash.match(/^#\/scans\/([\w-]+)/)?.[1];
   const scans = hash.startsWith("#/scans");
   const rules = hash.startsWith("#/rules");
-  const overview = !scans && !rules;
-  const title = rules ? "规则中心" : scans ? "扫描任务" : "安全总览";
+  const settings = hash.startsWith("#/settings");
+  const overview = !scans && !rules && !settings;
+  const title = settings ? "设置" : rules ? "规则中心" : scans ? "扫描任务" : "安全总览";
   const [theme, toggleTheme] = useThemeState();
   const light = theme === "light";
   const themeLabel = light ? "切换到深色主题" : "切换到浅色主题";
@@ -139,6 +141,7 @@ function App() {
               <a href="#/" className={overview ? "on" : ""}>总览</a>
               <a href="#/scans" className={scans ? "on" : ""}>扫描任务</a>
               <a href="#/rules" className={rules ? "on" : ""}>规则中心</a>
+              <a href="#/settings" className={settings ? "on" : ""}>设置</a>
             </nav>
             <span className="engine">
               <i className={`dot ${meta ? "bg-ok" : "bg-critical"}`} />
@@ -156,6 +159,7 @@ function App() {
               <a href="#/" className={overview ? "on" : ""} title="总览"><Icon name="dashboard" size={18} /><span>总览</span></a>
               <a href="#/scans" className={scans ? "on" : ""} title="扫描任务"><Icon name="scans" size={18} /><span>扫描</span></a>
               <a href="#/rules" className={rules ? "on" : ""} title="规则中心"><Icon name="rules" size={18} /><span>规则</span></a>
+              <a href="#/settings" className={settings ? "on" : ""} title="设置 / AI 配置"><Icon name="settings" size={18} /><span>设置</span></a>
             </nav>
             <footer title={`${engine} · ${meta?.online ? "OSV 在线" : "离线"}`}>
               <i className={`dot ${meta ? "ready" : ""}`} />
@@ -179,7 +183,7 @@ function App() {
               </div>
             </header>
           )}
-          {id ? <ScanDetail key={id} id={id} /> : rules ? <Rules /> : scans ? <Scans /> : <Dashboard onNew={() => setModal(true)} />}
+          {id ? <ScanDetail key={id} id={id} /> : rules ? <Rules /> : settings ? <Settings /> : scans ? <Scans /> : <Dashboard onNew={() => setModal(true)} />}
         </main>
         {modal && <NewScan meta={meta} onClose={() => setModal(false)} />}
       </div>

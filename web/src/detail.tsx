@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { AiCard } from "./ai";
 import { api, CATEGORY_LABEL, SEVERITIES, SEVERITY_LABEL, STATUSES, STATUS_LABEL, type Category, type Finding, type Scan, type Severity, type Status } from "./api";
 import { CodeView, type Mark } from "./code";
 import { useLoad } from "./pages";
@@ -7,7 +8,20 @@ import { Card, Empty, Icon, SeverityBadge, StateBadge } from "./ui";
 
 const KIND_LABEL = { source: "污点源", propagate: "传播", call: "跨函数", sink: "危险点" };
 
-function Detail({ scan, finding, onTriage }: { scan: Scan; finding: Finding; onTriage: (status: Status, note: string) => void }) {
+function Detail({ scan, finding, onTriage, onAssessed }: { scan: Scan; finding: Finding; onTriage: (status: Status, note: string) => void; onAssessed: () => void }) {
+  const [asking, setAsking] = useState(false);
+  const [aiError, setAiError] = useState("");
+  const assess = async () => {
+    setAsking(true);
+    setAiError("");
+    try {
+      await api.aiTriage(scan.id, finding.fingerprint);
+      onAssessed();
+    } catch (e) {
+      setAiError((e as Error).message);
+    }
+    setAsking(false);
+  };
   const [step, setStep] = useState(finding.trace.length - 1);
   const [note, setNote] = useState(finding.note);
   const [sources, setSources] = useState<Record<string, string>>({});
@@ -54,8 +68,18 @@ function Detail({ scan, finding, onTriage }: { scan: Scan; finding: Finding; onT
             onChange={(e) => setNote(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && onTriage(finding.status, note)}
           />
+          <button className="btn ai-btn" disabled={asking} onClick={assess}>
+            <Icon name="ai" /> {asking ? "研判中…" : finding.ai ? "重新研判" : "AI 研判"}
+          </button>
         </div>
       </div>
+
+      {aiError && (
+        <div className="alert">
+          {aiError} <a href="#/settings">前往 AI 配置</a>
+        </div>
+      )}
+      {finding.ai && <AiCard ai={finding.ai} />}
 
       <div className={`evidence ${finding.trace.length ? "" : "solo"}`}>
         {finding.trace.length > 0 && (
@@ -193,7 +217,7 @@ function Findings({ scan, reload }: { scan: Scan; reload: () => void }) {
           ))}
           {!shown.length && <Empty>{all.length ? "没有符合筛选条件的问题" : "未发现问题"}</Empty>}
         </div>
-        {current ? <Detail key={current.fingerprint} scan={scan} finding={current} onTriage={(s, n) => triage(current, s, n)} /> : <div className="detail" />}
+        {current ? <Detail key={current.fingerprint} scan={scan} finding={current} onTriage={(s, n) => triage(current, s, n)} onAssessed={reload} /> : <div className="detail" />}
       </div>
     </>
   );
@@ -231,6 +255,23 @@ export function ScanDetail({ id }: { id: string }) {
   const load = useCallback(() => api.scan(id), [id]);
   const { data: scan, error, reload } = useLoad(load, (s) => s.state === "queued" || s.state === "running");
   const [tab, setTab] = useState<"findings" | "deps">("findings");
+  const [batching, setBatching] = useState(false);
+  const [batch, setBatch] = useState<{ error: boolean; text: string }>();
+  const assessAll = async () => {
+    setBatching(true);
+    setBatch(undefined);
+    try {
+      const r = await api.aiTriageBatch(id);
+      const text = r.done || r.failed
+        ? `已研判 ${r.done} 项${r.failed ? `，失败 ${r.failed} 项（${r.error}）` : ""}，剩余 ${r.remaining} 项严重/高危待研判`
+        : "没有待研判的严重/高危问题";
+      setBatch({ error: r.failed > 0, text });
+      reload();
+    } catch (e) {
+      setBatch({ error: true, text: (e as Error).message });
+    }
+    setBatching(false);
+  };
   if (!scan) return <Empty>{error || "加载中…"}</Empty>;
   return (
     <div className="stack">
@@ -248,11 +289,21 @@ export function ScanDetail({ id }: { id: string }) {
           </p>
         </div>
         {scan.state === "done" && (
+          <button className="btn" disabled={batching} onClick={assessAll} title="研判尚未处理的严重/高危代码问题，每次最多 10 项">
+            <Icon name="ai" /> {batching ? "批量研判中…" : "AI 批量研判"}
+          </button>
+        )}
+        {scan.state === "done" && (
           <a className="btn" href={`/api/scans/${scan.id}/sarif`} download>
             <Icon name="download" /> 导出 SARIF
           </a>
         )}
       </div>
+      {batch && (
+        <div className={`alert ${batch.error ? "" : "warn"}`} role="status">
+          {batch.text} {batch.error && <a href="#/settings">前往 AI 配置</a>}
+        </div>
+      )}
       {scan.warnings?.map((w) => <div key={w} className="alert warn">{w}</div>)}
       {scan.state === "failed" && <div className="alert">{scan.error}</div>}
       {(scan.state === "queued" || scan.state === "running") && (

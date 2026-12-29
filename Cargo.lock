@@ -142,6 +142,7 @@ dependencies = [
  "tar",
  "tokio",
  "tower",
+ "ureq",
  "zip",
 ]
 

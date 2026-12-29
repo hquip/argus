@@ -33,6 +33,7 @@ argus scan path/to/project --format sarif -o argus.sarif --fail-on high   # CI �
 - 研判状态：待确认 / 确认 / 误报 / 已修复，重新扫描后保留
 - SARIF 2.1.0 导出（误报以 suppressions 表示）
 - 规则中心：浏览、启停内置规则，编写自定义 YAML 规则并在线测试
+- AI 研判：调用 OpenAI 兼容模型对发现项给出结论、置信度、说明和建议补丁（单条或批量）
 
 ## 自定义规则
 
@@ -59,11 +60,18 @@ pattern 规则用 `pattern`（逐行正则）和可选的 `pattern-not`。
 | PUT | `/api/rules/{ns}/{name}/toggle` | `{enabled}` |
 | POST | `/api/rules/test` | `{yaml 或 id, language, code}` |
 
+## AI 研判
+
+在「设置 / AI 配置」填写 Base URL（如 `https://api.openai.com/v1`、Ollama 的 `http://127.0.0.1:11434/v1`）、模型名称和 API Key，测试通过后启用。批量研判每次处理最多 10 条（接口可用 `limit` 调到 50）尚未处理、未研判的严重/高危代码问题。AI 结论只作参考，不会修改处理状态，也不会改动代码。
+
+接口：`GET/PUT /api/settings/ai`、`POST /api/settings/ai/test`、`POST /api/scans/{id}/findings/{fingerprint}/ai-triage`、`POST /api/scans/{id}/ai-triage`。
+
 ## 安全与隐私
 
 - 默认只监听 127.0.0.1，**没有登录认证**；请勿直接暴露到网络。`--allow-host` 仅放行额外的 Host 名，不提供认证。
 - 在线模式会把依赖名称和版本发送到 api.osv.dev；`--offline` 关闭。
 - 只做静态分析，不执行被扫描代码。
+- 启用 AI 研判后，发现信息和相关代码片段会发送到所配置的接口（识别出的密钥已脱敏，但其他代码内容原样发送）。API Key 明文保存在数据目录的 `ai.json`（权限 0600），接口不会返回它。
 
 ## 局限（第一版）
 
