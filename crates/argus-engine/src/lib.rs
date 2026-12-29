@@ -1,0 +1,300 @@
+//! Argus analysis engine: taint tracking, pattern rules, secret detection and SCA.
+
+mod ir;
+mod lower;
+mod patterns;
+pub mod sarif;
+mod sca;
+mod secrets;
+mod taint;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+use std::time::Instant;
+
+pub use sca::Dependency;
+
+const MAX_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_FILES: usize = 20_000;
+const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+const SKIP_DIRS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    "vendor",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".gradle",
+    ".idea",
+];
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Critical,
+    High,
+    Medium,
+    Low,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Category {
+    Taint,
+    Pattern,
+    Secret,
+    Dependency,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TraceStep {
+    pub file: String,
+    pub line: usize,
+    pub code: String,
+    /// `source`, `propagate`, `call` or `sink`.
+    pub kind: String,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Finding {
+    /// Stable across rescans while the offending code is unchanged.
+    pub fingerprint: String,
+    pub rule_id: String,
+    pub category: Category,
+    pub title: String,
+    pub severity: Severity,
+    pub cwe: String,
+    pub owasp: String,
+    pub file: String,
+    pub line: usize,
+    pub message: String,
+    pub remediation: String,
+    pub snippet: String,
+    #[serde(default)]
+    pub trace: Vec<TraceStep>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Stats {
+    pub files: usize,
+    pub lines: usize,
+    /// Lines of analysed source per language.
+    pub languages: BTreeMap<String, usize>,
+    pub skipped: usize,
+    pub duration_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ScanResult {
+    pub findings: Vec<Finding>,
+    pub dependencies: Vec<Dependency>,
+    pub stats: Stats,
+    pub warnings: Vec<String>,
+    /// Redacted contents of files that findings point into.
+    pub files: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Options {
+    /// Query api.osv.dev with dependency names and versions.
+    pub online: bool,
+}
+
+/// Reads scannable text files under `root`. Symlinks are never followed.
+fn collect(root: &Path, stats: &mut Stats, warnings: &mut Vec<String>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut total = 0;
+    let walker = walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| {
+            e.depth() == 0
+                || !(e.file_type().is_dir()
+                    && SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref()))
+        });
+    for entry in walker.filter_map(Result::ok) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy();
+        let lock = matches!(name.as_ref(), "package-lock.json" | "Cargo.lock");
+        let limit = if lock {
+            MAX_FILE_BYTES * 16
+        } else {
+            MAX_FILE_BYTES
+        };
+        if entry.metadata().map(|m| m.len()).unwrap_or(u64::MAX) > limit {
+            stats.skipped += 1;
+            continue;
+        }
+        if out.len() >= MAX_FILES || total >= MAX_TOTAL_BYTES {
+            warnings.push("仓库超过扫描上限（20000 个文件 / 256 MB），其余文件未扫描".into());
+            break;
+        }
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            stats.skipped += 1;
+            continue;
+        };
+        let minified = !lock && text.lines().any(|l| l.len() > 5000);
+        if text.contains('\0') || minified || name.ends_with(".min.js") {
+            stats.skipped += 1;
+            continue;
+        }
+        total += text.len() as u64;
+        let rel = entry
+            .path()
+            .strip_prefix(root)
+            .unwrap_or(entry.path())
+            .to_string_lossy()
+            .replace('\\', "/");
+        out.push((rel, text));
+    }
+    out
+}
+
+fn code_line(lines: &[&str], line: usize) -> String {
+    let text = lines
+        .get(line.saturating_sub(1))
+        .map(|l| l.trim())
+        .unwrap_or_default();
+    text.chars().take(300).collect()
+}
+
+fn taint_findings(files: &[(String, String)]) -> Vec<Finding> {
+    let modules: Vec<_> = files
+        .iter()
+        .filter_map(|(path, text)| lower::lower(path, text).map(|m| (m, text)))
+        .collect();
+    let lines: Vec<Vec<&str>> = modules.iter().map(|(_, t)| t.lines().collect()).collect();
+    let modules: Vec<_> = modules.into_iter().map(|(m, _)| m).collect();
+    taint::analyze(&modules)
+        .into_iter()
+        .filter_map(|flow| {
+            let info = flow.vuln.info();
+            let trace: Vec<TraceStep> = flow
+                .trace
+                .iter()
+                .map(|s| TraceStep {
+                    file: modules[s.loc.module].path.clone(),
+                    line: s.loc.line,
+                    code: code_line(&lines[s.loc.module], s.loc.line),
+                    kind: format!("{:?}", s.kind).to_lowercase(),
+                    note: s.note.clone(),
+                })
+                .collect();
+            let sink = trace.last()?.clone();
+            let source = trace.first()?.clone();
+            Some(Finding {
+                fingerprint: String::new(),
+                rule_id: info.id.into(),
+                category: Category::Taint,
+                title: info.title.into(),
+                severity: info.severity,
+                cwe: info.cwe.into(),
+                owasp: info.owasp.into(),
+                message: format!(
+                    "来自 {}:{} 的外部输入未经有效净化即{}。",
+                    source.file, source.line, sink.note
+                ),
+                file: sink.file,
+                line: sink.line,
+                remediation: info.remediation.into(),
+                snippet: sink.code,
+                trace,
+            })
+        })
+        .collect()
+}
+
+fn fingerprint(findings: &mut [Finding]) {
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for f in findings {
+        let source = f.trace.first().map(|s| s.code.as_str()).unwrap_or_default();
+        let key = format!(
+            "{}\n{}\n{}\n{}\n{}",
+            f.rule_id,
+            f.file,
+            f.snippet,
+            source,
+            if f.category == Category::Dependency {
+                f.message.as_str()
+            } else {
+                ""
+            }
+        );
+        let n = seen.entry(key.clone()).or_default();
+        let digest = Sha256::digest(format!("{key}\n{n}").as_bytes());
+        *n += 1;
+        f.fingerprint = digest.iter().take(12).map(|b| format!("{b:02x}")).collect();
+    }
+}
+
+pub fn scan(root: &Path, options: Options) -> std::io::Result<ScanResult> {
+    if !root.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "扫描目标不是目录",
+        ));
+    }
+    let started = Instant::now();
+    let mut result = ScanResult::default();
+    let files = collect(root, &mut result.stats, &mut result.warnings);
+    result.stats.files = files.len();
+    for (path, text) in &files {
+        let lines = text.lines().count();
+        result.stats.lines += lines;
+        if let Some(lang) = lower::language_of(path) {
+            *result
+                .stats
+                .languages
+                .entry(lang.name().into())
+                .or_default() += lines;
+        }
+    }
+
+    let mut findings = taint_findings(&files);
+    findings.extend(patterns::scan(&files));
+    let (secret_findings, redacted) = secrets::scan(&files);
+    findings.extend(secret_findings);
+    let (dependencies, dependency_findings) =
+        sca::scan(&files, options.online, &mut result.warnings);
+    result.dependencies = dependencies;
+    findings.extend(dependency_findings);
+
+    // Secrets must not leak through snippets of other findings.
+    for f in &mut findings {
+        redacted.apply(&mut f.snippet);
+        for step in &mut f.trace {
+            redacted.apply(&mut step.code);
+        }
+    }
+    findings.sort_by(|a, b| (a.severity, &a.file, a.line).cmp(&(b.severity, &b.file, b.line)));
+    fingerprint(&mut findings);
+
+    let wanted: BTreeSet<&str> = findings
+        .iter()
+        .flat_map(|f| {
+            std::iter::once(f.file.as_str()).chain(f.trace.iter().map(|s| s.file.as_str()))
+        })
+        .collect();
+    for (path, text) in &files {
+        if wanted.contains(path.as_str()) {
+            let mut text = text.clone();
+            redacted.apply(&mut text);
+            result.files.insert(path.clone(), text);
+        }
+    }
+    result.findings = findings;
+    result.stats.duration_ms = started.elapsed().as_millis() as u64;
+    Ok(result)
+}

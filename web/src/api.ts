@@ -1,0 +1,122 @@
+export type Severity = "critical" | "high" | "medium" | "low";
+export type Category = "taint" | "pattern" | "secret" | "dependency";
+export type Status = "open" | "confirmed" | "false_positive" | "fixed";
+export type ScanState = "queued" | "running" | "done" | "failed";
+export type Counts = Partial<Record<string, number>>;
+
+export interface TraceStep {
+  file: string;
+  line: number;
+  code: string;
+  kind: "source" | "propagate" | "call" | "sink";
+  note: string;
+}
+
+export interface Finding {
+  fingerprint: string;
+  rule_id: string;
+  category: Category;
+  title: string;
+  severity: Severity;
+  cwe: string;
+  owasp: string;
+  file: string;
+  line: number;
+  message: string;
+  remediation: string;
+  snippet: string;
+  trace: TraceStep[];
+  status: Status;
+  note: string;
+}
+
+export interface Dependency {
+  ecosystem: string;
+  name: string;
+  version: string;
+  manifest: string;
+  line: number;
+  imported: boolean | null;
+  advisories: string[];
+}
+
+export interface Scan {
+  id: string;
+  project: string;
+  source: string;
+  state: ScanState;
+  created_at: number;
+  error: string | null;
+  languages: Counts;
+  files: number;
+  lines: number;
+  duration_ms: number;
+  total: number;
+  active: Counts;
+  status: Counts;
+  findings?: Finding[];
+  dependencies?: Dependency[];
+  warnings?: string[];
+}
+
+export interface Overview {
+  projects: number;
+  scans: number;
+  severity: Counts;
+  category: Counts;
+  status: Counts;
+  languages: Counts;
+  top: { title: string; count: number; severity: Severity }[];
+  recent: Scan[];
+}
+
+export interface Meta {
+  version: string;
+  online: boolean;
+  allow_paths: string[];
+}
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  headers.set("X-Argus", "1");
+  if (typeof init.body === "string") headers.set("Content-Type", "application/json");
+  const response = await fetch(path, { ...init, headers });
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    throw new Error(body?.error ?? `请求失败 (${response.status})`);
+  }
+  const text = response.status === 204 ? "" : await response.text();
+  return (text ? JSON.parse(text) : undefined) as T;
+}
+
+export const api = {
+  meta: () => request<Meta>("/api/meta"),
+  overview: () => request<Overview>("/api/overview"),
+  scans: () => request<Scan[]>("/api/scans"),
+  scan: (id: string) => request<Scan>(`/api/scans/${id}`),
+  remove: (id: string) => request<void>(`/api/scans/${id}`, { method: "DELETE" }),
+  create: (source: string, value = "") =>
+    request<Scan>("/api/scans", { method: "POST", body: JSON.stringify({ source, value }) }),
+  upload: (file: File) => {
+    const form = new FormData();
+    form.append("file", file);
+    return request<Scan>("/api/uploads", { method: "POST", body: form });
+  },
+  source: (id: string, path: string) =>
+    request<{ content: string }>(`/api/scans/${id}/source?path=${encodeURIComponent(path)}`),
+  triage: (id: string, fingerprints: string[], status: Status, note?: string) =>
+    request<void>(`/api/scans/${id}/triage`, {
+      method: "PUT",
+      body: JSON.stringify({ fingerprints, status, note }),
+    }),
+};
+
+export const SEVERITIES: Severity[] = ["critical", "high", "medium", "low"];
+export const SEVERITY_LABEL: Record<Severity, string> = { critical: "严重", high: "高危", medium: "中危", low: "低危" };
+export const CATEGORY_LABEL: Record<Category, string> = { taint: "污点分析", pattern: "模式规则", secret: "密钥泄露", dependency: "依赖风险" };
+export const STATUSES: Status[] = ["open", "confirmed", "false_positive", "fixed"];
+export const STATUS_LABEL: Record<Status, string> = { open: "待确认", confirmed: "确认", false_positive: "误报", fixed: "已修复" };
+export const STATE_LABEL: Record<ScanState, string> = { queued: "排队中", running: "扫描中", done: "完成", failed: "失败" };
+
+export const formatTime = (seconds: number) =>
+  new Date(seconds * 1000).toLocaleString("zh-CN", { hour12: false, month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });

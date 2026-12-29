@@ -1,0 +1,100 @@
+//! Language-independent intermediate representation consumed by the taint engine.
+
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Lang {
+    Go,
+    Java,
+    Python,
+    JavaScript,
+}
+
+impl Lang {
+    pub fn name(self) -> &'static str {
+        match self {
+            Lang::Go => "Go",
+            Lang::Java => "Java",
+            Lang::Python => "Python",
+            Lang::JavaScript => "JavaScript/TypeScript",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Expr {
+    Ident(String),
+    Field(Box<Expr>, String),
+    Call(Box<Call>),
+    /// Keyword argument (`shell=True`).
+    Kw(String, Box<Expr>),
+    /// A literal, carrying its source text.
+    Lit(String),
+    /// Any expression whose value derives from all of its parts.
+    Union(Vec<Expr>),
+    /// List/array literal.
+    List(Vec<Expr>),
+    /// `&x`: the callee may write into `x`.
+    Addr(Box<Expr>),
+    Closure(Box<Func>),
+}
+
+#[derive(Debug)]
+pub struct Call {
+    pub recv: Option<Expr>,
+    pub name: String,
+    pub args: Vec<Expr>,
+    pub line: usize,
+    pub is_new: bool,
+}
+
+#[derive(Debug)]
+pub enum Stmt {
+    Assign {
+        targets: Vec<Expr>,
+        values: Vec<Expr>,
+        /// `+=` and friends keep the previous taint.
+        augment: bool,
+        decl_type: Option<String>,
+        line: usize,
+    },
+    Expr(Expr),
+    Return(Vec<Expr>, usize),
+    /// Alternative branches; control may also skip all of them when `exhaustive` is false.
+    Branch {
+        branches: Vec<Vec<Stmt>>,
+        exhaustive: bool,
+    },
+    Loop(Vec<Stmt>),
+}
+
+#[derive(Debug, Default)]
+pub struct Param {
+    pub name: String,
+    pub ty: Option<String>,
+    /// Set when the framework binds this parameter from the request.
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct Func {
+    pub name: String,
+    pub class: Option<String>,
+    pub params: Vec<Param>,
+    pub body: Vec<Stmt>,
+    pub line: usize,
+    pub ret_type: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct Module {
+    pub path: String,
+    pub lang: Lang,
+    /// Local alias -> canonical import path (`exec` -> `os/exec`).
+    pub imports: HashMap<String, String>,
+    pub funcs: Vec<Func>,
+    /// (class, field) -> declared type.
+    pub fields: HashMap<(String, String), String>,
+    /// class -> implemented interfaces / base classes.
+    pub supertypes: HashMap<String, Vec<String>>,
+}

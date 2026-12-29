@@ -1,0 +1,406 @@
+use super::*;
+use crate::ir::{Call, Func, Param};
+
+pub fn lower(ctx: &mut Ctx, root: Node) {
+    let mut top = Vec::new();
+    stmts(ctx, root, &mut top);
+    ctx.module.funcs.push(Func {
+        name: "<module>".into(),
+        body: top,
+        line: 1,
+        ..Default::default()
+    });
+}
+
+fn module_path(s: &str) -> String {
+    strip_quotes(s).trim_start_matches("node:").to_string()
+}
+
+fn import(ctx: &mut Ctx, n: Node) {
+    let Some(source) = ctx.field_text(n, "source").map(|s| module_path(&s)) else {
+        return;
+    };
+    let mut queue = named(n);
+    while let Some(c) = queue.pop() {
+        match c.kind() {
+            "import_clause" | "named_imports" => queue.extend(named(c)),
+            "identifier" => {
+                let alias = ctx.text(c).to_string();
+                ctx.module.imports.insert(alias, source.clone());
+            }
+            "namespace_import" => {
+                if let Some(id) = named(c).first() {
+                    let alias = ctx.text(*id).to_string();
+                    ctx.module.imports.insert(alias, source.clone());
+                }
+            }
+            "import_specifier" => {
+                let name = ctx.field_text(c, "name").unwrap_or_default();
+                let alias = ctx.field_text(c, "alias").unwrap_or_else(|| name.clone());
+                ctx.module.imports.insert(alias, format!("{source}.{name}"));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `const x = require('m')` and `const {a, b: c} = require('m')`.
+fn require(ctx: &mut Ctx, name: Node, value: Node) -> bool {
+    if value.kind() != "call_expression"
+        || ctx.field_text(value, "function").as_deref() != Some("require")
+    {
+        return false;
+    }
+    let Some(source) = value
+        .child_by_field_name("arguments")
+        .and_then(|a| named(a).first().copied())
+        .map(|a| module_path(ctx.text(a)))
+    else {
+        return false;
+    };
+    if name.kind() == "identifier" {
+        let alias = ctx.text(name).to_string();
+        ctx.module.imports.insert(alias, source);
+        return true;
+    }
+    for p in named(name) {
+        let (key, alias) = match p.kind() {
+            "pair_pattern" => (
+                ctx.field_text(p, "key").unwrap_or_default(),
+                ctx.field_text(p, "value").unwrap_or_default(),
+            ),
+            _ => (ctx.text(p).to_string(), ctx.text(p).to_string()),
+        };
+        ctx.module.imports.insert(alias, format!("{source}.{key}"));
+    }
+    true
+}
+
+fn pattern_names(ctx: &mut Ctx, n: Node, out: &mut Vec<Expr>) {
+    match n.kind() {
+        "identifier" | "shorthand_property_identifier_pattern" => {
+            out.push(Expr::Ident(ctx.text(n).to_string()))
+        }
+        "object_pattern" | "array_pattern" | "rest_pattern" => {
+            for c in named(n) {
+                pattern_names(ctx, c, out);
+            }
+        }
+        "pair_pattern" => {
+            if let Some(v) = n.child_by_field_name("value") {
+                pattern_names(ctx, v, out);
+            }
+        }
+        "assignment_pattern" | "object_assignment_pattern" => {
+            if let Some(l) = n.child_by_field_name("left") {
+                pattern_names(ctx, l, out);
+            }
+        }
+        _ => out.push(expr(ctx, n)),
+    }
+}
+
+fn params(ctx: &mut Ctx, n: Node) -> Vec<Param> {
+    let list = n
+        .child_by_field_name("parameters")
+        .or_else(|| n.child_by_field_name("parameter"));
+    let Some(list) = list else {
+        return vec![];
+    };
+    let items = if list.kind() == "identifier" {
+        vec![list]
+    } else {
+        named(list)
+    };
+    items
+        .into_iter()
+        .map(|p| {
+            let pattern = p.child_by_field_name("pattern").unwrap_or(p);
+            let ty = p
+                .child_by_field_name("type")
+                .map(|t| ctx.text(t).trim_start_matches(':').trim().to_string());
+            let name = match pattern.kind() {
+                "assignment_pattern" => ctx.field_text(pattern, "left").unwrap_or_default(),
+                _ => ctx.text(pattern).to_string(),
+            };
+            // NestJS binds request data through parameter decorators.
+            let source = named(p)
+                .into_iter()
+                .filter(|c| c.kind() == "decorator")
+                .map(|c| ctx.text(c))
+                .find(|d| {
+                    ["@Query", "@Body", "@Param", "@Headers"]
+                        .iter()
+                        .any(|k| d.starts_with(k))
+                })
+                .map(|d| format!("{d} {name}"));
+            Param { name, ty, source }
+        })
+        .collect()
+}
+
+fn func(ctx: &mut Ctx, n: Node, name: String, class: Option<String>) -> Func {
+    let mut body = Vec::new();
+    if let Some(b) = n.child_by_field_name("body") {
+        if b.kind() == "statement_block" {
+            stmts(ctx, b, &mut body);
+        } else {
+            let line = line(b);
+            body.push(Stmt::Return(vec![expr(ctx, b)], line));
+        }
+    }
+    Func {
+        name,
+        class,
+        params: params(ctx, n),
+        body,
+        line: line(n),
+        ret_type: None,
+    }
+}
+
+fn is_function(n: Node) -> bool {
+    matches!(
+        n.kind(),
+        "arrow_function" | "function_expression" | "generator_function"
+    )
+}
+
+fn block(ctx: &mut Ctx, n: Option<Node>) -> Vec<Stmt> {
+    let mut out = Vec::new();
+    if let Some(n) = n {
+        stmts(ctx, n, &mut out);
+    }
+    out
+}
+
+fn stmts(ctx: &mut Ctx, n: Node, out: &mut Vec<Stmt>) {
+    if !ctx.enter() {
+        ctx.leave();
+        return;
+    }
+    match n.kind() {
+        "import_statement" => import(ctx, n),
+        "function_declaration" | "generator_function_declaration" => {
+            let name = ctx.field_text(n, "name").unwrap_or_default();
+            let f = func(ctx, n, name, None);
+            ctx.module.funcs.push(f);
+        }
+        "class_declaration" => {
+            let class = ctx.field_text(n, "name").unwrap_or_default();
+            if let Some(body) = n.child_by_field_name("body") {
+                for m in named(body) {
+                    if m.kind() == "method_definition" {
+                        let name = ctx.field_text(m, "name").unwrap_or_default();
+                        let f = func(ctx, m, name, Some(class.clone()));
+                        ctx.module.funcs.push(f);
+                    }
+                }
+            }
+        }
+        "variable_declarator" => {
+            let Some(name) = n.child_by_field_name("name") else {
+                ctx.leave();
+                return;
+            };
+            let value = n.child_by_field_name("value");
+            match value {
+                Some(v) if require(ctx, name, v) => {}
+                Some(v) if is_function(v) && name.kind() == "identifier" => {
+                    let fname = ctx.text(name).to_string();
+                    let f = func(ctx, v, fname, None);
+                    ctx.module.funcs.push(f);
+                }
+                _ => {
+                    let mut targets = Vec::new();
+                    pattern_names(ctx, name, &mut targets);
+                    let decl_type = n
+                        .child_by_field_name("type")
+                        .map(|t| ctx.text(t).trim_start_matches(':').trim().to_string());
+                    // Every destructured name receives the whole right-hand side.
+                    for t in targets {
+                        out.push(Stmt::Assign {
+                            targets: vec![t],
+                            values: value.map(|v| vec![expr(ctx, v)]).unwrap_or_default(),
+                            augment: false,
+                            decl_type: decl_type.clone(),
+                            line: line(n),
+                        });
+                    }
+                }
+            }
+        }
+        "assignment_expression" | "augmented_assignment_expression" => {
+            if let (Some(l), Some(r)) = (
+                n.child_by_field_name("left"),
+                n.child_by_field_name("right"),
+            ) {
+                let mut targets = Vec::new();
+                pattern_names(ctx, l, &mut targets);
+                out.push(Stmt::Assign {
+                    targets,
+                    values: vec![expr(ctx, r)],
+                    augment: n.kind() == "augmented_assignment_expression",
+                    decl_type: None,
+                    line: line(n),
+                });
+            }
+        }
+        "return_statement" => {
+            let values = named(n).into_iter().map(|c| expr(ctx, c)).collect();
+            out.push(Stmt::Return(values, line(n)));
+        }
+        "if_statement" => {
+            if let Some(c) = n.child_by_field_name("condition") {
+                out.push(Stmt::Expr(expr(ctx, c)));
+            }
+            let then = block(ctx, n.child_by_field_name("consequence"));
+            let alt = n.child_by_field_name("alternative");
+            let exhaustive = alt.is_some();
+            let mut branches = vec![then];
+            if exhaustive {
+                branches.push(block(ctx, alt));
+            }
+            out.push(branch(branches, exhaustive));
+        }
+        "switch_statement" => {
+            if let Some(v) = n.child_by_field_name("value") {
+                out.push(Stmt::Expr(expr(ctx, v)));
+            }
+            let mut branches = Vec::new();
+            if let Some(body) = n.child_by_field_name("body") {
+                for case in named(body) {
+                    branches.push(block(ctx, Some(case)));
+                }
+            }
+            out.push(branch(branches, false));
+        }
+        "for_statement" | "while_statement" | "do_statement" => {
+            let mut body = Vec::new();
+            for c in named(n) {
+                stmts(ctx, c, &mut body);
+            }
+            out.push(Stmt::Loop(body));
+        }
+        "for_in_statement" => {
+            let mut body = Vec::new();
+            if let (Some(l), Some(r)) = (
+                n.child_by_field_name("left"),
+                n.child_by_field_name("right"),
+            ) {
+                let mut targets = Vec::new();
+                pattern_names(ctx, l, &mut targets);
+                body.push(Stmt::Assign {
+                    targets,
+                    values: vec![expr(ctx, r)],
+                    augment: false,
+                    decl_type: None,
+                    line: line(n),
+                });
+            }
+            body.extend(block(ctx, n.child_by_field_name("body")));
+            out.push(Stmt::Loop(body));
+        }
+        "call_expression"
+        | "new_expression"
+        | "await_expression"
+        | "arrow_function"
+        | "function_expression" => out.push(Stmt::Expr(expr(ctx, n))),
+        _ => {
+            for c in named(n) {
+                stmts(ctx, c, out);
+            }
+        }
+    }
+    ctx.leave();
+}
+
+fn expr(ctx: &mut Ctx, n: Node) -> Expr {
+    if !ctx.enter() {
+        ctx.leave();
+        return Expr::Lit(String::new());
+    }
+    let e = match n.kind() {
+        "identifier" | "this" | "shorthand_property_identifier" => {
+            Expr::Ident(ctx.text(n).to_string())
+        }
+        "member_expression" => {
+            let object = n.child_by_field_name("object").map(|c| expr(ctx, c));
+            let prop = ctx.field_text(n, "property").unwrap_or_default();
+            match object {
+                Some(o) => Expr::Field(Box::new(o), prop),
+                None => Expr::Ident(prop),
+            }
+        }
+        "call_expression" | "new_expression" => {
+            let is_new = n.kind() == "new_expression";
+            let function = n
+                .child_by_field_name(if is_new { "constructor" } else { "function" })
+                .map(|f| expr(ctx, f));
+            let args = n
+                .child_by_field_name("arguments")
+                .map(|a| {
+                    if a.kind() == "arguments" {
+                        named(a).into_iter().map(|c| expr(ctx, c)).collect()
+                    } else {
+                        vec![expr(ctx, a)]
+                    }
+                })
+                .unwrap_or_default();
+            let (recv, name) = match function {
+                Some(Expr::Field(b, name)) => (Some(*b), name),
+                Some(Expr::Ident(name)) => (None, name),
+                Some(other) => (Some(other), String::new()),
+                None => (None, String::new()),
+            };
+            Expr::Call(Box::new(Call {
+                recv,
+                name,
+                args,
+                line: line(n),
+                is_new,
+            }))
+        }
+        "arrow_function" | "function_expression" | "generator_function" => {
+            Expr::Closure(Box::new(func(ctx, n, String::new(), None)))
+        }
+        "array" => Expr::List(named(n).into_iter().map(|c| expr(ctx, c)).collect()),
+        "pair" => {
+            let value = n
+                .child_by_field_name("value")
+                .map(|v| expr(ctx, v))
+                .unwrap_or(Expr::Lit(String::new()));
+            Expr::Kw(
+                ctx.field_text(n, "key").unwrap_or_default(),
+                Box::new(value),
+            )
+        }
+        "template_string" => {
+            let parts: Vec<_> = named(n)
+                .into_iter()
+                .filter(|c| c.kind() == "template_substitution")
+                .map(|c| expr(ctx, c))
+                .collect();
+            if parts.is_empty() {
+                Expr::Lit(ctx.text(n).to_string())
+            } else {
+                union(parts)
+            }
+        }
+        "string" | "number" | "true" | "false" | "null" | "undefined" | "regex" => {
+            Expr::Lit(ctx.text(n).to_string())
+        }
+        "binary_expression" => {
+            let op = ctx.field_text(n, "operator").unwrap_or_default();
+            let parts: Vec<_> = named(n).into_iter().map(|c| expr(ctx, c)).collect();
+            if matches!(op.as_str(), "+" | "||" | "??" | "&&") {
+                union(parts)
+            } else {
+                Expr::List(vec![])
+            }
+        }
+        _ => union(named(n).into_iter().map(|c| expr(ctx, c)).collect()),
+    };
+    ctx.leave();
+    e
+}

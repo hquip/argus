@@ -1,0 +1,116 @@
+//! Tree-sitter parsing and lowering into [`crate::ir`].
+
+mod go;
+mod java;
+mod js;
+mod python;
+
+use crate::ir::{Expr, Lang, Module, Stmt};
+use tree_sitter::{Node, Parser};
+
+/// Nesting beyond this is not lowered, which bounds recursion on hostile input.
+const MAX_DEPTH: usize = 200;
+
+pub fn language_of(path: &str) -> Option<Lang> {
+    let ext = path.rsplit('.').next()?;
+    Some(match ext {
+        "go" => Lang::Go,
+        "java" => Lang::Java,
+        "py" => Lang::Python,
+        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" => Lang::JavaScript,
+        _ => return None,
+    })
+}
+
+pub fn lower(path: &str, source: &str) -> Option<Module> {
+    let lang = language_of(path)?;
+    let grammar: tree_sitter::Language = match lang {
+        Lang::Go => tree_sitter_go::LANGUAGE.into(),
+        Lang::Java => tree_sitter_java::LANGUAGE.into(),
+        Lang::Python => tree_sitter_python::LANGUAGE.into(),
+        Lang::JavaScript if path.ends_with("tsx") => tree_sitter_typescript::LANGUAGE_TSX.into(),
+        Lang::JavaScript if path.ends_with("ts") => {
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
+        }
+        Lang::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
+    };
+    let mut parser = Parser::new();
+    parser.set_language(&grammar).ok()?;
+    let tree = parser.parse(source, None)?;
+    let mut ctx = Ctx {
+        src: source,
+        depth: 0,
+        module: Module {
+            path: path.to_string(),
+            lang,
+            imports: Default::default(),
+            funcs: Vec::new(),
+            fields: Default::default(),
+            supertypes: Default::default(),
+        },
+    };
+    let root = tree.root_node();
+    match lang {
+        Lang::Go => go::lower(&mut ctx, root),
+        Lang::Java => java::lower(&mut ctx, root),
+        Lang::Python => python::lower(&mut ctx, root),
+        Lang::JavaScript => js::lower(&mut ctx, root),
+    }
+    Some(ctx.module)
+}
+
+pub(crate) struct Ctx<'s> {
+    pub src: &'s str,
+    pub depth: usize,
+    pub module: Module,
+}
+
+impl<'s> Ctx<'s> {
+    pub fn text(&self, n: Node) -> &'s str {
+        &self.src[n.byte_range()]
+    }
+
+    pub fn field_text(&self, n: Node, field: &str) -> Option<String> {
+        n.child_by_field_name(field)
+            .map(|c| self.text(c).to_string())
+    }
+
+    pub fn enter(&mut self) -> bool {
+        self.depth += 1;
+        self.depth <= MAX_DEPTH
+    }
+
+    pub fn leave(&mut self) {
+        self.depth -= 1;
+    }
+}
+
+pub(crate) fn line(n: Node) -> usize {
+    n.start_position().row + 1
+}
+
+pub(crate) fn named(n: Node) -> Vec<Node> {
+    let mut cursor = n.walk();
+    n.named_children(&mut cursor)
+        .filter(|c| !c.kind().contains("comment"))
+        .collect()
+}
+
+pub(crate) fn union(mut parts: Vec<Expr>) -> Expr {
+    match parts.len() {
+        1 => parts.pop().unwrap(),
+        _ => Expr::Union(parts),
+    }
+}
+
+pub(crate) fn branch(branches: Vec<Vec<Stmt>>, exhaustive: bool) -> Stmt {
+    Stmt::Branch {
+        branches,
+        exhaustive,
+    }
+}
+
+pub(crate) fn strip_quotes(s: &str) -> String {
+    s.trim_matches(|c| c == '"' || c == '\'' || c == '`')
+        .to_string()
+}

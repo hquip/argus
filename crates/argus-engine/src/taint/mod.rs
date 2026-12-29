@@ -1,0 +1,892 @@
+//! Flow-sensitive, interprocedural taint analysis over the IR.
+//!
+//! Each function is summarised (which parameters reach which sinks or its return
+//! value) and summaries are re-applied at call sites until they stop changing.
+
+pub mod catalog;
+
+use crate::ir::{Call, Expr, Func, Lang, Module, Stmt};
+use catalog::{Args, Matcher, Sink, Vuln};
+use std::collections::{BTreeMap, HashMap};
+
+const MAX_ROUNDS: usize = 6;
+const MAX_TRACE: usize = 24;
+const MAX_TAINTS: usize = 8;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Loc {
+    pub module: usize,
+    pub line: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StepKind {
+    Source,
+    Propagate,
+    Call,
+    Sink,
+}
+
+#[derive(Clone, Debug)]
+pub struct Step {
+    pub loc: Loc,
+    pub kind: StepKind,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Origin {
+    Source(usize, usize),
+    Param(usize),
+}
+
+#[derive(Clone, Debug)]
+struct Taint {
+    origin: Origin,
+    /// Vulnerability classes already neutralised along this path.
+    cleared: u32,
+    trace: Vec<Step>,
+}
+
+type Val = Vec<Taint>;
+
+fn merge(into: &mut Val, other: Val) {
+    for t in other {
+        let room = into.len() < MAX_TAINTS;
+        match into.iter_mut().find(|x| x.origin == t.origin) {
+            Some(x) => {
+                // a path on which less was sanitised wins
+                if x.cleared & !t.cleared != 0 {
+                    x.cleared &= t.cleared;
+                    x.trace = t.trace;
+                }
+            }
+            None if room => into.push(t),
+            None => {}
+        }
+    }
+}
+
+fn step(mut t: Taint, loc: Loc, kind: StepKind, note: String) -> Taint {
+    let repeat = t.trace.last().is_some_and(|s| s.loc == loc);
+    if !repeat && t.trace.len() < MAX_TRACE {
+        t.trace.push(Step { loc, kind, note });
+    }
+    t
+}
+
+#[derive(Clone)]
+struct SinkHit {
+    param: usize,
+    vuln: Vuln,
+    cleared: u32,
+    trace: Vec<Step>,
+}
+
+#[derive(Default, Clone)]
+struct Summary {
+    ret: Val,
+    sinks: Vec<SinkHit>,
+}
+
+impl Summary {
+    fn shape(&self) -> (Vec<(Origin2, u32)>, usize) {
+        let ret = self
+            .ret
+            .iter()
+            .map(|t| {
+                let o = match t.origin {
+                    Origin::Source(m, l) => (0, m, l),
+                    Origin::Param(i) => (1, i, 0),
+                };
+                (o, t.cleared)
+            })
+            .collect();
+        (ret, self.sinks.len())
+    }
+}
+
+type Origin2 = (u8, usize, usize);
+type FuncId = (usize, usize);
+
+pub struct Flow {
+    pub vuln: Vuln,
+    pub trace: Vec<Step>,
+}
+
+#[derive(Default, Clone)]
+struct State {
+    vars: HashMap<String, Val>,
+    types: HashMap<String, String>,
+}
+
+impl State {
+    fn join(&mut self, other: State) {
+        for (k, v) in other.vars {
+            merge(self.vars.entry(k).or_default(), v);
+        }
+        for (k, v) in other.types {
+            self.types.entry(k).or_insert(v);
+        }
+    }
+}
+
+struct Engine<'a> {
+    modules: &'a [Module],
+    sinks: Vec<Sink>,
+    by_name: HashMap<(Lang, &'a str), Vec<FuncId>>,
+    summaries: HashMap<FuncId, Summary>,
+    findings: BTreeMap<(Vuln, usize, usize), Flow>,
+}
+
+struct Frame<'a> {
+    module: usize,
+    func: &'a Func,
+    line: usize,
+    summary: Summary,
+}
+
+pub fn analyze(modules: &[Module]) -> Vec<Flow> {
+    let mut by_name: HashMap<(Lang, &str), Vec<FuncId>> = HashMap::new();
+    for (m, module) in modules.iter().enumerate() {
+        for (f, func) in module.funcs.iter().enumerate() {
+            by_name
+                .entry((module.lang, func.name.as_str()))
+                .or_default()
+                .push((m, f));
+        }
+    }
+    let mut engine = Engine {
+        modules,
+        sinks: catalog::sinks(),
+        by_name,
+        summaries: HashMap::new(),
+        findings: BTreeMap::new(),
+    };
+    for _ in 0..MAX_ROUNDS {
+        let mut changed = false;
+        for (m, module) in modules.iter().enumerate() {
+            for (f, func) in module.funcs.iter().enumerate() {
+                let summary = engine.run(m, func);
+                let old = engine.summaries.entry((m, f)).or_default();
+                changed |= old.shape() != summary.shape();
+                *old = summary;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    engine.findings.into_values().collect()
+}
+
+/// Last path segment of a type, without pointer or slice markers.
+fn base_name(ty: &str) -> &str {
+    let t = ty.trim_start_matches(['*', '&', '[', ']']);
+    t.rsplit('.').next().unwrap_or(t)
+}
+
+fn dir_of(path: &str) -> &str {
+    path.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
+}
+
+fn stem_of(path: &str) -> &str {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let stem = file.split('.').next().unwrap_or(file);
+    if stem == "index" || stem == "__init__" {
+        dir_of(path).rsplit('/').next().unwrap_or(stem)
+    } else {
+        stem
+    }
+}
+
+impl<'a> Engine<'a> {
+    fn run(&mut self, module: usize, func: &'a Func) -> Summary {
+        let mut frame = Frame {
+            module,
+            func,
+            line: func.line,
+            summary: Summary::default(),
+        };
+        let mut state = State::default();
+        for (i, p) in func.params.iter().enumerate() {
+            if let Some(ty) = &p.ty {
+                state.types.insert(p.name.clone(), ty.clone());
+            }
+            let loc = Loc {
+                module,
+                line: func.line,
+            };
+            let taint = match &p.source {
+                Some(desc) => Taint {
+                    origin: Origin::Source(module, func.line),
+                    cleared: 0,
+                    trace: vec![Step {
+                        loc,
+                        kind: StepKind::Source,
+                        note: format!("外部输入：{desc}"),
+                    }],
+                },
+                None => Taint {
+                    origin: Origin::Param(i),
+                    cleared: 0,
+                    trace: vec![],
+                },
+            };
+            state.vars.insert(p.name.clone(), vec![taint]);
+        }
+        self.block(&mut frame, &mut state, &func.body);
+        frame.summary
+    }
+
+    fn block(&mut self, frame: &mut Frame<'a>, state: &mut State, stmts: &[Stmt]) {
+        for s in stmts {
+            self.stmt(frame, state, s);
+        }
+    }
+
+    fn stmt(&mut self, frame: &mut Frame<'a>, state: &mut State, stmt: &Stmt) {
+        match stmt {
+            Stmt::Expr(e) => {
+                self.eval(frame, state, e);
+            }
+            Stmt::Return(values, line) => {
+                frame.line = *line;
+                for v in values {
+                    let val = self.eval(frame, state, v);
+                    merge(&mut frame.summary.ret, val);
+                }
+            }
+            Stmt::Assign {
+                targets,
+                values,
+                augment,
+                decl_type,
+                line,
+            } => {
+                frame.line = *line;
+                let vals: Vec<Val> = values.iter().map(|v| self.eval(frame, state, v)).collect();
+                let inferred = match values.first() {
+                    Some(v) if !targets.is_empty() => self.type_of(frame, state, v),
+                    _ => None,
+                };
+                for (i, target) in targets.iter().enumerate() {
+                    let mut val = if vals.len() == targets.len() {
+                        vals[i].clone()
+                    } else {
+                        let mut all = Val::new();
+                        for v in &vals {
+                            merge(&mut all, v.clone());
+                        }
+                        all
+                    };
+                    let loc = Loc {
+                        module: frame.module,
+                        line: *line,
+                    };
+                    let name = match target {
+                        Expr::Ident(n) => n.clone(),
+                        _ => String::new(),
+                    };
+                    val = val
+                        .into_iter()
+                        .map(|t| {
+                            let note = if name.is_empty() {
+                                "污点写入字段".to_string()
+                            } else {
+                                format!("污点传递到变量 {name}")
+                            };
+                            step(t, loc.clone(), StepKind::Propagate, note)
+                        })
+                        .collect();
+                    match target {
+                        Expr::Ident(name) if name != "_" => {
+                            if let Some(ty) = decl_type.clone().or_else(|| inferred.clone()) {
+                                if i == 0 || decl_type.is_some() {
+                                    state.types.insert(name.clone(), ty);
+                                }
+                            }
+                            if *augment {
+                                merge(state.vars.entry(name.clone()).or_default(), val);
+                            } else {
+                                state.vars.insert(name.clone(), val);
+                            }
+                        }
+                        Expr::Ident(_) => {}
+                        other => {
+                            if let Expr::Field(_, field) = other {
+                                if self.modules[frame.module].lang == Lang::JavaScript
+                                    && matches!(field.as_str(), "innerHTML" | "outerHTML")
+                                {
+                                    let what = format!("赋值给 {field}");
+                                    self.report(frame, Vuln::Xss, &val, &what);
+                                }
+                            }
+                            if let Some(root) = root_ident(other) {
+                                merge(state.vars.entry(root.to_string()).or_default(), val);
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::Branch {
+                branches,
+                exhaustive,
+            } => {
+                let base = state.clone();
+                let mut joined: Option<State> = (!exhaustive).then(|| base.clone());
+                for b in branches {
+                    let mut s = base.clone();
+                    self.block(frame, &mut s, b);
+                    // a branch that returns does not flow into what follows
+                    if matches!(b.last(), Some(Stmt::Return(..))) {
+                        continue;
+                    }
+                    match &mut joined {
+                        Some(j) => j.join(s),
+                        None => joined = Some(s),
+                    }
+                }
+                *state = joined.unwrap_or(base);
+            }
+            Stmt::Loop(body) => {
+                // twice, so that values carried between iterations are seen
+                for _ in 0..2 {
+                    let mut s = state.clone();
+                    self.block(frame, &mut s, body);
+                    state.join(s);
+                }
+            }
+        }
+    }
+
+    /// Canonical dotted path of an expression, with import aliases expanded.
+    fn path_of(&self, module: usize, e: &Expr) -> String {
+        match e {
+            Expr::Ident(n) => self.modules[module]
+                .imports
+                .get(n)
+                .cloned()
+                .unwrap_or_else(|| n.clone()),
+            Expr::Field(b, f) => format!("{}.{f}", self.path_of(module, b)),
+            Expr::Call(c) => match &c.recv {
+                Some(r) => format!("{}.{}()", self.path_of(module, r), c.name),
+                None => format!("{}()", c.name),
+            },
+            _ => String::new(),
+        }
+    }
+
+    fn type_of(&self, frame: &Frame<'a>, state: &State, e: &Expr) -> Option<String> {
+        match e {
+            Expr::Ident(n) if n == "this" || n == "self" => frame.func.class.clone(),
+            Expr::Ident(n) => state.types.get(n).cloned().or_else(|| {
+                let class = frame.func.class.clone()?;
+                self.modules[frame.module]
+                    .fields
+                    .get(&(class, n.clone()))
+                    .cloned()
+            }),
+            Expr::Field(b, f) => {
+                let owner = self.type_of(frame, state, b)?;
+                let key = (base_name(&owner).to_string(), f.clone());
+                let lang = self.modules[frame.module].lang;
+                self.modules
+                    .iter()
+                    .filter(|m| m.lang == lang)
+                    .find_map(|m| m.fields.get(&key).cloned())
+            }
+            Expr::Addr(inner) => self.type_of(frame, state, inner),
+            Expr::Call(c) if c.is_new => Some(c.name.clone()),
+            Expr::Call(c) => {
+                let ids = self.resolve(frame, state, c);
+                let (m, f) = *ids.first()?;
+                self.modules[m].funcs[f].ret_type.clone()
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve(&self, frame: &Frame<'a>, state: &State, call: &Call) -> Vec<FuncId> {
+        let module = &self.modules[frame.module];
+        let lang = module.lang;
+        let Some(cands) = self.by_name.get(&(lang, call.name.as_str())) else {
+            return vec![];
+        };
+        let func = |id: FuncId| &self.modules[id.0].funcs[id.1];
+        let filter = |pred: &dyn Fn(FuncId) -> bool| -> Vec<FuncId> {
+            cands
+                .iter()
+                .copied()
+                .filter(|&id| pred(id))
+                .take(4)
+                .collect()
+        };
+        if call.is_new {
+            return filter(&|id| func(id).class.as_deref() == Some(call.name.as_str()));
+        }
+        let own_class = frame.func.class.as_deref();
+        let in_imported = |id: FuncId, target: &str| {
+            let path = &self.modules[id.0].path;
+            match lang {
+                Lang::Go => {
+                    let dir = dir_of(path);
+                    !dir.is_empty() && (target == dir || target.ends_with(&format!("/{dir}")))
+                }
+                _ => {
+                    let last = target.rsplit(['/', '.']).next().unwrap_or(target);
+                    stem_of(path) == last
+                }
+            }
+        };
+        match &call.recv {
+            None => {
+                let local = filter(&|id| {
+                    let f = func(id);
+                    match lang {
+                        Lang::Java => f.class.as_deref() == own_class && id.0 == frame.module,
+                        _ => id.0 == frame.module && f.class.is_none(),
+                    }
+                });
+                if !local.is_empty() {
+                    return local;
+                }
+                if lang == Lang::Go {
+                    let dir = dir_of(&module.path);
+                    return filter(&|id| {
+                        func(id).class.is_none() && dir_of(&self.modules[id.0].path) == dir
+                    });
+                }
+                match module.imports.get(&call.name) {
+                    Some(target) => {
+                        let owner = target.rsplit_once('.').map(|(m, _)| m).unwrap_or(target);
+                        filter(&|id| in_imported(id, owner))
+                    }
+                    None => vec![],
+                }
+            }
+            Some(recv) => {
+                if let Some(ty) = self.type_of(frame, state, recv) {
+                    let ty = base_name(&ty).to_string();
+                    return filter(&|id| {
+                        let Some(class) = func(id).class.as_deref() else {
+                            return false;
+                        };
+                        class == ty
+                            || self.modules[id.0]
+                                .supertypes
+                                .get(class)
+                                .is_some_and(|s| s.contains(&ty))
+                    });
+                }
+                if let Expr::Ident(n) = recv {
+                    let statics = filter(&|id| func(id).class.as_deref() == Some(n.as_str()));
+                    if !statics.is_empty() {
+                        return statics;
+                    }
+                    if let Some(target) = module.imports.get(n) {
+                        return filter(&|id| func(id).class.is_none() && in_imported(id, target));
+                    }
+                }
+                // unknown receiver: only follow an unambiguous method name
+                let methods = filter(&|id| func(id).class.is_some());
+                if methods.len() == 1 && call.name.len() > 4 {
+                    methods
+                } else {
+                    vec![]
+                }
+            }
+        }
+    }
+
+    fn source(&self, frame: &Frame<'a>, desc: &str) -> Val {
+        vec![Taint {
+            origin: Origin::Source(frame.module, frame.line),
+            cleared: 0,
+            trace: vec![Step {
+                loc: Loc {
+                    module: frame.module,
+                    line: frame.line,
+                },
+                kind: StepKind::Source,
+                note: format!("外部输入：{desc}"),
+            }],
+        }]
+    }
+
+    fn is_request(&self, frame: &Frame<'a>, state: &State, e: &Expr) -> bool {
+        let lang = self.modules[frame.module].lang;
+        match lang {
+            Lang::Go | Lang::Java => self
+                .type_of(frame, state, e)
+                .is_some_and(|t| catalog::is_request_type(lang, &t)),
+            Lang::Python => {
+                let path = self.path_of(frame.module, e);
+                path == "flask.request" || matches!(e, Expr::Ident(n) if n == "request")
+            }
+            Lang::JavaScript => {
+                matches!(e, Expr::Ident(n) if n == "req" || n == "request")
+                    && !self.modules[frame.module]
+                        .imports
+                        .contains_key(root_ident(e).unwrap_or_default())
+            }
+        }
+    }
+
+    /// Reading member `name` of `base`: is it client-controlled request data?
+    fn request_member(&self, frame: &Frame<'a>, state: &State, base: &Expr, name: &str) -> bool {
+        if self.modules[frame.module].lang == Lang::JavaScript
+            && matches!(base, Expr::Ident(n) if n == "ctx")
+        {
+            return matches!(name, "query" | "params" | "request");
+        }
+        !catalog::is_safe_request_member(name) && self.is_request(frame, state, base)
+    }
+
+    fn eval(&mut self, frame: &mut Frame<'a>, state: &mut State, e: &Expr) -> Val {
+        match e {
+            Expr::Ident(n) => state.vars.get(n).cloned().unwrap_or_default(),
+            Expr::Field(base, name) => {
+                if self.request_member(frame, state, base, name) {
+                    let desc = format!("{}.{name}", self.path_of(frame.module, base));
+                    return self.source(frame, &desc);
+                }
+                self.eval(frame, state, base)
+            }
+            Expr::Lit(_) => vec![],
+            Expr::Kw(_, v) => self.eval(frame, state, v),
+            Expr::Addr(v) => self.eval(frame, state, v),
+            Expr::Union(parts) | Expr::List(parts) => {
+                let mut out = Val::new();
+                for p in parts {
+                    let v = self.eval(frame, state, p);
+                    merge(&mut out, v);
+                }
+                out
+            }
+            Expr::Closure(f) => {
+                let mut inner = state.clone();
+                for p in &f.params {
+                    inner.vars.remove(&p.name);
+                    inner.types.remove(&p.name);
+                    if let Some(ty) = &p.ty {
+                        inner.types.insert(p.name.clone(), ty.clone());
+                    }
+                }
+                let outer_ret = std::mem::take(&mut frame.summary.ret);
+                self.block(frame, &mut inner, &f.body);
+                frame.summary.ret = outer_ret;
+                vec![]
+            }
+            Expr::Call(call) => self.call(frame, state, call),
+        }
+    }
+
+    fn call(&mut self, frame: &mut Frame<'a>, state: &mut State, call: &Call) -> Val {
+        let lang = self.modules[frame.module].lang;
+        let recv_val = match &call.recv {
+            Some(r) => self.eval(frame, state, r),
+            None => vec![],
+        };
+        frame.line = call.line;
+        let args: Vec<Val> = call
+            .args
+            .iter()
+            .map(|a| self.eval(frame, state, a))
+            .collect();
+        frame.line = call.line;
+
+        let path = match &call.recv {
+            Some(r) => format!("{}.{}", self.path_of(frame.module, r), call.name),
+            None => self.modules[frame.module]
+                .imports
+                .get(&call.name)
+                .cloned()
+                .unwrap_or_else(|| call.name.clone()),
+        };
+        let io_sink = self.check_sinks(frame, state, call, &path, &args);
+
+        let cleared = catalog::sanitizer(lang, &path);
+        let targets = self.resolve(frame, state, call);
+        let mut out = Val::new();
+
+        // Methods of a request object yield client data.
+        if let Some(recv) = &call.recv {
+            if self.request_member(frame, state, recv, &call.name) {
+                let desc = format!("{path}()");
+                let source = self.source(frame, &desc);
+                // `c.ShouldBindJSON(&dto)` fills its argument
+                for a in &call.args {
+                    if let Expr::Addr(inner) = a {
+                        if let Some(root) = root_ident(inner) {
+                            state.vars.insert(root.to_string(), source.clone());
+                        }
+                    }
+                }
+                return source;
+            }
+        }
+
+        if targets.is_empty() {
+            // What a query, command, file or request returns is not the input that named it.
+            if io_sink {
+                return vec![];
+            }
+            merge(&mut out, recv_val.clone());
+            for a in &args {
+                merge(&mut out, a.clone());
+            }
+            // out-parameters and builder-style mutation
+            for a in &call.args {
+                if let Expr::Addr(inner) = a {
+                    if let Some(root) = root_ident(inner) {
+                        merge(state.vars.entry(root.to_string()).or_default(), out.clone());
+                    }
+                }
+            }
+            if matches!(
+                call.name.as_str(),
+                "append" | "add" | "addAll" | "put" | "push" | "insert" | "WriteString" | "extend"
+            ) {
+                if let Some(root) = call.recv.as_ref().and_then(root_ident) {
+                    merge(state.vars.entry(root.to_string()).or_default(), out.clone());
+                }
+            }
+        } else {
+            let loc = Loc {
+                module: frame.module,
+                line: call.line,
+            };
+            let note = format!("传入函数 {}()", call.name);
+            for id in targets {
+                let Some(summary) = self.summaries.get(&id).cloned() else {
+                    continue;
+                };
+                for hit in summary.sinks {
+                    let Some(arg) = args.get(hit.param) else {
+                        continue;
+                    };
+                    for t in arg {
+                        if (t.cleared | hit.cleared) & hit.vuln.bit() != 0 {
+                            continue;
+                        }
+                        let mut t = step(t.clone(), loc.clone(), StepKind::Call, note.clone());
+                        t.trace.extend(hit.trace.iter().cloned());
+                        t.trace.truncate(MAX_TRACE);
+                        self.record(frame, hit.vuln, t);
+                    }
+                }
+                for r in summary.ret {
+                    match r.origin {
+                        Origin::Source(..) => {
+                            let note = format!("{}() 返回外部数据", call.name);
+                            let t = step(r, loc.clone(), StepKind::Call, note);
+                            merge(&mut out, vec![t]);
+                        }
+                        Origin::Param(i) => {
+                            for t in args.get(i).into_iter().flatten() {
+                                let mut t =
+                                    step(t.clone(), loc.clone(), StepKind::Call, note.clone());
+                                t.trace.extend(r.trace.iter().cloned());
+                                t.trace.truncate(MAX_TRACE);
+                                t.cleared |= r.cleared;
+                                merge(&mut out, vec![t]);
+                            }
+                        }
+                    }
+                }
+            }
+            merge(&mut out, recv_val);
+        }
+        for t in &mut out {
+            t.cleared |= cleared;
+        }
+        out
+    }
+
+    fn check_sinks(
+        &mut self,
+        frame: &mut Frame<'a>,
+        state: &State,
+        call: &Call,
+        path: &str,
+        args: &[Val],
+    ) -> bool {
+        let mut io_sink = false;
+        let lang = self.modules[frame.module].lang;
+        let mut hits: Vec<(Vuln, Val)> = Vec::new();
+        for sink in self.sinks.iter().filter(|s| s.lang == lang) {
+            let matched = match &sink.matcher {
+                Matcher::Func(f) => {
+                    path == *f || (path.ends_with(f) && path[..path.len() - f.len()].ends_with('.'))
+                }
+                Matcher::Builtin(name) => call.recv.is_none() && !call.is_new && path == *name,
+                Matcher::New(name) => call.is_new && call.name == *name,
+                Matcher::Method(name, types, hints) => {
+                    call.name == *name
+                        && call
+                            .recv
+                            .as_ref()
+                            .is_some_and(|r| self.receiver_matches(frame, state, r, types, hints))
+                }
+            };
+            if !matched || !self.sink_applies(frame, state, sink.vuln, call, path) {
+                continue;
+            }
+            io_sink |= matches!(
+                sink.vuln,
+                Vuln::Sql | Vuln::Command | Vuln::Path | Vuln::Ssrf
+            ) && !call.is_new;
+            let mut val = Val::new();
+            match sink.args {
+                Args::At(i) => {
+                    if let Some(a) = args.get(i) {
+                        merge(&mut val, a.clone());
+                    }
+                }
+                Args::From(i) => {
+                    for a in args.iter().skip(i) {
+                        merge(&mut val, a.clone());
+                    }
+                }
+            }
+            if !val.is_empty() {
+                hits.push((sink.vuln, val));
+            }
+        }
+        for (vuln, val) in hits {
+            self.report(frame, vuln, &val, &format!("{path}()"));
+        }
+        io_sink
+    }
+
+    fn receiver_matches(
+        &self,
+        frame: &Frame<'a>,
+        state: &State,
+        recv: &Expr,
+        types: &[&str],
+        hints: &[&str],
+    ) -> bool {
+        if types.is_empty() && hints.is_empty() {
+            return true;
+        }
+        if let Some(t) = self.type_of(frame, state, recv) {
+            if types.contains(&base_name(&t)) {
+                return true;
+            }
+            if !types.is_empty() {
+                return false;
+            }
+        }
+        let text = self.path_of(frame.module, recv).to_lowercase();
+        let root = root_ident(recv).unwrap_or_default();
+        hints.iter().any(|h| match h.strip_prefix('=') {
+            Some(exact) => root.eq_ignore_ascii_case(exact),
+            None => text.contains(h),
+        })
+    }
+
+    /// Call-shape conditions that decide whether a matched sink is dangerous.
+    fn sink_applies(
+        &self,
+        frame: &Frame<'a>,
+        state: &State,
+        vuln: Vuln,
+        call: &Call,
+        path: &str,
+    ) -> bool {
+        let lang = self.modules[frame.module].lang;
+        match (lang, vuln) {
+            (Lang::Go, Vuln::Xss) if path.starts_with("fmt.") || path.starts_with("io.") => call
+                .args
+                .first()
+                .and_then(|a| self.type_of(frame, state, a))
+                .is_some_and(|t| base_name(&t) == "ResponseWriter"),
+            (Lang::Python, Vuln::Command) if path.starts_with("subprocess.") => {
+                let shell = call.args.iter().any(|a| {
+                    matches!(a, Expr::Kw(k, v) if k == "shell" && matches!(&**v, Expr::Lit(l) if l == "True"))
+                });
+                shell || !matches!(call.args.first(), Some(Expr::List(_)))
+            }
+            (Lang::Python, Vuln::Deserialization) if path == "yaml.load" => !call.args.iter().any(
+                |a| matches!(a, Expr::Kw(_, v) if self.path_of(frame.module, v).contains("SafeLoader")),
+            ),
+            // an object literal is serialised as JSON, not rendered as HTML
+            (Lang::JavaScript, Vuln::Xss) => match call.args.first() {
+                Some(Expr::Kw(..)) => false,
+                Some(Expr::Union(parts)) => !parts.iter().any(|p| matches!(p, Expr::Kw(..))),
+                _ => true,
+            },
+            _ => true,
+        }
+    }
+
+    fn report(&mut self, frame: &mut Frame<'a>, vuln: Vuln, val: &Val, what: &str) {
+        let loc = Loc {
+            module: frame.module,
+            line: frame.line,
+        };
+        for t in val {
+            if t.cleared & vuln.bit() != 0 {
+                continue;
+            }
+            let mut t = t.clone();
+            let note = format!("到达危险操作 {what}");
+            match t.trace.last_mut() {
+                Some(last) if last.loc == loc && last.kind != StepKind::Source => {
+                    last.kind = StepKind::Sink;
+                    last.note = note;
+                }
+                _ => t.trace.push(Step {
+                    loc: loc.clone(),
+                    kind: StepKind::Sink,
+                    note,
+                }),
+            }
+            self.record(frame, vuln, t);
+        }
+    }
+
+    /// A tainted value reaches a sink: a finding if it came from outside,
+    /// otherwise part of this function's summary.
+    fn record(&mut self, frame: &mut Frame<'a>, vuln: Vuln, t: Taint) {
+        match t.origin {
+            Origin::Source(..) => {
+                let Some(sink) = t.trace.last() else { return };
+                let key = (vuln, sink.loc.module, sink.loc.line);
+                self.findings.entry(key).or_insert(Flow {
+                    vuln,
+                    trace: t.trace,
+                });
+            }
+            Origin::Param(param) => {
+                let end = t.trace.last().map(|s| s.loc.clone());
+                let dup = frame.summary.sinks.iter().any(|h| {
+                    h.param == param
+                        && h.vuln == vuln
+                        && h.trace.last().map(|s| s.loc.clone()) == end
+                });
+                if !dup {
+                    frame.summary.sinks.push(SinkHit {
+                        param,
+                        vuln,
+                        cleared: t.cleared,
+                        trace: t.trace,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn root_ident(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Ident(n) => Some(n),
+        Expr::Field(b, _) => root_ident(b),
+        Expr::Addr(b) => root_ident(b),
+        Expr::Union(parts) => parts.first().and_then(root_ident),
+        Expr::Call(c) => c.recv.as_ref().and_then(root_ident),
+        _ => None,
+    }
+}
