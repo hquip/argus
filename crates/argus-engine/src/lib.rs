@@ -1,8 +1,10 @@
 //! Argus analysis engine: taint tracking, pattern rules, secret detection and SCA.
 
+mod iac;
 mod ir;
 mod lower;
 mod patterns;
+mod reach;
 mod rules;
 pub mod sarif;
 mod sca;
@@ -11,7 +13,7 @@ mod taint;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
 
@@ -19,7 +21,7 @@ pub use rules::{
     builtin as builtin_rules, dry_run, dry_run_builtin, parse_rule, RuleInfo, RuleKind, RuleSet,
     RuleSpec,
 };
-pub use sca::Dependency;
+pub use sca::{Dependency, Evidence, Reachability};
 pub use taint::catalog::MAX_CUSTOM as MAX_CUSTOM_TAINT;
 
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -58,6 +60,7 @@ pub enum Category {
     Pattern,
     Secret,
     Dependency,
+    Iac,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -87,6 +90,12 @@ pub struct Finding {
     pub snippet: String,
     #[serde(default)]
     pub trace: Vec<TraceStep>,
+    /// Dependency findings only: whether project code uses the package.
+    #[serde(default)]
+    pub reachability: Option<Reachability>,
+    /// Where it is imported or referenced.
+    #[serde(default)]
+    pub evidence: Vec<Evidence>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -223,6 +232,8 @@ fn taint_findings(files: &[(String, String)], rules: &RuleSet) -> Vec<Finding> {
                 remediation: info.remediation.into(),
                 snippet: sink.code,
                 trace,
+                reachability: None,
+                evidence: vec![],
             };
             if let Some(spec) = spec {
                 finding.rule_id = spec.id.clone();
@@ -289,19 +300,37 @@ pub fn scan(root: &Path, options: Options) -> std::io::Result<ScanResult> {
     let rules = &options.rules;
     let mut findings = taint_findings(&files, rules);
     findings.extend(patterns::scan(&files, &rules.custom));
-    let (secret_findings, redacted) = secrets::scan(&files);
+    let (secret_findings, mut redacted) = secrets::scan(&files);
+    let (iac_findings, literals) = iac::scan(&files);
+    literals.into_iter().for_each(|v| redacted.insert(v));
+    findings.extend(iac_findings);
     findings.extend(secret_findings);
     let (dependencies, dependency_findings) =
         sca::scan(&files, options.online, &mut result.warnings);
     result.dependencies = dependencies;
     findings.extend(dependency_findings);
     findings.retain(|f| !rules.disabled.contains(&f.rule_id));
+    // one finding per credential: the configuration check is the more specific one
+    let config_credentials: HashSet<(String, usize)> = findings
+        .iter()
+        .filter(|f| f.category == Category::Iac && f.cwe == "CWE-798")
+        .map(|f| (f.file.clone(), f.line))
+        .collect();
+    findings.retain(|f| {
+        !matches!(
+            f.rule_id.as_str(),
+            "secret/hardcoded-credential" | "secret/config-credential"
+        ) || !config_credentials.contains(&(f.file.clone(), f.line))
+    });
 
     // Secrets must not leak through snippets of other findings.
     for f in &mut findings {
         redacted.apply(&mut f.snippet);
         for step in &mut f.trace {
             redacted.apply(&mut step.code);
+        }
+        for e in &mut f.evidence {
+            redacted.apply(&mut e.code);
         }
     }
     findings.sort_by(|a, b| (a.severity, &a.file, a.line).cmp(&(b.severity, &b.file, b.line)));
@@ -310,14 +339,27 @@ pub fn scan(root: &Path, options: Options) -> std::io::Result<ScanResult> {
     let wanted: BTreeSet<&str> = findings
         .iter()
         .flat_map(|f| {
-            std::iter::once(f.file.as_str()).chain(f.trace.iter().map(|s| s.file.as_str()))
+            std::iter::once(f.file.as_str())
+                .chain(f.trace.iter().map(|s| s.file.as_str()))
+                .chain(f.evidence.iter().map(|e| e.file.as_str()))
         })
+        .chain(
+            result
+                .dependencies
+                .iter()
+                .flat_map(|d| d.evidence.iter().map(|e| e.file.as_str())),
+        )
         .collect();
     for (path, text) in &files {
         if wanted.contains(path.as_str()) {
             let mut text = text.clone();
             redacted.apply(&mut text);
             result.files.insert(path.clone(), text);
+        }
+    }
+    for d in &mut result.dependencies {
+        for e in &mut d.evidence {
+            redacted.apply(&mut e.code);
         }
     }
     result.findings = findings;

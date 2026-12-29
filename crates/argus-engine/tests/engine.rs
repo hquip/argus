@@ -121,7 +121,7 @@ fn dependencies_and_patterns() {
     assert!(has(&r, "sca/CVE-2021-44228", "pom.xml", 10).is_some());
     assert!(has(&r, "sca/CVE-2021-23337", "package-lock.json", 6).is_some());
     assert!(has(&r, "pattern/tls-verify-disabled", "users.go", 27).is_some());
-    assert!(has(&r, "pattern/docker-latest", "Dockerfile", 1).is_some());
+    assert!(has(&r, "iac/docker-latest", "Dockerfile", 1).is_some());
 }
 
 #[test]

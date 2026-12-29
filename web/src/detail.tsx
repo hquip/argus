@@ -1,12 +1,37 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { AiCard } from "./ai";
-import { api, CATEGORY_LABEL, SEVERITIES, SEVERITY_LABEL, STATUSES, STATUS_LABEL, type Category, type Finding, type Scan, type Severity, type Status } from "./api";
+import { api, CATEGORY_LABEL, SEVERITIES, SEVERITY_LABEL, STATUSES, STATUS_LABEL, type Category, type Dependency, type Evidence, type Finding, type Scan, type Severity, type Status } from "./api";
 import { CodeView, type Mark } from "./code";
 import { useLoad } from "./pages";
 import { useTheme } from "./theme";
-import { Card, Empty, Icon, SeverityBadge, StateBadge } from "./ui";
+import { Card, Empty, Icon, ReachBadge, SeverityBadge, StateBadge } from "./ui";
 
 const KIND_LABEL = { source: "污点源", propagate: "传播", call: "跨函数", sink: "危险点" };
+
+/** Source text by file, fetched the first time a file is shown. */
+function useSource(scanId: string, file: string | undefined) {
+  const [sources, setSources] = useState<Record<string, string>>({});
+  useEffect(() => {
+    if (!file || sources[file] !== undefined) return;
+    api
+      .source(scanId, file)
+      .then((r) => setSources((s) => ({ ...s, [file]: r.content })))
+      .catch((e: Error) => setSources((s) => ({ ...s, [file]: e.message })));
+  }, [scanId, file, sources]);
+  return file ? sources[file] : undefined;
+}
+
+function EvidenceLinks({ items, onOpen }: { items: Evidence[]; onOpen: (e: Evidence) => void }) {
+  return (
+    <span className="proof-links">
+      {items.map((e) => (
+        <button key={`${e.file}:${e.line}`} className="proof-link" title={e.code} onClick={() => onOpen(e)}>
+          {e.file}:{e.line}
+        </button>
+      ))}
+    </span>
+  );
+}
 
 function Detail({ scan, finding, onTriage, onAssessed }: { scan: Scan; finding: Finding; onTriage: (status: Status, note: string) => void; onAssessed: () => void }) {
   const [asking, setAsking] = useState(false);
@@ -24,23 +49,19 @@ function Detail({ scan, finding, onTriage, onAssessed }: { scan: Scan; finding: 
   };
   const [step, setStep] = useState(finding.trace.length - 1);
   const [note, setNote] = useState(finding.note);
-  const [sources, setSources] = useState<Record<string, string>>({});
   const light = useTheme() === "light";
+  const [opened, setOpened] = useState<Evidence>();
   const current = finding.trace[step];
-  const file = current?.file ?? finding.file;
-  const focus = current?.line ?? finding.line;
+  const file = opened?.file ?? current?.file ?? finding.file;
+  const focus = opened?.line ?? current?.line ?? finding.line;
+  const source = useSource(scan.id, file);
+  const evidence = finding.evidence ?? [];
 
-  useEffect(() => {
-    if (sources[file] !== undefined) return;
-    api
-      .source(scan.id, file)
-      .then((r) => setSources((s) => ({ ...s, [file]: r.content })))
-      .catch((e: Error) => setSources((s) => ({ ...s, [file]: e.message })));
-  }, [scan.id, file, sources]);
-
-  const marks: Mark[] = finding.trace.length
-    ? finding.trace.map((t, i) => ({ line: t.line, kind: t.kind, step: i + 1, file: t.file })).filter((m) => m.file === file)
-    : [{ line: finding.line, kind: "sink", step: 0 }];
+  const marks: Mark[] = opened
+    ? [{ line: opened.line, kind: "source", step: 0 }]
+    : finding.trace.length
+      ? finding.trace.map((t, i) => ({ line: t.line, kind: t.kind, step: i + 1, file: t.file })).filter((m) => m.file === file)
+      : [{ line: finding.line, kind: "sink", step: 0 }];
 
   return (
     <div className="detail">
@@ -81,6 +102,21 @@ function Detail({ scan, finding, onTriage, onAssessed }: { scan: Scan; finding: 
       )}
       {finding.ai && <AiCard ai={finding.ai} />}
 
+      {finding.reachability && (
+        <div className="reach-panel">
+          <ReachBadge value={finding.reachability} />
+          {evidence.length ? (
+            <>
+              <span className="muted">引用位置</span>
+              <EvidenceLinks items={evidence} onOpen={setOpened} />
+              {opened && <button className="proof-link" onClick={() => setOpened(undefined)}>返回清单</button>}
+            </>
+          ) : (
+            <span className="muted">{finding.reachability === "unreachable" ? "直接依赖，但项目代码中未发现引用" : "无法判断项目代码是否用到该依赖"}</span>
+          )}
+        </div>
+      )}
+
       <div className={`evidence ${finding.trace.length ? "" : "solo"}`}>
         {finding.trace.length > 0 && (
           <div className="flow">
@@ -120,7 +156,7 @@ function Detail({ scan, finding, onTriage, onAssessed }: { scan: Scan; finding: 
             <span>{file}</span>
             <span className="muted">第 {focus} 行</span>
           </div>
-          {sources[file] === undefined ? <Empty>加载源码…</Empty> : <CodeView source={sources[file]} marks={marks} focus={focus} />}
+          {source === undefined ? <Empty>加载源码…</Empty> : <CodeView source={source} marks={marks} focus={focus} />}
         </div>
       </div>
 
@@ -133,7 +169,18 @@ function Detail({ scan, finding, onTriage, onAssessed }: { scan: Scan; finding: 
   );
 }
 
-function Findings({ scan, reload }: { scan: Scan; reload: () => void }) {
+type ReachFilter = { hide: boolean; setHide: (hide: boolean) => void };
+
+function HideUnreachable({ hide, setHide, count }: ReachFilter & { count: number }) {
+  return (
+    <label className="check reach-toggle">
+      <input type="checkbox" checked={hide} onChange={(e) => setHide(e.target.checked)} />
+      隐藏不可达依赖 <b>{count}</b>
+    </label>
+  );
+}
+
+function Findings({ scan, reload, hide, setHide }: { scan: Scan; reload: () => void } & ReachFilter) {
   const all = scan.findings ?? [];
   const [severity, setSeverity] = useState<Severity | "">("");
   const [category, setCategory] = useState<Category | "">("");
@@ -147,11 +194,12 @@ function Findings({ scan, reload }: { scan: Scan; reload: () => void }) {
     return all.filter(
       (f) =>
         (!severity || f.severity === severity) &&
+        !(hide && f.reachability === "unreachable") &&
         (!category || f.category === category) &&
         (!status || f.status === status) &&
         (!q || `${f.title} ${f.file} ${f.rule_id} ${f.cwe}`.toLowerCase().includes(q)),
     );
-  }, [all, severity, category, status, query]);
+  }, [all, severity, category, status, query, hide]);
 
   // taint findings carry the richest evidence, so lead with the first of them
   const current = shown.find((f) => f.fingerprint === selected) ?? shown.find((f) => f.category === "taint") ?? shown[0];
@@ -195,6 +243,7 @@ function Findings({ scan, reload }: { scan: Scan; reload: () => void }) {
             <option key={s} value={s}>{STATUS_LABEL[s]}</option>
           ))}
         </select>
+        <HideUnreachable hide={hide} setHide={setHide} count={all.filter((f) => f.reachability === "unreachable").length} />
         <label className="search">
           <Icon name="search" />
           <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索标题、文件、CWE" />
@@ -211,6 +260,7 @@ function Findings({ scan, reload }: { scan: Scan; reload: () => void }) {
               <span className="item-meta">
                 <span className={`sevtext sev-${f.severity}`}>{SEVERITY_LABEL[f.severity]}</span>
                 <span>{CATEGORY_LABEL[f.category]}</span>
+                {f.reachability && <ReachBadge value={f.reachability} />}
                 {f.status !== "open" && <span className={`tag st-${f.status}`}>{STATUS_LABEL[f.status]}</span>}
               </span>
             </button>
@@ -223,31 +273,50 @@ function Findings({ scan, reload }: { scan: Scan; reload: () => void }) {
   );
 }
 
-function Dependencies({ scan }: { scan: Scan }) {
-  const deps = [...(scan.dependencies ?? [])].sort((a, b) => b.advisories.length - a.advisories.length);
-  if (!deps.length) return <Card><Empty>未识别到依赖清单</Empty></Card>;
+function Dependencies({ scan, hide, setHide }: { scan: Scan } & ReachFilter) {
+  const [opened, setOpened] = useState<Evidence>();
+  const source = useSource(scan.id, opened?.file);
+  const reach = (d: Dependency) => d.reachability ?? "unknown";
+  const all = scan.dependencies ?? [];
+  const deps = all.filter((d) => !(hide && reach(d) === "unreachable")).sort((a, b) => b.advisories.length - a.advisories.length);
+  if (!all.length) return <Card><Empty>未识别到依赖清单</Empty></Card>;
   return (
-    <Card>
-      <table className="table static">
-        <thead>
-          <tr><th>依赖</th><th>版本</th><th>生态</th><th>清单</th><th>是否导入</th><th>已知漏洞</th></tr>
-        </thead>
-        <tbody>
-          {deps.map((d) => (
-            <tr key={`${d.manifest}:${d.name}:${d.version}`}>
-              <td className="mono">{d.name}</td>
-              <td className="mono">{d.version}</td>
-              <td>{d.ecosystem}</td>
-              <td className="muted mono">{d.manifest}:{d.line}</td>
-              <td>{d.imported === null ? <span className="muted">未知</span> : d.imported ? "已导入" : "未直接导入"}</td>
-              <td>
-                {d.advisories.length ? d.advisories.map((a) => <span key={a} className="chip danger">{a}</span>) : <span className="muted">无</span>}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </Card>
+    <>
+      <div className="filters">
+        <HideUnreachable hide={hide} setHide={setHide} count={all.filter((d) => reach(d) === "unreachable").length} />
+      </div>
+      <Card>
+        <table className="table static">
+          <thead>
+            <tr><th>依赖</th><th>版本</th><th>生态</th><th>清单</th><th>可达性</th><th>引用位置</th><th>已知漏洞</th></tr>
+          </thead>
+          <tbody>
+            {deps.map((d) => (
+              <tr key={`${d.manifest}:${d.name}:${d.version}`}>
+                <td className="mono">{d.name}</td>
+                <td className="mono">{d.version}</td>
+                <td>{d.ecosystem}</td>
+                <td className="muted mono">{d.manifest}:{d.line}</td>
+                <td><ReachBadge value={reach(d)} /></td>
+                <td>{d.evidence?.length ? <EvidenceLinks items={d.evidence} onOpen={setOpened} /> : <span className="muted">—</span>}</td>
+                <td>
+                  {d.advisories.length ? d.advisories.map((a) => <span key={a} className="chip danger">{a}</span>) : <span className="muted">无</span>}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </Card>
+      {opened && (
+        <div className="viewer dep-viewer" ref={(el) => el?.scrollIntoView({ block: "nearest" })}>
+          <div className="viewer-bar">
+            <span>{opened.file}</span>
+            <button className="proof-link" onClick={() => setOpened(undefined)}>关闭</button>
+          </div>
+          {source === undefined ? <Empty>加载源码…</Empty> : <CodeView source={source} marks={[{ line: opened.line, kind: "source", step: 0 }]} focus={opened.line} />}
+        </div>
+      )}
+    </>
   );
 }
 
@@ -255,6 +324,7 @@ export function ScanDetail({ id }: { id: string }) {
   const load = useCallback(() => api.scan(id), [id]);
   const { data: scan, error, reload } = useLoad(load, (s) => s.state === "queued" || s.state === "running");
   const [tab, setTab] = useState<"findings" | "deps">("findings");
+  const [hide, setHide] = useState(false);
   const [batching, setBatching] = useState(false);
   const [batch, setBatch] = useState<{ error: boolean; text: string }>();
   const assessAll = async () => {
@@ -319,7 +389,7 @@ export function ScanDetail({ id }: { id: string }) {
             <button className={tab === "findings" ? "on" : ""} onClick={() => setTab("findings")}>发现 <b>{scan.total}</b></button>
             <button className={tab === "deps" ? "on" : ""} onClick={() => setTab("deps")}>依赖 <b>{scan.dependencies?.length ?? 0}</b></button>
           </div>
-          {tab === "findings" ? <Findings scan={scan} reload={reload} /> : <Dependencies scan={scan} />}
+          {tab === "findings" ? <Findings scan={scan} reload={reload} hide={hide} setHide={setHide} /> : <Dependencies scan={scan} hide={hide} setHide={setHide} />}
         </>
       )}
     </div>

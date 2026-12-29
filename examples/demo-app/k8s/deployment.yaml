@@ -1,0 +1,21 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-api
+spec:
+  selector:
+    matchLabels: { app: demo-api }
+  template:
+    metadata:
+      labels: { app: demo-api }
+    spec:
+      hostNetwork: true
+      hostPID: true
+      containers:
+        - name: api
+          image: demo/api:1.0
+          securityContext:
+            privileged: true
+            runAsUser: 0
+            capabilities:
+              add: [SYS_ADMIN, NET_ADMIN]

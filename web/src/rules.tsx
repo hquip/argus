@@ -15,8 +15,10 @@ const LANGUAGES: Record<string, string> = {
   rust: "Rust",
   kotlin: "Kotlin",
   dockerfile: "Dockerfile",
+  kubernetes: "Kubernetes",
+  terraform: "Terraform",
 };
-const KINDS: Record<RuleKind, string> = { pattern: "模式规则", taint: "污点规则", secret: "密钥检测" };
+const KINDS: Record<RuleKind, string> = { pattern: "模式规则", taint: "污点规则", secret: "密钥检测", iac: "配置审计" };
 const SOURCES = { builtin: "内置", custom: "自定义" };
 
 const TEMPLATES = {

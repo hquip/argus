@@ -70,24 +70,6 @@
   pattern: '(DocumentBuilderFactory|SAXParserFactory|XMLInputFactory)\.newInstance\(\)'
   remediation: '禁用 DTD 与外部实体 (disallow-doctype-decl)。'
 
-- id: pattern/docker-latest
-  title: '基础镜像未固定版本'
-  severity: low
-  cwe: CWE-1104
-  owasp: 'A06:2021'
-  languages: [dockerfile]
-  pattern: '(?i)^FROM\s+(\S+:latest|[^\s:@$]+)(\s+AS\s+\S+)?\s*$'
-  remediation: '固定镜像版本或摘要。'
-
-- id: pattern/docker-curl-pipe
-  title: '构建时直接执行远程脚本'
-  severity: high
-  cwe: CWE-494
-  owasp: 'A08:2021'
-  languages: [dockerfile]
-  pattern: '(curl|wget)\b[^|]*\|\s*(sudo\s+)?(ba|z)?sh\b'
-  remediation: '下载后校验摘要再执行。'
-
 - id: pattern/c-unsafe-function
   title: '使用无边界检查的 C 函数'
   severity: high

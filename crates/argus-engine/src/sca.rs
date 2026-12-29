@@ -1,5 +1,6 @@
 //! Dependency manifests and known-vulnerability lookup (OSV, with a small offline list).
 
+use crate::reach;
 use crate::{Category, Finding, Severity};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,24 @@ use std::time::Duration;
 const MAX_DEPENDENCIES: usize = 1000;
 const MAX_ADVISORIES: usize = 200;
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Reachability {
+    /// Project source imports or references the package.
+    Reachable,
+    /// A direct dependency that no source file refers to.
+    Unreachable,
+    #[default]
+    Unknown,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Evidence {
+    pub file: String,
+    pub line: usize,
+    pub code: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Dependency {
     pub ecosystem: String,
@@ -17,8 +36,10 @@ pub struct Dependency {
     pub version: String,
     pub manifest: String,
     pub line: usize,
-    /// Whether project source imports the package; `None` when it cannot be told.
-    pub imported: Option<bool>,
+    #[serde(default)]
+    pub reachability: Reachability,
+    #[serde(default)]
+    pub evidence: Vec<Evidence>,
     #[serde(default)]
     pub advisories: Vec<String>,
 }
@@ -30,7 +51,8 @@ fn dep(ecosystem: &str, name: &str, version: &str, manifest: &str, line: usize) 
         version: version.into(),
         manifest: manifest.into(),
         line,
-        imported: None,
+        reachability: Reachability::Unknown,
+        evidence: vec![],
         advisories: vec![],
     }
 }
@@ -174,6 +196,34 @@ fn cargo_lock(path: &str, text: &str) -> Vec<Dependency> {
         .collect()
 }
 
+fn composer_lock(path: &str, text: &str) -> Vec<Dependency> {
+    let Ok(v) = serde_json::from_str::<Value>(text) else {
+        return vec![];
+    };
+    ["packages", "packages-dev"]
+        .iter()
+        .flat_map(|k| v[*k].as_array().into_iter().flatten())
+        .filter_map(|p| {
+            let name = p["name"].as_str()?;
+            let version = p["version"].as_str()?.trim_start_matches('v');
+            let line = line_of(text, &format!("\"{name}\""));
+            Some(dep("Packagist", name, version, path, line))
+        })
+        .collect()
+}
+
+fn csproj(path: &str, text: &str) -> Vec<Dependency> {
+    let re =
+        Regex::new(r#"<PackageReference\s+Include="([^"]+)"\s+Version="([\d][\w.\-+]*)""#).unwrap();
+    text.lines()
+        .enumerate()
+        .filter_map(|(i, l)| {
+            let c = re.captures(l)?;
+            Some(dep("NuGet", &c[1], &c[2], path, i + 1))
+        })
+        .collect()
+}
+
 fn parse(files: &[(String, String)]) -> Vec<Dependency> {
     let mut out = Vec::new();
     for (path, text) in files {
@@ -185,6 +235,8 @@ fn parse(files: &[(String, String)]) -> Vec<Dependency> {
             "package-lock.json" => package_lock(path, text),
             "requirements.txt" => requirements(path, text),
             "Cargo.lock" => cargo_lock(path, text),
+            "composer.lock" => composer_lock(path, text),
+            _ if name.ends_with(".csproj") => csproj(path, text),
             _ => vec![],
         });
     }
@@ -198,48 +250,6 @@ fn parse(files: &[(String, String)]) -> Vec<Dependency> {
         ))
     });
     out
-}
-
-/// Package-level reachability: is the dependency imported anywhere?
-fn mark_imported(deps: &mut [Dependency], files: &[(String, String)]) {
-    let sources = |ext: &[&str]| -> String {
-        files
-            .iter()
-            .filter(|(p, _)| p.rsplit_once('.').is_some_and(|(_, e)| ext.contains(&e)))
-            .flat_map(|(_, t)| t.lines())
-            .filter(|l| {
-                let t = l.trim_start();
-                t.starts_with("import")
-                    || t.starts_with("from")
-                    || t.starts_with('"')
-                    || t.contains("require(")
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let go = sources(&["go"]);
-    let java = sources(&["java", "kt"]);
-    let js = sources(&["js", "jsx", "ts", "tsx", "mjs", "cjs"]);
-    let py = sources(&["py"]).to_lowercase();
-    for d in deps {
-        d.imported = match d.ecosystem.as_str() {
-            "Go" if !go.is_empty() => Some(go.contains(&format!("\"{}", d.name))),
-            // Maven coordinates do not determine package names; only a positive match is meaningful
-            "Maven" => {
-                let group = d.name.split(':').next().unwrap_or_default();
-                java.contains(&format!("import {group}.")).then_some(true)
-            }
-            "npm" if !js.is_empty() => Some(["'", "\""].iter().any(|q| {
-                js.contains(&format!("{q}{}{q}", d.name)) || js.contains(&format!("{q}{}/", d.name))
-            })),
-            "PyPI" => {
-                let module = d.name.replace('-', "_");
-                (py.contains(&format!("import {module}")) || py.contains(&format!("from {module}")))
-                    .then_some(true)
-            }
-            _ => None,
-        };
-    }
 }
 
 #[derive(Clone)]
@@ -507,7 +517,7 @@ pub fn scan(
         ));
         deps.truncate(MAX_DEPENDENCIES);
     }
-    mark_imported(&mut deps, files);
+    reach::analyze(&mut deps, files);
     if deps.is_empty() {
         return (deps, vec![]);
     }
@@ -543,10 +553,10 @@ pub fn scan(
                 .find(|x| x.starts_with("CVE-"))
                 .unwrap_or(&a.id);
             d.advisories.push(cve.clone());
-            let reach = match d.imported {
-                Some(true) => "项目代码中已导入该依赖",
-                Some(false) => "未发现直接导入（可能为间接依赖）",
-                None => "无法判断是否被导入",
+            let reach = match d.reachability {
+                Reachability::Reachable => "项目代码中引用了该依赖",
+                Reachability::Unreachable => "直接依赖，但项目代码中未发现引用",
+                Reachability::Unknown => "无法判断项目代码是否用到该依赖",
             };
             let fix = a
                 .fixed
@@ -567,6 +577,8 @@ pub fn scan(
                 remediation: fix,
                 snippet: format!("{} {}", d.name, d.version),
                 trace: vec![],
+                reachability: Some(d.reachability),
+                evidence: d.evidence.clone(),
             });
         }
     }

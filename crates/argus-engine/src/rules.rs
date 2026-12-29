@@ -2,7 +2,7 @@
 
 use crate::ir::Lang;
 use crate::taint::catalog::{self, Args, Matcher, Sink, Vuln, MAX_CUSTOM};
-use crate::{patterns, secrets, taint, Finding, Severity};
+use crate::{iac, patterns, secrets, taint, Finding, Severity};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 
@@ -20,6 +20,8 @@ pub enum RuleKind {
     Taint,
     /// Built-in credential detectors.
     Secret,
+    /// Built-in configuration checks.
+    Iac,
 }
 
 /// A rule as written in YAML.
@@ -154,7 +156,7 @@ pub fn parse_rule(yaml: &str) -> Result<RuleSpec, String> {
     spec.languages.sort();
     spec.languages.dedup();
     match spec.kind {
-        RuleKind::Secret => return Err("kind 只能是 pattern 或 taint".into()),
+        RuleKind::Secret | RuleKind::Iac => return Err("kind 只能是 pattern 或 taint".into()),
         RuleKind::Pattern => {
             let pattern = spec.pattern.as_deref().ok_or("pattern 规则缺少 pattern")?;
             check_regex("pattern", pattern)?;
@@ -266,7 +268,26 @@ pub fn builtin() -> Vec<RuleInfo> {
         spec.pattern = None;
         RuleInfo::new(&spec, yaml)
     });
-    taint.chain(pattern).chain(secret).collect()
+    let config = iac::RULES.iter().map(|r| {
+        let spec = RuleSpec {
+            id: r.id.into(),
+            title: r.title.into(),
+            kind: RuleKind::Iac,
+            severity: r.severity,
+            cwe: r.cwe.into(),
+            owasp: "A05:2021".into(),
+            languages: vec![r.target.into()],
+            message: String::new(),
+            remediation: r.remediation.into(),
+            pattern: None,
+            pattern_not: None,
+            sinks: vec![],
+            sanitizers: vec![],
+            argument: None,
+        };
+        RuleInfo::new(&spec, yaml_of(&spec))
+    });
+    taint.chain(pattern).chain(secret).chain(config).collect()
 }
 
 fn custom_taint(rules: &RuleSet) -> impl Iterator<Item = &RuleSpec> {
@@ -309,6 +330,10 @@ pub fn dry_run(spec: &RuleSpec, language: &str, code: &str) -> Result<Vec<Findin
     }
     let file = if language == DOCKERFILE {
         "Dockerfile".to_string()
+    } else if language == "kubernetes" {
+        "snippet.yaml".to_string()
+    } else if language == "terraform" {
+        "snippet.tf".to_string()
     } else {
         let lang = Lang::ALL
             .iter()
@@ -320,6 +345,7 @@ pub fn dry_run(spec: &RuleSpec, language: &str, code: &str) -> Result<Vec<Findin
     let mut rules = RuleSet::default();
     let findings = match spec.kind {
         RuleKind::Secret => secrets::scan(&files).0,
+        RuleKind::Iac => iac::scan(&files).0,
         _ if spec.id.starts_with("custom/") => {
             rules.custom.push(spec.clone());
             let mut out = patterns::scan(&files, &rules.custom);

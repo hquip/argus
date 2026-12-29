@@ -155,6 +155,10 @@ pub fn rules() -> impl Iterator<Item = (&'static str, &'static str, Severity, &'
 pub struct Redactions(BTreeSet<String>);
 
 impl Redactions {
+    pub fn insert(&mut self, secret: String) {
+        self.0.insert(secret);
+    }
+
     pub fn apply(&self, text: &mut String) {
         // longest first, so that a secret containing another is masked whole
         let mut values: Vec<_> = self.0.iter().collect();
@@ -230,6 +234,8 @@ pub fn scan(files: &[(String, String)]) -> (Vec<Finding>, Redactions) {
                                 .into(),
                         snippet: line.trim().chars().take(300).collect(),
                         trace: vec![],
+                        reachability: None,
+                        evidence: vec![],
                     });
                 }
             }

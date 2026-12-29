@@ -82,6 +82,18 @@ pub fn export(findings: &[Finding], dismissed: &HashMap<String, String>) -> Valu
                     .collect();
                 result["codeFlows"] = json!([{ "threadFlows": [{ "locations": steps }] }]);
             }
+            result["properties"] = json!({ "category": f.category });
+            if let Some(reach) = f.reachability {
+                result["properties"]["reachability"] = json!(reach);
+            }
+            if !f.evidence.is_empty() {
+                let places: Vec<Value> = f
+                    .evidence
+                    .iter()
+                    .map(|e| location(&e.file, e.line, &e.code))
+                    .collect();
+                result["relatedLocations"] = json!(places);
+            }
             if let Some(reason) = dismissed.get(&f.fingerprint) {
                 result["suppressions"] =
                     json!([{ "kind": "external", "status": "accepted", "justification": reason }]);

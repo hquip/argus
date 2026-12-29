@@ -29,7 +29,7 @@ fn applies(rule: &RuleSpec, path: &str) -> bool {
     })
 }
 
-fn is_comment(path: &str, line: &str) -> bool {
+pub fn is_comment(path: &str, line: &str) -> bool {
     let t = line.trim_start();
     // `#` starts a preprocessor line or an attribute in these languages
     let hash = !matches!(
@@ -58,12 +58,6 @@ pub fn scan(files: &[(String, String)], custom: &[RuleSpec]) -> Vec<Finding> {
         if rules.is_empty() {
             continue;
         }
-        // names of earlier build stages are not images
-        let stages: Vec<&str> = text
-            .lines()
-            .filter_map(|l| l.split_once(" AS ").or_else(|| l.split_once(" as ")))
-            .map(|(_, s)| s.trim())
-            .collect();
         for (i, line) in text.lines().enumerate() {
             if is_comment(path, line) {
                 continue;
@@ -71,12 +65,6 @@ pub fn scan(files: &[(String, String)], custom: &[RuleSpec]) -> Vec<Finding> {
             for (rule, re, not) in &rules {
                 if !re.is_match(line) || not.as_ref().is_some_and(|n| n.is_match(line)) {
                     continue;
-                }
-                if rule.id == "pattern/docker-latest" {
-                    let image = line.split_whitespace().nth(1).unwrap_or_default();
-                    if image == "scratch" || stages.contains(&image) {
-                        continue;
-                    }
                 }
                 out.push(Finding {
                     fingerprint: String::new(),
@@ -96,6 +84,8 @@ pub fn scan(files: &[(String, String)], custom: &[RuleSpec]) -> Vec<Finding> {
                     remediation: rule.remediation.clone(),
                     snippet: line.trim().chars().take(300).collect(),
                     trace: vec![],
+                    reachability: None,
+                    evidence: vec![],
                 });
             }
         }

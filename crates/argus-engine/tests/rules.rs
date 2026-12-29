@@ -137,7 +137,7 @@ fn dry_runs_use_only_the_rule_under_test() {
     assert_eq!(found[0].line, 6);
     let found = dry_run_builtin("taint/code-injection", "python", CODE).unwrap();
     assert_eq!(found.len(), 1);
-    let found = dry_run_builtin("pattern/docker-latest", "dockerfile", "FROM node\n").unwrap();
+    let found = dry_run_builtin("iac/docker-latest", "dockerfile", "FROM node\n").unwrap();
     assert_eq!(found.len(), 1);
     assert!(dry_run_builtin("pattern/nope", "python", "").is_err());
     assert!(dry_run(&spec, "cobol", "").is_err());

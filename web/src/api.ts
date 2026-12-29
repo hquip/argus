@@ -1,5 +1,5 @@
 export type Severity = "critical" | "high" | "medium" | "low";
-export type Category = "taint" | "pattern" | "secret" | "dependency";
+export type Category = "taint" | "pattern" | "secret" | "dependency" | "iac";
 export type Status = "open" | "confirmed" | "false_positive" | "fixed";
 export type ScanState = "queued" | "running" | "done" | "failed";
 export type Counts = Partial<Record<string, number>>;
@@ -26,9 +26,19 @@ export interface Finding {
   remediation: string;
   snippet: string;
   trace: TraceStep[];
+  reachability?: Reachability | null;
+  evidence?: Evidence[];
   ai?: AiOpinion | null;
   status: Status;
   note: string;
+}
+
+export type Reachability = "reachable" | "unreachable" | "unknown";
+
+export interface Evidence {
+  file: string;
+  line: number;
+  code: string;
 }
 
 export interface Dependency {
@@ -37,7 +47,8 @@ export interface Dependency {
   version: string;
   manifest: string;
   line: number;
-  imported: boolean | null;
+  reachability?: Reachability;
+  evidence?: Evidence[];
   advisories: string[];
 }
 
@@ -71,7 +82,7 @@ export interface Overview {
   recent: Scan[];
 }
 
-export type RuleKind = "pattern" | "taint" | "secret";
+export type RuleKind = "pattern" | "taint" | "secret" | "iac";
 
 export interface Rule {
   id: string;
@@ -173,7 +184,8 @@ export const api = {
 
 export const SEVERITIES: Severity[] = ["critical", "high", "medium", "low"];
 export const SEVERITY_LABEL: Record<Severity, string> = { critical: "严重", high: "高危", medium: "中危", low: "低危" };
-export const CATEGORY_LABEL: Record<Category, string> = { taint: "污点分析", pattern: "模式规则", secret: "密钥泄露", dependency: "依赖风险" };
+export const REACH_LABEL: Record<Reachability, string> = { reachable: "可达", unreachable: "不可达", unknown: "未知" };
+export const CATEGORY_LABEL: Record<Category, string> = { taint: "污点分析", pattern: "模式规则", secret: "密钥泄露", dependency: "依赖风险", iac: "配置审计" };
 export const STATUSES: Status[] = ["open", "confirmed", "false_positive", "fixed"];
 export const STATUS_LABEL: Record<Status, string> = { open: "待确认", confirmed: "确认", false_positive: "误报", fixed: "已修复" };
 export const STATE_LABEL: Record<ScanState, string> = { queued: "排队中", running: "扫描中", done: "完成", failed: "失败" };

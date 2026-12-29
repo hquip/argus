@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { SEVERITIES, SEVERITY_LABEL, STATE_LABEL, type Counts, type ScanState, type Severity } from "./api";
+import { SEVERITIES, SEVERITY_LABEL, STATE_LABEL, type Counts, type ScanState, type Severity, REACH_LABEL, type Reachability } from "./api";
 
 const PATHS = {
   dashboard: "M4 4h7v9H4zM13 4h7v5h-7zM13 11h7v9h-7zM4 15h7v5H4z",
@@ -94,3 +94,7 @@ export function SeverityBar({ counts }: { counts: Counts }) {
 }
 
 export const Empty = ({ children }: { children: ReactNode }) => <div className="empty">{children}</div>;
+
+export function ReachBadge({ value }: { value: Reachability }) {
+  return <span className={`reach reach-${value}`}>{REACH_LABEL[value]}</span>;
+}
