@@ -1,0 +1,32 @@
+services:
+  argus:
+    build: ..
+    ports:
+      - "127.0.0.1:7878:7878"
+    environment:
+      DATABASE_URL: postgres://argus:${POSTGRES_PASSWORD:-argus}@postgres:5432/argus
+      ARGUS_AUTH_ENABLED: ${ARGUS_AUTH_ENABLED:-false}
+      ARGUS_ADMIN_USER: ${ARGUS_ADMIN_USER:-}
+      ARGUS_ADMIN_PASSWORD: ${ARGUS_ADMIN_PASSWORD:-}
+      ARGUS_WEBHOOK_SECRET: ${ARGUS_WEBHOOK_SECRET:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - argus-data:/data
+      - ${ARGUS_WORKSPACE:-../examples}:/workspace:ro
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: argus
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-argus}
+      POSTGRES_DB: argus
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U argus -d argus"]
+      interval: 3s
+      retries: 20
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+volumes:
+  argus-data:
+  postgres-data:

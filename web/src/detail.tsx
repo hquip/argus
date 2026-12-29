@@ -5,6 +5,7 @@ import { CodeView, type Mark } from "./code";
 import { useLoad } from "./pages";
 import { useTheme } from "./theme";
 import { Card, Empty, Icon, ReachBadge, SeverityBadge, StateBadge } from "./ui";
+import { useRole } from "./session";
 
 const KIND_LABEL = { source: "污点源", propagate: "传播", call: "跨函数", sink: "危险点" };
 
@@ -34,6 +35,7 @@ function EvidenceLinks({ items, onOpen }: { items: Evidence[]; onOpen: (e: Evide
 }
 
 function Detail({ scan, finding, onTriage, onAssessed }: { scan: Scan; finding: Finding; onTriage: (status: Status, note: string) => void; onAssessed: () => void }) {
+  const readOnly = useRole() === "viewer";
   const [asking, setAsking] = useState(false);
   const [aiError, setAiError] = useState("");
   const assess = async () => {
@@ -75,13 +77,13 @@ function Detail({ scan, finding, onTriage, onAssessed }: { scan: Scan; finding: 
         <h2>{finding.title}</h2>
         <p>{finding.message}</p>
         <div className="triage">
-          <div className="segmented" role="group" aria-label="处理状态">
+          <fieldset className="segmented" disabled={readOnly} aria-label="处理状态">
             {STATUSES.map((s) => (
               <button key={s} className={finding.status === s ? `on st-${s}` : ""} onClick={() => onTriage(s, note)}>
                 {STATUS_LABEL[s]}
               </button>
             ))}
-          </div>
+          </fieldset>
           <input
             value={note}
             maxLength={600}
@@ -89,7 +91,7 @@ function Detail({ scan, finding, onTriage, onAssessed }: { scan: Scan; finding: 
             onChange={(e) => setNote(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && onTriage(finding.status, note)}
           />
-          <button className="btn ai-btn" disabled={asking} onClick={assess}>
+          <button className="btn ai-btn" disabled={asking || readOnly} onClick={assess}>
             <Icon name="ai" /> {asking ? "研判中…" : finding.ai ? "重新研判" : "AI 研判"}
           </button>
         </div>
@@ -188,6 +190,8 @@ function Findings({ scan, reload, hide, setHide }: { scan: Scan; reload: () => v
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState<string>("");
   const [error, setError] = useState("");
+  const [onlyNew, setOnlyNew] = useState(false);
+  const fresh = onlyNew && !!scan.diff;
 
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -195,11 +199,12 @@ function Findings({ scan, reload, hide, setHide }: { scan: Scan; reload: () => v
       (f) =>
         (!severity || f.severity === severity) &&
         !(hide && f.reachability === "unreachable") &&
+        (!fresh || f.diff === "new") &&
         (!category || f.category === category) &&
         (!status || f.status === status) &&
         (!q || `${f.title} ${f.file} ${f.rule_id} ${f.cwe}`.toLowerCase().includes(q)),
     );
-  }, [all, severity, category, status, query, hide]);
+  }, [all, severity, category, status, query, hide, fresh]);
 
   // taint findings carry the richest evidence, so lead with the first of them
   const current = shown.find((f) => f.fingerprint === selected) ?? shown.find((f) => f.category === "taint") ?? shown[0];
@@ -230,6 +235,11 @@ function Findings({ scan, reload, hide, setHide }: { scan: Scan; reload: () => v
               {SEVERITY_LABEL[s]} <b>{all.filter((f) => f.severity === s).length}</b>
             </button>
           ))}
+          {scan.diff && (
+            <button className={onlyNew ? "on new-pill" : "new-pill"} aria-pressed={onlyNew} onClick={() => setOnlyNew(!onlyNew)}>
+              仅看新增 <b>{scan.diff.new.length}</b>
+            </button>
+          )}
         </div>
         <select value={category} onChange={(e) => setCategory(e.target.value as Category | "")} aria-label="检测来源">
           <option value="">全部来源</option>
@@ -260,6 +270,7 @@ function Findings({ scan, reload, hide, setHide }: { scan: Scan; reload: () => v
               <span className="item-meta">
                 <span className={`sevtext sev-${f.severity}`}>{SEVERITY_LABEL[f.severity]}</span>
                 <span>{CATEGORY_LABEL[f.category]}</span>
+                {f.diff === "new" && <span className="tag diff-new">新增</span>}
                 {f.reachability && <ReachBadge value={f.reachability} />}
                 {f.status !== "open" && <span className={`tag st-${f.status}`}>{STATUS_LABEL[f.status]}</span>}
               </span>
@@ -320,7 +331,45 @@ function Dependencies({ scan, hide, setHide }: { scan: Scan } & ReachFilter) {
   );
 }
 
+function Comparison({ scan }: { scan: Scan }) {
+  const [open, setOpen] = useState(false);
+  const { diff, gate } = scan;
+  return (
+    <div className="compare">
+      {gate && (
+        <span className={`gate ${gate.passed ? "passed" : "failed"}`}>
+          质量门禁{gate.passed ? "通过" : `未通过：${gate.reasons.join("；")}`}
+        </span>
+      )}
+      {diff ? (
+        <span className="diff-summary">
+          <span>对比{diff.baseline === scan.id ? "基线（本次扫描）" : <a href={`#/scans/${diff.baseline}`}>基线</a>}：</span>
+          <b className="diff-new">新增 {diff.new.length}</b>
+          <b>存量 {diff.existing.length}</b>
+          <button className="proof-link" disabled={!diff.fixed.length} onClick={() => setOpen(!open)}>
+            已消除 {diff.fixed.length}
+          </button>
+        </span>
+      ) : (
+        <span className="muted">该项目尚未设置基线</span>
+      )}
+      {open && diff && (
+        <ul className="fixed-list">
+          {diff.fixed.map((f) => (
+            <li key={f.fingerprint}>
+              <span className={`sevtext sev-${f.severity}`}>{SEVERITY_LABEL[f.severity]}</span> {f.title}
+              <span className="muted mono"> {f.file && `${f.file}:${f.line}`}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 export function ScanDetail({ id }: { id: string }) {
+  const role = useRole();
+  const [baselineError, setBaselineError] = useState("");
   const load = useCallback(() => api.scan(id), [id]);
   const { data: scan, error, reload } = useLoad(load, (s) => s.state === "queued" || s.state === "running");
   const [tab, setTab] = useState<"findings" | "deps">("findings");
@@ -342,7 +391,17 @@ export function ScanDetail({ id }: { id: string }) {
     }
     setBatching(false);
   };
+  const toggleBaseline = async (on: boolean) => {
+    try {
+      await api.setBaseline(id, on);
+      setBaselineError("");
+      reload();
+    } catch (e) {
+      setBaselineError((e as Error).message);
+    }
+  };
   if (!scan) return <Empty>{error || "加载中…"}</Empty>;
+  const isBaseline = scan.diff?.baseline === scan.id;
   return (
     <div className="stack">
       <div className="scan-head">
@@ -358,7 +417,12 @@ export function ScanDetail({ id }: { id: string }) {
             )}
           </p>
         </div>
-        {scan.state === "done" && (
+        {scan.state === "done" && role !== "viewer" && (
+          <button className="btn" onClick={() => toggleBaseline(!isBaseline)}>
+            {isBaseline ? "取消基线" : "设为基线"}
+          </button>
+        )}
+        {scan.state === "done" && role !== "viewer" && (
           <button className="btn" disabled={batching} onClick={assessAll} title="研判尚未处理的严重/高危代码问题，每次最多 10 项">
             <Icon name="ai" /> {batching ? "批量研判中…" : "AI 批量研判"}
           </button>
@@ -368,7 +432,14 @@ export function ScanDetail({ id }: { id: string }) {
             <Icon name="download" /> 导出 SARIF
           </a>
         )}
+        {scan.state === "done" && (
+          <a className="btn" href={`/api/scans/${scan.id}/report.html`} target="_blank" rel="noreferrer">
+            <Icon name="download" /> 导出报告
+          </a>
+        )}
       </div>
+      {baselineError && <div className="alert">{baselineError}</div>}
+      {scan.state === "done" && <Comparison scan={scan} />}
       {batch && (
         <div className={`alert ${batch.error ? "" : "warn"}`} role="status">
           {batch.text} {batch.error && <a href="#/settings">前往 AI 配置</a>}

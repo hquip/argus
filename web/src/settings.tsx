@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { api, type AiSettings } from "./api";
+import { AuditLog, GateAndWebhooks, Users } from "./admin";
 import { Card, Empty } from "./ui";
 
-export function Settings() {
+function AiSettingsCard() {
   const [saved, setSaved] = useState<AiSettings>();
   const [form, setForm] = useState({ base_url: "", model: "", api_key: "", enabled: false, timeout: "60" });
   const [clearKey, setClearKey] = useState(false);
@@ -39,7 +40,6 @@ export function Settings() {
 
   if (!saved) return message ? <div className="alert">{message.text}</div> : <Empty>加载中…</Empty>;
   return (
-    <div className="stack settings">
       <Card title="AI 配置">
         <p className="muted">
           支持任意 OpenAI 兼容接口（OpenAI、DeepSeek、Ollama、vLLM 或企业内部模型）。研判时会把发现信息和相关代码片段发送到该接口。
@@ -105,6 +105,28 @@ export function Settings() {
         </form>
         {message && <div className={`alert ${message.error ? "" : "warn"}`} role="status">{message.text}</div>}
       </Card>
+  );
+}
+
+const TABS = [
+  { id: "ai", label: "AI 配置" },
+  { id: "gate", label: "门禁与 Webhook" },
+  { id: "users", label: "用户与角色" },
+  { id: "audit", label: "审计日志" },
+] as const;
+
+export function Settings({ tab }: { tab: string }) {
+  const current = TABS.find((t) => t.id === tab)?.id ?? "ai";
+  return (
+    <div className={`stack settings ${current === "audit" ? "wide" : ""}`}>
+      <div className="tabs">
+        {TABS.map((t) => (
+          <button key={t.id} className={current === t.id ? "on" : ""} onClick={() => (location.hash = `#/settings/${t.id}`)}>
+            {t.label}
+          </button>
+        ))}
+      </div>
+      {current === "ai" ? <AiSettingsCard /> : current === "gate" ? <GateAndWebhooks /> : current === "users" ? <Users /> : <AuditLog />}
     </div>
   );
 }

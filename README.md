@@ -71,10 +71,29 @@ pattern 规则用 `pattern`（逐行正则）和可选的 `pattern-not`。
 
 ## 安全与隐私
 
-- 默认只监听 127.0.0.1，**没有登录认证**；请勿直接暴露到网络。`--allow-host` 仅放行额外的 Host 名，不提供认证。
+- 默认只监听 127.0.0.1，**默认不需要登录**；对外开放前请设置 `ARGUS_AUTH_ENABLED=true` 并放在 HTTPS 反向代理之后。`--allow-host` 仅放行额外的 Host 名，不提供认证。
 - 在线模式会把依赖名称和版本发送到 api.osv.dev；`--offline` 关闭。
 - 只做静态分析，不执行被扫描代码。
 - 启用 AI 研判后，发现信息和相关代码片段会发送到所配置的接口（识别出的密钥已脱敏，但其他代码内容原样发送）。API Key 明文保存在数据目录的 `ai.json`（权限 0600），接口不会返回它。
+
+## 团队与平台能力
+
+| 环境变量 | 作用 |
+| --- | --- |
+| `DATABASE_URL` | `postgres://…` 时改用 PostgreSQL（启动时自动建表迁移）；不设置则保存在数据目录 |
+| `ARGUS_AUTH_ENABLED` | `true` 时要求登录（默认关闭，所有访问者都是管理员） |
+| `ARGUS_ADMIN_USER` / `ARGUS_ADMIN_PASSWORD` | 首次启动的管理员；未设置口令时随机生成并只打印一次 |
+| `ARGUS_COOKIE_SECURE` | 经 HTTPS 访问时设置，会话 Cookie 加 `Secure` |
+| `ARGUS_WEBHOOK_SECRET` | 未在界面配置密钥时使用的 Git Webhook 密钥 |
+
+- **角色**：管理员（全部）、审计员（扫描、处理发现、基线）、只读。审计日志只追加，带哈希链校验；PostgreSQL 另以触发器禁止修改和删除。
+- **项目与基线**：同一仓库 / 目录 / 文件名的扫描归为一个项目；把某次扫描设为基线后，结果标记为新增 / 存量，并列出已消除项。
+- **报告**：扫描页「导出报告」打开自包含 HTML，打印即可另存为 PDF。
+- **门禁与通知**：「设置 → 门禁与 Webhook」配置上限与通知地址（通用 JSON、飞书、钉钉、Slack）。命令行用 `argus scan <目录> --fail-on high`，有该级别及以上问题时退出码为 1。
+- **Git Webhook**：`POST /api/webhooks/git`。GitHub 校验 `X-Hub-Signature-256`，GitLab 校验 `X-Gitlab-Token`；外部访问的域名需用 `--allow-host` 放行。结果不会回写到 GitHub / GitLab。
+- **Docker Compose**（含 PostgreSQL）：`docker compose up --build`（定义在 `deploy/docker-compose.yml`）。
+
+PostgreSQL 连接暂不支持 TLS；同一数据库只支持一个 Argus 实例；切换存储不会迁移已有数据。
 
 ## 局限（第一版）
 

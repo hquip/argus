@@ -1,6 +1,10 @@
 import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { api, type Meta, type Scan } from "./api";
+import { api, ROLE_LABEL, type Me, type Meta, type Scan } from "./api";
+import { ChangePassword } from "./admin";
+import { Login } from "./login";
+import { Projects } from "./projects";
+import { RoleContext } from "./session";
 import { ScanDetail } from "./detail";
 import { Dashboard, Scans } from "./pages";
 import { Rules } from "./rules";
@@ -100,7 +104,7 @@ function NewScan({ meta, onClose }: { meta?: Meta; onClose: () => void }) {
   );
 }
 
-function App() {
+function App({ me }: { me: Me }) {
   const [hash, setHash] = useState(location.hash);
   const [modal, setModal] = useState(false);
   const [meta, setMeta] = useState<Meta>();
@@ -114,8 +118,11 @@ function App() {
   const scans = hash.startsWith("#/scans");
   const rules = hash.startsWith("#/rules");
   const settings = hash.startsWith("#/settings");
-  const overview = !scans && !rules && !settings;
-  const title = settings ? "设置" : rules ? "规则中心" : scans ? "扫描任务" : "安全总览";
+  const projects = hash.startsWith("#/projects");
+  const role = me.user?.role ?? "viewer";
+  const admin = role === "admin";
+  const overview = !scans && !rules && !settings && !projects;
+  const title = projects ? "项目" : settings ? "设置" : rules ? "规则中心" : scans ? "扫描任务" : "安全总览";
   const [theme, toggleTheme] = useThemeState();
   const light = theme === "light";
   const themeLabel = light ? "切换到深色主题" : "切换到浅色主题";
@@ -124,7 +131,13 @@ function App() {
       <Icon name={light ? "moon" : "sun"} />
     </button>
   );
-  const newScan = (
+  const account = me.auth && me.user && (
+    <span className="account">
+      {me.user.username} · {ROLE_LABEL[me.user.role]}
+      <button type="button" className="proof-link" onClick={() => api.logout().finally(() => location.reload())}>退出</button>
+    </span>
+  );
+  const newScan = role !== "viewer" && (
     <button className="btn primary" onClick={() => setModal(true)}><Icon name="plus" /> 新建扫描</button>
   );
   const engine = meta ? "引擎就绪" : "连接中";
@@ -140,13 +153,15 @@ function App() {
             <nav>
               <a href="#/" className={overview ? "on" : ""}>总览</a>
               <a href="#/scans" className={scans ? "on" : ""}>扫描任务</a>
+              <a href="#/projects" className={projects ? "on" : ""}>项目</a>
               <a href="#/rules" className={rules ? "on" : ""}>规则中心</a>
-              <a href="#/settings" className={settings ? "on" : ""}>设置</a>
+              {(admin || me.auth) && <a href="#/settings" className={settings ? "on" : ""}>设置</a>}
             </nav>
             <span className="engine">
               <i className={`dot ${meta ? "bg-ok" : "bg-critical"}`} />
               {engine} · v{meta?.version ?? "—"} · {meta?.online ? "OSV 在线" : "离线"}
             </span>
+            {account}
             {themeToggle}
             {newScan}
           </header>
@@ -158,8 +173,9 @@ function App() {
             <nav>
               <a href="#/" className={overview ? "on" : ""} title="总览"><Icon name="dashboard" size={18} /><span>总览</span></a>
               <a href="#/scans" className={scans ? "on" : ""} title="扫描任务"><Icon name="scans" size={18} /><span>扫描</span></a>
+              <a href="#/projects" className={projects ? "on" : ""} title="项目"><Icon name="folder" size={18} /><span>项目</span></a>
               <a href="#/rules" className={rules ? "on" : ""} title="规则中心"><Icon name="rules" size={18} /><span>规则</span></a>
-              <a href="#/settings" className={settings ? "on" : ""} title="设置 / AI 配置"><Icon name="settings" size={18} /><span>设置</span></a>
+              {(admin || me.auth) && <a href="#/settings" className={settings ? "on" : ""} title="设置"><Icon name="settings" size={18} /><span>设置</span></a>}
             </nav>
             <footer title={`${engine} · ${meta?.online ? "OSV 在线" : "离线"}`}>
               <i className={`dot ${meta ? "ready" : ""}`} />
@@ -178,12 +194,13 @@ function App() {
                 {id ? <><a href="#/scans">扫描任务</a><em>/</em>扫描结果</> : title}
               </h1>
               <div className="actions">
+                {account}
                 {themeToggle}
                 {newScan}
               </div>
             </header>
           )}
-          {id ? <ScanDetail key={id} id={id} /> : rules ? <Rules /> : settings ? <Settings /> : scans ? <Scans /> : <Dashboard onNew={() => setModal(true)} />}
+          {id ? <ScanDetail key={id} id={id} /> : rules ? <Rules /> : projects ? <Projects /> : settings ? (admin ? <Settings tab={hash.split("/")[2] ?? "ai"} /> : <div className="stack settings"><ChangePassword /></div>) : scans ? <Scans /> : <Dashboard onNew={() => setModal(true)} />}
         </main>
         {modal && <NewScan meta={meta} onClose={() => setModal(false)} />}
       </div>
@@ -191,8 +208,26 @@ function App() {
   );
 }
 
+function Root() {
+  const [me, setMe] = useState<Me>();
+  const [theme] = useThemeState();
+  useEffect(() => {
+    const check = () => api.me().then(setMe).catch(() => {});
+    check();
+    window.addEventListener("argus:signed-out", check);
+    return () => window.removeEventListener("argus:signed-out", check);
+  }, []);
+  if (!me) return null;
+  if (!me.user) return <Login theme={theme} />;
+  return (
+    <RoleContext value={me.user.role}>
+      <App me={me} />
+    </RoleContext>
+  );
+}
+
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <App />
+    <Root />
   </StrictMode>,
 );

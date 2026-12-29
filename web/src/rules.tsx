@@ -2,6 +2,7 @@ import { useCallback, useState } from "react";
 import { api, SEVERITIES, SEVERITY_LABEL, type Finding, type Rule, type RuleKind, type Severity } from "./api";
 import { useLoad } from "./pages";
 import { Empty, Icon, SeverityBadge } from "./ui";
+import { useRole } from "./session";
 
 const LANGUAGES: Record<string, string> = {
   go: "Go",
@@ -67,6 +68,7 @@ type Draft = keyof typeof TEMPLATES;
 const isDraft = (id: string): id is Draft => id in TEMPLATES;
 
 export function Rules() {
+  const admin = useRole() === "admin";
   const load = useCallback(() => api.rules(), []);
   const { data, error, reload } = useLoad(load, () => false);
   const [severity, setSeverity] = useState<Severity>();
@@ -99,8 +101,8 @@ export function Rules() {
         <span className="muted">
           共 {rules.length} 条规则 · 启用 {enabled} · 自定义 {custom}
         </span>
-        <button className="btn" onClick={() => setSelected("pattern")}><Icon name="plus" /> 模式规则</button>
-        <button className="btn" onClick={() => setSelected("taint")}><Icon name="plus" /> 污点规则</button>
+        {admin && <button className="btn" onClick={() => setSelected("pattern")}><Icon name="plus" /> 模式规则</button>}
+        {admin && <button className="btn" onClick={() => setSelected("taint")}><Icon name="plus" /> 污点规则</button>}
       </div>
       {error && <div className="alert">{error}</div>}
       <div className="filters">
@@ -167,7 +169,9 @@ export function Rules() {
 }
 
 function RuleDetail({ rule, draft, onChanged }: { rule?: Rule; draft?: Draft; onChanged: (id?: string) => void }) {
-  const editable = !rule || rule.source === "custom";
+  const role = useRole();
+  const admin = role === "admin";
+  const editable = !rule || (admin && rule.source === "custom");
   const languages = rule?.languages.length ? rule.languages : Object.keys(LANGUAGES);
   const [yaml, setYaml] = useState(rule?.yaml ?? TEMPLATES[draft!].yaml);
   const [language, setLanguage] = useState(draft ? TEMPLATES[draft].language : languages.includes("python") ? "python" : languages[0]);
@@ -219,7 +223,7 @@ function RuleDetail({ rule, draft, onChanged }: { rule?: Rule; draft?: Draft; on
                     key={String(on)}
                     className={rule.enabled === on ? "on" : ""}
                     aria-pressed={rule.enabled === on}
-                    disabled={busy}
+                    disabled={busy || !admin}
                     onClick={() => run(async () => { await api.toggleRule(rule.id, on); onChanged(rule.id); })}
                   >
                     {on ? "启用" : "停用"}
@@ -263,7 +267,7 @@ function RuleDetail({ rule, draft, onChanged }: { rule?: Rule; draft?: Draft; on
         )}
       </div>
 
-      <div className="editor">
+      {role !== "viewer" && <div className="editor">
         <div className="editor-head">
           <h3>在线测试</h3>
           <select value={language} onChange={(e) => setLanguage(e.target.value)} aria-label="测试语言">
@@ -282,7 +286,7 @@ function RuleDetail({ rule, draft, onChanged }: { rule?: Rule; draft?: Draft; on
             {f.trace.length > 1 && <small>数据流：{f.trace.map((s) => `第 ${s.line} 行`).join(" → ")}</small>}
           </div>
         ))}
-      </div>
+      </div>}
       {message && <div className={`alert ${message.error ? "" : "warn"}`} role="status">{message.text}</div>}
     </>
   );

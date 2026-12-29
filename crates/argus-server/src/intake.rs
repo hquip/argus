@@ -61,10 +61,9 @@ pub fn redact_url(url: &str) -> String {
     format!("{scheme}://{host}{path}")
 }
 
-pub fn clone(url: &str, dest: &Path) -> io::Result<()> {
-    check_git_url(url)?;
-    let target = dest.join("repo");
-    let mut child = Command::new("git")
+fn git() -> Command {
+    let mut command = Command::new("git");
+    command
         .args([
             "-c",
             "core.symlinks=false",
@@ -73,14 +72,16 @@ pub fn clone(url: &str, dest: &Path) -> io::Result<()> {
             "-c",
             "protocol.file.allow=never",
         ])
-        .args(["clone", "--quiet", "--depth", "1", "--single-branch", "--"])
-        .arg(url)
-        .arg(&target)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    command
+}
+
+/// Runs git with a time limit; `url` is masked in whatever it reports.
+fn run(mut command: Command, url: &str, what: &str) -> io::Result<()> {
+    let mut child = command.spawn()?;
     let mut stderr = child.stderr.take();
     let reader = std::thread::spawn(move || {
         let mut text = String::new();
@@ -98,17 +99,51 @@ pub fn clone(url: &str, dest: &Path) -> io::Result<()> {
             }
             let message = message.replace(url, &redact_url(url));
             return Err(io::Error::other(format!(
-                "git clone 失败：{}",
+                "git {what} 失败：{}",
                 message.trim()
             )));
         }
         if started.elapsed() > CLONE_TIMEOUT {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(io::Error::other("git clone 超时"));
+            return Err(io::Error::other(format!("git {what} 超时")));
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+pub fn clone(url: &str, dest: &Path) -> io::Result<()> {
+    check_git_url(url)?;
+    let mut command = git();
+    command
+        .args(["clone", "--quiet", "--depth", "1", "--single-branch", "--"])
+        .arg(url)
+        .arg(dest.join("repo"));
+    run(command, url, "clone")
+}
+
+/// Switches a fresh clone to another ref or commit of the same remote.
+pub fn checkout(url: &str, dest: &Path, reference: &str) -> io::Result<()> {
+    let safe = !reference.starts_with('-')
+        && reference
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/-_.".contains(&b));
+    if !safe {
+        return Err(invalid("无效的 Git 引用"));
+    }
+    let repo = dest.join("repo");
+    let mut fetch = git();
+    fetch
+        .arg("-C")
+        .arg(&repo)
+        .args(["fetch", "--quiet", "--depth", "1", "origin", reference]);
+    run(fetch, url, "fetch")?;
+    let mut switch = git();
+    switch
+        .arg("-C")
+        .arg(&repo)
+        .args(["checkout", "--quiet", "--detach", "FETCH_HEAD"]);
+    run(switch, url, "checkout")
 }
 
 /// Resolves a local path and requires it to sit under one of the allowed roots.

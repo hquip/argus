@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { api, CATEGORY_LABEL, formatTime, SEVERITIES, SEVERITY_LABEL, STATUSES, STATUS_LABEL, type Category, type Overview, type Scan } from "./api";
 import { useTheme } from "./theme";
 import { Card, Empty, Icon, SeverityBar, SeverityCounts, StateBadge } from "./ui";
+import { useRole } from "./session";
 
 /** Loads data and keeps polling while `busy` says work is still in progress. */
 export function useLoad<T>(load: () => Promise<T>, busy: (data: T) => boolean) {
@@ -231,11 +232,12 @@ export function Dashboard({ onNew }: { onNew: () => void }) {
 }
 
 export function Scans() {
+  const admin = useRole() === "admin";
   const { data, error, reload } = useLoad(api.scans, (d) => d.some(pending));
   const remove = async (s: Scan) => {
     if (!window.confirm(`删除 ${s.project} 的这次扫描记录？`)) return;
     await api.remove(s.id);
     reload();
   };
-  return <Card>{data ? <ScanTable scans={data} onDelete={remove} /> : <Empty>{error || "加载中…"}</Empty>}</Card>;
+  return <Card>{data ? <ScanTable scans={data} onDelete={admin ? remove : undefined} /> : <Empty>{error || "加载中…"}</Empty>}</Card>;
 }

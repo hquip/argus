@@ -1,18 +1,20 @@
 //! AI triage through an OpenAI-compatible chat completions endpoint.
 
+use crate::auth::AuditDetail;
+use crate::db::{Db, Kind};
 use crate::store::{now, valid_id};
 use crate::{bad, find, ApiError, ApiResult, App, Shared};
 use argus_engine::{Category, Finding, ScanResult, Severity};
-use axum::extract::{Path as UrlPath, State};
+use axum::extract::{Extension, Path as UrlPath, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::io::{self, Read};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const DEFAULT_BATCH: usize = 10;
@@ -150,10 +152,9 @@ pub struct Opinion {
 pub type Opinions = BTreeMap<String, Opinion>;
 
 pub struct Ai {
-    settings_path: PathBuf,
-    scans: PathBuf,
+    db: Arc<Db>,
     settings: Mutex<Settings>,
-    /// Serialises updates of the per-scan opinion files.
+    /// Serialises updates of the per-scan opinion records.
     writes: Mutex<()>,
 }
 
@@ -161,29 +162,11 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Atomic write of a file only this user may read.
-fn write_private<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    let _ = std::fs::remove_file(&tmp);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(&tmp)?.write_all(&serde_json::to_vec(value)?)?;
-    std::fs::rename(tmp, path)
-}
-
 impl Ai {
-    pub fn open(dir: &Path) -> io::Result<Ai> {
-        let settings_path = dir.join("ai.json");
-        let settings = match std::fs::read(&settings_path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Settings::default(),
-            Err(e) => return Err(e),
-        };
+    pub fn open(db: Arc<Db>) -> io::Result<Ai> {
+        let settings = db.load(Kind::AiSettings, "ai")?.unwrap_or_default();
         Ok(Ai {
-            settings_path,
-            scans: dir.join("scans"),
+            db,
             settings: Mutex::new(settings),
             writes: Mutex::new(()),
         })
@@ -193,17 +176,14 @@ impl Ai {
         lock(&self.settings).clone()
     }
 
-    fn path(&self, scan: &str) -> PathBuf {
-        self.scans.join(format!("{scan}.ai.json"))
-    }
-
     pub fn opinions(&self, scan: &str) -> Opinions {
         if !valid_id(scan) {
             return Opinions::new();
         }
-        std::fs::read(self.path(scan))
+        self.db
+            .load(Kind::AiOpinions, scan)
             .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
+            .flatten()
             .unwrap_or_default()
     }
 
@@ -215,12 +195,14 @@ impl Ai {
         }
         let mut all = self.opinions(scan);
         all.insert(fp.to_string(), opinion.clone());
-        write_private(&self.path(scan), &all)
+        self.db.save(Kind::AiOpinions, scan, &all)
     }
 
     pub fn forget(&self, scan: &str) {
         let _guard = lock(&self.writes);
-        let _ = std::fs::remove_file(self.path(scan));
+        if let Err(e) = self.db.delete(Kind::AiOpinions, scan) {
+            eprintln!("error: cannot delete AI results of {scan}: {e}");
+        }
     }
 }
 
@@ -410,12 +392,17 @@ async fn read_settings(State(app): State<Shared>) -> Json<Value> {
 async fn write_settings(
     State(app): State<Shared>,
     Json(body): Json<SettingsBody>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     let mut current = lock(&app.ai.settings);
     let next = current.merged(body).map_err(bad)?;
-    write_private(&app.ai.settings_path, &next)?;
+    app.ai.db.save(Kind::AiSettings, "ai", &next)?;
     *current = next;
-    Ok(Json(current.public()))
+    let public = current.public();
+    let detail = AuditDetail(format!(
+        "enabled={} base_url={} model={}",
+        public["enabled"], public["base_url"], public["model"]
+    ));
+    Ok((Extension(detail), Json(public)).into_response())
 }
 
 fn upstream(message: String) -> ApiError {

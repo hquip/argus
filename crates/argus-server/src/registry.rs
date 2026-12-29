@@ -1,9 +1,10 @@
 //! The Rules Center: persisted custom rules and on/off switches, plus its API.
 
-use crate::store::write_json;
+use crate::auth::AuditDetail;
+use crate::db::{Db, Kind};
 use crate::{bad, ApiError, ApiResult, Shared};
 use argus_engine::{RuleInfo, RuleKind, RuleSet, RuleSpec, MAX_CUSTOM_TAINT};
-use axum::extract::{Path as UrlPath, State};
+use axum::extract::{Extension, Path as UrlPath, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -11,8 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 const MAX_RULES: usize = 200;
 
@@ -24,7 +24,7 @@ struct Saved {
 }
 
 pub struct Registry {
-    path: PathBuf,
+    db: Arc<Db>,
     builtin: Vec<RuleInfo>,
     saved: Mutex<Saved>,
 }
@@ -46,16 +46,11 @@ fn parse(yaml: &str) -> ApiResult<RuleSpec> {
 }
 
 impl Registry {
-    pub fn open(dir: &Path) -> io::Result<Registry> {
-        let path = dir.join("rules.json");
-        let saved = match std::fs::read(&path) {
-            // refuse to start rather than overwrite rules we cannot read
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Saved::default(),
-            Err(e) => return Err(e),
-        };
+    pub fn open(db: Arc<Db>) -> io::Result<Registry> {
+        // refuse to start rather than overwrite rules we cannot read
+        let saved = db.load(Kind::Rules, "rules")?.unwrap_or_default();
         Ok(Registry {
-            path,
+            db,
             builtin: argus_engine::builtin_rules(),
             saved: Mutex::new(saved),
         })
@@ -70,7 +65,7 @@ impl Registry {
         let mut saved = self.lock();
         let mut next = saved.clone();
         apply(&mut next)?;
-        write_json(&self.path, &next)?;
+        self.db.save(Kind::Rules, "rules", &next)?;
         *saved = next;
         Ok(())
     }
@@ -184,9 +179,10 @@ struct RuleBody {
 async fn create(
     State(app): State<Shared>,
     Json(body): Json<RuleBody>,
-) -> ApiResult<(StatusCode, Json<Entry>)> {
+) -> ApiResult<(StatusCode, Extension<AuditDetail>, Json<Entry>)> {
     let entry = app.rules.save(None, body.yaml)?;
-    Ok((StatusCode::CREATED, Json(entry)))
+    let detail = AuditDetail(entry.rule.id.clone());
+    Ok((StatusCode::CREATED, Extension(detail), Json(entry)))
 }
 
 async fn update(

@@ -27,6 +27,8 @@ fn app(data: PathBuf) -> Router {
         allow_paths: vec![],
         allow_hosts: vec![],
         online: false,
+        database_url: None,
+        auth: false,
     })
     .unwrap()
 }

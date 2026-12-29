@@ -29,6 +29,8 @@ export interface Finding {
   reachability?: Reachability | null;
   evidence?: Evidence[];
   ai?: AiOpinion | null;
+  /** Against the project baseline, when there is one. */
+  diff?: "new" | "existing";
   status: Status;
   note: string;
 }
@@ -52,7 +54,65 @@ export interface Dependency {
   advisories: string[];
 }
 
+export type Role = "admin" | "reviewer" | "viewer";
+export const ROLE_LABEL: Record<Role, string> = { admin: "管理员", reviewer: "审计员", viewer: "只读" };
+
+export interface Me {
+  auth: boolean;
+  user: { username: string; role: Role } | null;
+}
+
+export interface User {
+  username: string;
+  role: Role;
+  created_at: number;
+}
+
+export interface AuditEntry {
+  seq: number;
+  at: number;
+  actor: string;
+  action: string;
+  target: string;
+  detail: string;
+}
+
+export interface GatePolicy {
+  new_only: boolean;
+  max_critical: number | null;
+  max_high: number | null;
+  max_medium: number | null;
+}
+
+export interface WebhookTarget {
+  url: string;
+  format: "generic" | "feishu" | "dingtalk" | "slack";
+  enabled: boolean;
+}
+
+export interface Webhooks {
+  outbound: WebhookTarget[];
+  secret_set: boolean;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  baseline: string | null;
+  latest: string | null;
+  open: number;
+  diff: { new: number; existing: number; fixed: number } | null;
+  scans: { id: string; state: ScanState; created_at: number; source: string; total: number }[];
+}
+
 export interface Scan {
+  gate?: { passed: boolean; reasons: string[] } | null;
+  diff?: {
+    baseline: string;
+    new: string[];
+    existing: string[];
+    fixed: { fingerprint: string; severity: Severity; title: string; file: string; line: number }[];
+  };
   id: string;
   project: string;
   source: string;
@@ -132,6 +192,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (typeof init.body === "string") headers.set("Content-Type", "application/json");
   const response = await fetch(path, { ...init, headers });
   if (!response.ok) {
+    if (response.status === 401 && !path.startsWith("/api/auth/")) window.dispatchEvent(new Event("argus:signed-out"));
     const body = await response.json().catch(() => null);
     throw new Error(body?.error ?? `请求失败 (${response.status})`);
   }
@@ -141,6 +202,26 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export const api = {
   meta: () => request<Meta>("/api/meta"),
+  me: () => request<Me>("/api/auth/me"),
+  login: (username: string, password: string) =>
+    request<void>("/api/auth/login", { method: "POST", body: JSON.stringify({ username, password }) }),
+  logout: () => request<void>("/api/auth/logout", { method: "POST" }),
+  changePassword: (current: string, password: string) =>
+    request<void>("/api/auth/password", { method: "PUT", body: JSON.stringify({ current, password }) }),
+  users: () => request<{ users: User[] }>("/api/users"),
+  createUser: (body: { username: string; password: string; role: Role }) =>
+    request<void>("/api/users", { method: "POST", body: JSON.stringify(body) }),
+  updateUser: (name: string, body: { role?: Role; password?: string }) =>
+    request<void>(`/api/users/${name}`, { method: "PUT", body: JSON.stringify(body) }),
+  removeUser: (name: string) => request<void>(`/api/users/${name}`, { method: "DELETE" }),
+  audit: () => request<{ entries: AuditEntry[]; total: number; intact: boolean }>("/api/audit"),
+  gate: () => request<GatePolicy>("/api/settings/gate"),
+  saveGate: (body: GatePolicy) => request<GatePolicy>("/api/settings/gate", { method: "PUT", body: JSON.stringify(body) }),
+  webhooks: () => request<Webhooks>("/api/settings/webhooks"),
+  saveWebhooks: (body: { outbound: WebhookTarget[]; secret?: string }) =>
+    request<Webhooks>("/api/settings/webhooks", { method: "PUT", body: JSON.stringify(body) }),
+  projects: () => request<{ projects: Project[] }>("/api/projects"),
+  setBaseline: (id: string, on: boolean) => request<void>(`/api/scans/${id}/baseline`, { method: on ? "PUT" : "DELETE" }),
   overview: () => request<Overview>("/api/overview"),
   scans: () => request<Scan[]>("/api/scans"),
   scan: (id: string) => request<Scan>(`/api/scans/${id}`),

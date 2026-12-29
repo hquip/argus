@@ -1,11 +1,12 @@
-//! Embedded JSON store: one directory, no external database.
+//! Scans and review decisions, cached in memory and persisted through [`Db`].
 
+use crate::db::{Db, Kind};
 use argus_engine::{Category, Finding, ScanResult, Severity};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -47,6 +48,10 @@ pub struct Brief {
     pub severity: Severity,
     pub category: Category,
     pub title: String,
+    #[serde(default)]
+    pub file: String,
+    #[serde(default)]
+    pub line: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -78,7 +83,7 @@ struct Inner {
 }
 
 pub struct Store {
-    dir: PathBuf,
+    db: Arc<Db>,
     inner: Mutex<Inner>,
     counter: AtomicU64,
 }
@@ -90,47 +95,24 @@ pub fn now() -> u64 {
         .unwrap_or_default()
 }
 
-pub fn write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_vec(value)?)?;
-    std::fs::rename(tmp, path)
-}
-
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() < 64 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
 }
 
 impl Store {
-    pub fn open(dir: &Path) -> io::Result<Store> {
-        std::fs::create_dir_all(dir.join("scans"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-        }
+    pub fn open(db: Arc<Db>) -> io::Result<Store> {
         let mut scans = BTreeMap::new();
-        for entry in std::fs::read_dir(dir.join("scans"))? {
-            let path = entry?.path();
-            if !path.to_string_lossy().ends_with(".meta.json") {
-                continue;
-            }
-            let Ok(mut scan) = serde_json::from_slice::<Scan>(&std::fs::read(&path)?) else {
-                continue;
-            };
+        for mut scan in db.list::<Scan>(Kind::Scans)? {
             if matches!(scan.state, ScanState::Queued | ScanState::Running) {
                 scan.state = ScanState::Failed;
                 scan.error = Some("服务重启，扫描中断".into());
             }
             scans.insert(scan.id.clone(), scan);
         }
-        let triage = match std::fs::read(dir.join("triage.json")) {
-            // refuse to start rather than overwrite review decisions we cannot read
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => TriageMap::new(),
-            Err(e) => return Err(e),
-        };
+        // refuse to start rather than overwrite review decisions we cannot read
+        let triage = db.load(Kind::Triage, "triage")?.unwrap_or_default();
         Ok(Store {
-            dir: dir.to_path_buf(),
+            db,
             inner: Mutex::new(Inner { scans, triage }),
             counter: AtomicU64::new(0),
         })
@@ -138,14 +120,6 @@ impl Store {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn meta_path(&self, id: &str) -> PathBuf {
-        self.dir.join("scans").join(format!("{id}.meta.json"))
-    }
-
-    fn result_path(&self, id: &str) -> PathBuf {
-        self.dir.join("scans").join(format!("{id}.result.json"))
     }
 
     pub fn create(&self, project: String, source: &str) -> io::Result<Scan> {
@@ -168,7 +142,7 @@ impl Store {
             lines: 0,
             duration_ms: 0,
         };
-        write_json(&self.meta_path(&scan.id), &scan)?;
+        self.db.save(Kind::Scans, &scan.id, &scan)?;
         self.lock().scans.insert(scan.id.clone(), scan.clone());
         Ok(scan)
     }
@@ -180,7 +154,7 @@ impl Store {
             return Ok(());
         };
         change(scan);
-        write_json(&self.meta_path(id), scan)
+        self.db.save(Kind::Scans, id, scan)
     }
 
     pub fn set_running(&self, id: &str) -> io::Result<()> {
@@ -196,9 +170,9 @@ impl Store {
     }
 
     pub fn finish(&self, id: &str, result: &ScanResult) -> io::Result<()> {
-        write_json(&self.result_path(id), result)?;
+        self.db.save(Kind::Results, id, result)?;
         let Some(project) = self.get(id).map(|s| s.project) else {
-            let _ = std::fs::remove_file(self.result_path(id));
+            self.db.delete(Kind::Results, id)?;
             return Ok(());
         };
         {
@@ -214,7 +188,7 @@ impl Store {
                         }
                     }
                 }
-                write_json(&self.dir.join("triage.json"), &inner.triage)?;
+                self.db.save(Kind::Triage, "triage", &inner.triage)?;
             }
         }
         self.update(id, |s| {
@@ -228,6 +202,8 @@ impl Store {
                     severity: f.severity,
                     category: f.category,
                     title: f.title.clone(),
+                    file: f.file.clone(),
+                    line: f.line,
                 })
                 .collect();
             s.languages = result.stats.languages.clone();
@@ -247,20 +223,18 @@ impl Store {
     }
 
     pub fn result(&self, id: &str) -> io::Result<ScanResult> {
-        Ok(serde_json::from_slice(&std::fs::read(
-            self.result_path(id),
-        )?)?)
+        self.db
+            .load(Kind::Results, id)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "扫描结果缺失"))
     }
 
     pub fn delete(&self, id: &str) -> io::Result<bool> {
         if self.lock().scans.remove(id).is_none() {
             return Ok(false);
         }
-        std::fs::remove_file(self.meta_path(id))?;
-        match std::fs::remove_file(self.result_path(id)) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(true),
-        }
+        self.db.delete(Kind::Scans, id)?;
+        self.db.delete(Kind::Results, id)?;
+        Ok(true)
     }
 
     pub fn triage(&self, project: &str) -> HashMap<String, Triage> {
@@ -284,6 +258,6 @@ impl Store {
             }
             entry.updated_at = now();
         }
-        write_json(&self.dir.join("triage.json"), &inner.triage)
+        self.db.save(Kind::Triage, "triage", &inner.triage)
     }
 }

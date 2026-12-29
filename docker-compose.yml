@@ -1,10 +1,2 @@
-services:
-  argus:
-    build: .
-    ports:
-      - "127.0.0.1:7878:7878"
-    volumes:
-      - argus-data:/data
-      - ${ARGUS_WORKSPACE:-./examples}:/workspace:ro
-volumes:
-  argus-data:
+include:
+  - deploy/docker-compose.yml

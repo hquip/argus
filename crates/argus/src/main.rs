@@ -29,6 +29,12 @@ enum Command {
         /// 不访问 api.osv.dev
         #[arg(long)]
         offline: bool,
+        /// PostgreSQL 连接串；不设置时保存在数据目录
+        #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
+        database_url: Option<String>,
+        /// 启用账号登录与角色权限
+        #[arg(long, env = "ARGUS_AUTH_ENABLED", value_parser = clap::builder::FalseyValueParser::new())]
+        auth: bool,
     },
     /// 在命令行扫描目录
     Scan {
@@ -68,6 +74,8 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
             mut allow_paths,
             allow_hosts,
             offline,
+            database_url,
+            auth,
         } => {
             if allow_paths.is_empty() {
                 allow_paths.push(std::env::current_dir()?);
@@ -82,6 +90,8 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 allow_paths,
                 allow_hosts,
                 online: !offline,
+                database_url: database_url.filter(|u| !u.is_empty()),
+                auth,
             };
             tokio::runtime::Runtime::new()?.block_on(argus_server::serve(config))?;
             Ok(ExitCode::SUCCESS)
