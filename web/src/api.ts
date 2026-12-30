@@ -50,6 +50,32 @@ export interface Finding {
   retest?: Retest | null;
   waiver?: { id: string; status: WaiverState; scope: WaiverScope; expires_at: number } | null;
   runtime_proof?: RuntimeProof | null;
+  iast_observed?: boolean;
+}
+
+export interface IastEvent {
+  route: string;
+  method: string;
+  sink_kind: string;
+  file: string;
+  line: number;
+  stack_trace: string[];
+  param_names: string[];
+  observed_at: string;
+  service_name: string;
+  count: number;
+  matches: { fingerprint: string; title: string; file: string; line: number; basis: "location" | "route" }[];
+}
+
+export interface ResilienceRun {
+  created_at: number;
+  actor: string;
+  base_url: string;
+  routes: number;
+  requests: number;
+  issues: number;
+  truncated: boolean;
+  results: { method: string; route: string; case: string; target: string; status: number | null; latency_ms: number; issues: string[]; excerpt: string }[];
 }
 
 export type RetestState = "pending" | "submitted" | "passed" | "failed";
@@ -693,6 +719,10 @@ export const api = {
   removeEvidence: (scan: string, fingerprint: string, id: string) =>
     request<void>(`/api/scans/${scan}/findings/${fingerprint}/evidence/${id}`, { method: "DELETE" }),
   meta: () => request<Meta>("/api/meta"),
+  iastEvents: (scan: string) => request<IastEvent[]>(`/api/scans/${scan}/iast/events`),
+  resilienceRuns: (scan: string) => request<ResilienceRun[]>(`/api/scans/${scan}/resilience/runs`),
+  resilienceRun: (scan: string, body: { base_url: string; authorization: string; routes: { method: string; path: string }[] }) =>
+    request<ResilienceRun>(`/api/scans/${scan}/resilience/run`, { method: "POST", body: JSON.stringify(body) }),
   debugFiles: (scan: string) => request<string[]>(`/api/scans/${scan}/debug/files`),
   debugStart: (scan: string, start: { fingerprint: string } | { file: string; line: number; variable?: string; run_to?: boolean }) =>
     request<DebugSession>(`/api/scans/${scan}/debug/sessions`, { method: "POST", body: JSON.stringify(start) }),

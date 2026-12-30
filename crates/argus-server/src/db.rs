@@ -44,6 +44,9 @@ pub enum Kind {
     Checklists,
     /// Remediation retests, per project.
     Retests,
+    /// Runtime telemetry and boundary test runs, per scan.
+    IastEvents,
+    ResilienceRuns,
     /// Shared by all tenants, like users and sessions.
     Tenants,
 }
@@ -76,6 +79,8 @@ impl Kind {
             Kind::Evidence => "evidence",
             Kind::Checklists => "checklists",
             Kind::Retests => "retests",
+            Kind::IastEvents => "iast_events",
+            Kind::ResilienceRuns => "resilience_runs",
             Kind::Tenants => "tenants",
         }
     }
@@ -195,6 +200,10 @@ const MIGRATIONS: &[&str] = &[
        tenant_id TEXT NOT NULL DEFAULT 'default', PRIMARY KEY (tenant_id, id));",
     "CREATE TABLE retests (id TEXT NOT NULL, body JSONB NOT NULL,
        tenant_id TEXT NOT NULL DEFAULT 'default', PRIMARY KEY (tenant_id, id));",
+    "CREATE TABLE iast_events (id TEXT NOT NULL, body JSONB NOT NULL,
+       tenant_id TEXT NOT NULL DEFAULT 'default', PRIMARY KEY (tenant_id, id));
+     CREATE TABLE resilience_runs (id TEXT NOT NULL, body JSONB NOT NULL,
+       tenant_id TEXT NOT NULL DEFAULT 'default', PRIMARY KEY (tenant_id, id));",
 ];
 
 fn failed(e: postgres::Error) -> io::Error {
@@ -297,6 +306,8 @@ fn file_path(dir: &Path, kind: Kind, id: &str) -> io::Result<PathBuf> {
         Kind::Scans => dir.join(format!("scans/{id}.meta.json")),
         Kind::Results => dir.join(format!("scans/{id}.result.json")),
         Kind::AiOpinions => dir.join(format!("scans/{id}.ai.json")),
+        Kind::IastEvents => dir.join(format!("scans/{id}.iast.json")),
+        Kind::ResilienceRuns => dir.join(format!("scans/{id}.resilience.json")),
         Kind::Users
         | Kind::Sessions
         | Kind::Projects

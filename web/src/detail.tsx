@@ -15,6 +15,7 @@ import { PrReviewBar, TicketBatch, TicketPanel, useIntegrations } from "./integr
 import { EvidencePanel } from "./evidence";
 import { FindingForm, reveal, Workbench } from "./workbench";
 import { AuditChecklist } from "./checklist";
+import { DynamicVerification } from "./dynamic";
 
 const KIND_LABEL = { source: "污点源", propagate: "传播", call: "跨函数", sink: "危险点", manual: "取证" };
 
@@ -170,6 +171,7 @@ function Detail({ scan, finding, trackers, onTriage, onAssessed, dap, onDebug }:
         </div>
       )}
       {finding.ai && <AiCard ai={finding.ai} />}
+      {finding.iast_observed && <p><span className="tag observed">运行时观测已关联</span> <span className="muted">QA 环境的 IAST 遥测到达过该发现，详见“动态验证 / IAST”。</span></p>}
       {finding.infeasible && <p className="contradiction">符号执行：记录的传播路径不可达（{finding.infeasible}）</p>}
       {finding.category !== "dependency" && (
         <SymbolicPanel scan={scan.id} fingerprint={finding.fingerprint} onJump={(to) => setOpened(to)} />
@@ -388,6 +390,7 @@ function Findings({ scan, trackers, reload, hide, setHide, dap, onDebug }: { sca
                 {f.runtime_proof?.status === "verified_exploitable" && <span className="tag proof-tag">实测命中</span>}
                 {f.waiver && <span className={`waiver-state ws-${f.waiver.status}`}>{f.waiver.status === "approved" ? "已豁免" : "待审批"}</span>}
                 {f.linked_tickets?.map((t) => <span key={t.provider} className="tag ticket-tag">{ticketLabel(t)}</span>)}
+                {f.iast_observed && <span className="tag observed">运行时观测已关联</span>}
                 {f.infeasible && <span className="tag infeasible" title={f.infeasible}>路径不可达</span>}
                 {f.retest && f.retest.status !== "pending" && <span className={`tag rt-${f.retest.status}`}>{RETEST_LABEL[f.retest.status]}</span>}
                 {f.status !== "open" && <span className={`tag st-${f.status}`}>{STATUS_LABEL[f.status]}</span>}
@@ -541,7 +544,7 @@ export function ScanDetail({ id }: { id: string }) {
   const [baselineError, setBaselineError] = useState("");
   const load = useCallback(() => api.scan(id), [id]);
   const { data: scan, error, reload } = useLoad(load, (s) => s.state === "queued" || s.state === "running");
-  const [tab, setTab] = useState<"findings" | "deps" | "compliance" | "debug" | "workbench" | "checklist">("findings");
+  const [tab, setTab] = useState<"findings" | "deps" | "compliance" | "debug" | "workbench" | "checklist" | "dynamic">("findings");
   const [debugging, setDebugging] = useState<DebugStart>();
   const [dap, setDap] = useState(false);
   useEffect(() => {
@@ -645,9 +648,10 @@ export function ScanDetail({ id }: { id: string }) {
             <button className={tab === "compliance" ? "on" : ""} onClick={() => setTab("compliance")}>合规</button>
             <button className={tab === "workbench" ? "on" : ""} onClick={() => setTab("workbench")}>代码工作台</button>
             <button className={tab === "checklist" ? "on" : ""} onClick={() => setTab("checklist")}>审计清单</button>
+            <button className={tab === "dynamic" ? "on" : ""} onClick={() => setTab("dynamic")}>动态验证 / IAST</button>
             <button className={tab === "debug" ? "on" : ""} onClick={() => setTab("debug")}>断点审计</button>
           </div>
-          {tab === "checklist" ? <AuditChecklist scanId={scan.id} onOpen={(file, line) => { reveal(scan.id, { file, line }); setTab("workbench"); }} /> : tab === "workbench" ? <Workbench scan={scan} reload={reload} onDebug={debug} /> : tab === "debug" ? <Debugger scan={scan} start={debugging} dap={dap} reload={reload} /> : tab === "compliance" ? <Compliance scanId={scan.id} /> : tab === "findings" ? <Findings scan={scan} trackers={integrations.trackers} reload={reload} hide={hide} setHide={setHide} dap={dap} onDebug={debug} /> : <Dependencies scan={scan} hide={hide} setHide={setHide} />}
+          {tab === "dynamic" ? <DynamicVerification scan={scan} onObserved={reload} onOpen={(file, line) => { reveal(scan.id, { file, line }); setTab("workbench"); }} /> : tab === "checklist" ? <AuditChecklist scanId={scan.id} onOpen={(file, line) => { reveal(scan.id, { file, line }); setTab("workbench"); }} /> : tab === "workbench" ? <Workbench scan={scan} reload={reload} onDebug={debug} /> : tab === "debug" ? <Debugger scan={scan} start={debugging} dap={dap} reload={reload} /> : tab === "compliance" ? <Compliance scanId={scan.id} /> : tab === "findings" ? <Findings scan={scan} trackers={integrations.trackers} reload={reload} hide={hide} setHide={setHide} dap={dap} onDebug={debug} /> : <Dependencies scan={scan} hide={hide} setHide={setHide} />}
         </>
       )}
     </div>

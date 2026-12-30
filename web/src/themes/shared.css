@@ -479,4 +479,26 @@
   .agent-summary { margin: 0; font-size: 12.5px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
   .verdict-chip { border: 1px solid currentColor; border-radius: 6px; padding: 0 7px; font-weight: 600; }
   .v-vulnerable { color: var(--critical); } .v-suspected { color: var(--high); } .v-not_found { color: var(--ok); } .v-inconclusive { color: var(--muted); }
+  .tag.observed { color: #16a34a; border-color: currentColor; white-space: nowrap; }
+  .item-meta > span.tag.observed { display: inline-block; margin-left: 4px; }
+  .dynamic > * { min-width: 0; }
+  .dynamic p { margin: 0 0 8px; font-size: 12.5px; }
+  .dyn-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; margin-bottom: 8px; }
+  .dyn-snippet, .dyn-results pre { margin: 0 0 10px; overflow: auto; max-height: 180px; background: var(--panel-2); border-radius: 6px; padding: 8px 10px; font: 11.5px var(--mono); }
+  .dyn-results pre { max-width: 520px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .dyn-scroll { overflow: auto; max-height: 440px; }
+  .dynamic .table td { text-align: left; vertical-align: top; font-size: 12.5px; }
+  .dynamic .table td.mono { overflow-wrap: anywhere; }
+  .dyn-match { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 4px; }
+  .dyn-match small { display: inline; }
+  .dyn-link { border: 0; background: none; padding: 0; color: var(--low); cursor: pointer; font: inherit; text-align: left; overflow-wrap: anywhere; }
+  .dyn-field { display: grid; gap: 3px; font-size: 12px; color: var(--muted); flex: 1 1 240px; }
+  .dyn-routes { display: flex; flex-wrap: wrap; gap: 4px 16px; max-height: 140px; overflow: auto; margin: 0 0 10px; border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; }
+  .dyn-routes legend { display: flex; gap: 10px; font-size: 12px; color: var(--muted); padding: 0 4px; }
+  .dyn-routes label, .dyn-only { display: inline-flex; gap: 6px; align-items: center; font-size: 12px; }
+  .dyn-summary { font-size: 12.5px; align-self: center; }
+  .dyn-only { margin-left: auto; align-self: center; }
+  .dyn-results .tag { margin-right: 4px; white-space: nowrap; }
+  .tag[class*="issue-"] { color: var(--high); border-color: currentColor; }
+  .tag.issue-server_error, .tag.issue-stack_trace, .tag.issue-missing_auth { color: var(--critical); }
 }

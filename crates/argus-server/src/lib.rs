@@ -15,6 +15,7 @@ mod docx;
 mod evidence;
 pub mod export;
 mod hooks;
+mod iast;
 mod intake;
 mod integrations;
 mod jdwp;
@@ -27,6 +28,7 @@ mod projects;
 pub mod queue;
 pub mod registry;
 mod report;
+mod resilience;
 mod retest;
 mod runtime;
 pub mod secrets;
@@ -649,6 +651,7 @@ async fn get_scan(
     let mut body = summary(&scan, &triage);
     if scan.state == ScanState::Done {
         let retests = t.store.retests(&scan.project)?;
+        let observed = iast::observed(&t, &scan.id)?;
         let result = t.store.result(&id)?;
         let opinions = t.ai.opinions(&id);
         let tickets = integrations::linked(&t, &scan.project)?;
@@ -666,6 +669,7 @@ async fn get_scan(
                 v["ai"] = json!(opinions.get(&f.fingerprint));
                 v["linked_tickets"] = json!(tickets.get(&f.fingerprint));
                 v["runtime_proof"] = json!(proofs.get(&f.fingerprint));
+                v["iast_observed"] = json!(observed.contains(&f.fingerprint));
                 v["waiver"] =
                     waivers::label(&exemptions, &scan.project, &f.fingerprint, &f.rule_id);
                 v
@@ -697,6 +701,8 @@ async fn delete_scan(
     projects::forget(&t, &scan)?;
     t.store.delete(&id)?;
     t.ai.forget(&id);
+    t.db.delete(db::Kind::IastEvents, &id)?;
+    t.db.delete(db::Kind::ResilienceRuns, &id)?;
     let server = app.clone();
     tokio::task::spawn_blocking(move || {
         for key in [
@@ -942,6 +948,14 @@ async fn authorize(
     response
 }
 
+/// Writes an audit entry from a handler that records its own work.
+pub(crate) fn record(t: &Tenant, actor: &auth::Actor, action: &str, path: &str, detail: &str) {
+    let detail: String = argus_engine::redact(detail).chars().take(600).collect();
+    if let Err(e) = t.db.audit_append(&actor.name, action, path, &detail) {
+        eprintln!("error: cannot write the audit log: {e}");
+    }
+}
+
 /// Audit name of a successful change; `None` for requests that change nothing.
 fn action_of(method: &Method, path: &str) -> Option<&'static str> {
     let delete = *method == Method::DELETE;
@@ -955,6 +969,8 @@ fn action_of(method: &Method, path: &str) -> Option<&'static str> {
         p if p.ends_with("/workbench/ai-audit") => "ai.audit",
         // the agent records each run itself, including failed ones
         p if p.ends_with("/workbench/ai-agent") => return None,
+        // recorded by their handlers: telemetry only when it is new
+        p if p.ends_with("/iast/events") || p.ends_with("/resilience/run") => return None,
         // waivers record each state change themselves
         p if p.starts_with("/api/waivers") || p.ends_with("/waivers") => return None,
         p if p.ends_with("/findings/manual") => "finding.manual",
@@ -1143,6 +1159,8 @@ fn assemble(config: Config, queue: Option<Queue>) -> io::Result<(Router, Shared)
         .merge(workbench::routes())
         .merge(cpg::routes())
         .merge(agent::routes())
+        .merge(iast::routes())
+        .merge(resilience::routes())
         .merge(checklist::routes())
         .merge(retest::routes())
         .merge(dashboard::routes())

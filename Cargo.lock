@@ -232,6 +232,7 @@ dependencies = [
  "ldap3",
  "postgres",
  "rcgen",
+ "regex",
  "ring",
  "rust-embed",
  "rustls",

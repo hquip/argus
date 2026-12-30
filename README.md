@@ -216,6 +216,15 @@ cpg.literal.regex("(?i)select .* from")
 
 这是启发式静态分析，不是完备证明：忽略整数溢出，经别名或指针的写入可能被漏掉，Rust `match` 与 Kotlin `when` 分支条件未提取，不支持正则约束。
 
+## 动态验证 / IAST
+
+扫描详情页的“动态验证 / IAST”页签只做防御性 QA 验证，不生成任何攻击载荷。
+
+- **运行时遥测**：`agents/iast/` 提供 Python（WSGI/Flask）、Node.js（Express）、Java（Servlet Filter）中间件，在测试环境把“请求 → 危险操作”的位置、调用栈和参数名称回传到 `POST /api/scans/{id}/iast/events`；`GET` 同一路径查询。与静态发现按代码行或路由关联后标记“运行时观测已关联”。接入方法见 [agents/iast/README.md](agents/iast/README.md)。
+- **API 边界与健壮性测试**：`POST /api/scans/{id}/resilience/run`（`{"base_url", "routes": [{"method","path"}], "authorization"}`），历史记录 `GET …/resilience/runs`。向静态提取的路由发送空值、超长、整数极值、非 ASCII、类型错误、缺字段、非预期 `Content-Type`，以及对需鉴权路由不带 `Authorization` 的请求；记录 5xx、堆栈泄露、缺少鉴权、超时/缓慢和格式错误的错误响应。
+- **目标限制**：无论是否启用 `--airgap`，目标只能是本机或私有网段；公网与链路本地地址（含云元数据）被拒绝，只连接校验过的地址，不跟随跳转、不走代理。
+- **注意**：`routes` 为空时测试全部路由；`POST`/`PUT`/`DELETE` 会真实执行。每次最多 40 条路由、400 次请求、约 2 分钟。`authorization` 不保存、不写日志。上报和运行测试需要 Reviewer 角色，并写入审计日志（重复事件不重复记录）。
+
 ## 严格离线模式
 
 `argus --airgap serve`（`scan`、`argus-worker` 同样支持），或设置 `ARGUS_AIRGAP=true`：

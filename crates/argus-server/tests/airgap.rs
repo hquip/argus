@@ -164,4 +164,11 @@ async fn strict_offline_mode() {
         let error = body["error"].as_str().unwrap();
         assert!(error.contains(expected), "{url}: {error}");
     }
+
+    // boundary tests never leave the private network either
+    let run = format!("{base}/resilience/run");
+    for url in ["http://8.8.8.8", "https://api.openai.com"] {
+        let (status, body) = call(&app, "POST", &run, Some(json!({ "base_url": url }))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{url}: {body}");
+    }
 }
