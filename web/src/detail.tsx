@@ -207,6 +207,15 @@ function Detail({ scan, finding, trackers, onTriage, onAssessed, dap, onDebug }:
       <TicketPanel scan={scan} finding={finding} trackers={trackers} onChange={onAssessed} />
       <WaiverPanel scan={scan} finding={finding} onChange={onAssessed} />
 
+      {finding.rule_id === "authz/idor" && (
+        <div className="reach-panel">
+          <span className="muted">鉴权链</span>
+          <EvidenceLinks items={evidence} onOpen={setOpened} />
+          {evidence.map((e, i) => <code key={i}>{e.code}</code>)}
+          {opened && <button className="proof-link" onClick={() => setOpened(undefined)}>返回数据流</button>}
+        </div>
+      )}
+
       {finding.reachability && (
         <div className="reach-panel">
           <ReachBadge value={finding.reachability} />

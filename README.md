@@ -236,6 +236,12 @@ cpg.literal.regex("(?i)select .* from")
 - 污点分析按类层次分派接口调用，优先 Spring Bean 实现；MyBatis Mapper 接口方法与同名 XML 语句中的 `${}` 相连；常量字符串反射调用按目标方法处理。
 - 带白名单的 `resolveClass` / `ObjectInputFilter` 不再报告反序列化问题，仅黑名单的会单独报告；限定基类的 Jackson `PolymorphicTypeValidator` 同样视为已防护。
 
+## 鉴权链与越权（IDOR/BOLA）
+
+- 路由入口给出每条路由的有效鉴权状态（公开 / 需登录 / 角色限制 / 待确认）和依据所在的文件行。除注解与路由级中间件外，还读取 Spring Security 规则（`requestMatchers` / `antMatchers` 等）、Spring 拦截器、Servlet 过滤器、DRF 默认权限、Django `LoginRequiredMiddleware` 与 Flask `before_request`。
+- `authz/idor`：只要求登录的路由把调用方给出的对象标识交给数据访问，且处理函数与其调用链上未见当前用户 / 租户或归属校验时报告。公开、角色限制、待确认和路径含 `admin` 的路由不报告。
+- 这是静态启发式：出现了归属校验相关代码即视为已校验，不证明校验正确。
+
 ## 严格离线模式
 
 `argus --airgap serve`（`scan`、`argus-worker` 同样支持），或设置 `ARGUS_AIRGAP=true`：

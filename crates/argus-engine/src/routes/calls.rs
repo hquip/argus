@@ -83,6 +83,8 @@ impl Site<'_, '_> {
             registered_line,
             auth,
             evidence,
+            access: "",
+            chain: Vec::new(),
         });
     }
 }
@@ -150,7 +152,7 @@ pub fn javascript(sources: &[Source], out: &mut Vec<Route>) {
     let js = || sources.iter().filter(|s| s.ends(&ext));
 
     let mut mounted: HashMap<&str, Scope> = HashMap::new();
-    let mut everywhere: Vec<Mark> = Vec::new();
+    let mut everywhere: Vec<(&str, Mark)> = Vec::new();
     for s in js() {
         for hit in used.captures_iter(&s.mask) {
             let args = s.args(hit.get(0).expect("match").end() - 1);
@@ -175,7 +177,7 @@ pub fn javascript(sources: &[Source], out: &mut Vec<Route>) {
                 let global = args.first().is_some_and(|a| literal(a).is_none());
                 for arg in args.iter().filter(|_| global) {
                     if let Some(Mark::Guard(why)) = middleware(arg) {
-                        everywhere.push(Mark::Unsure(format!("全局中间件 {why}")));
+                        everywhere.push((s.path, Mark::Unsure(format!("全局中间件 {why}"))));
                     }
                 }
             }
@@ -224,7 +226,13 @@ pub fn javascript(sources: &[Source], out: &mut Vec<Route>) {
                 .get(receiver)
                 .map(|x| x.active(at, path))
                 .unwrap_or_default();
-            vec![own, shared, mount.active(at, ""), everywhere.clone()]
+            // on the application's own routes, registration order already decides
+            let global = everywhere
+                .iter()
+                .filter(|(file, _)| receiver != "app" || *file != s.path)
+                .map(|(_, mark)| mark.clone())
+                .collect();
+            vec![own, shared, mount.active(at, ""), global]
         };
         let register = |out: &mut Vec<Route>,
                         receiver: &str,
@@ -673,6 +681,8 @@ pub fn rust(sources: &[Source], out: &mut Vec<Route>) {
                     registered_line: func.line,
                     auth,
                     evidence,
+                    access: "",
+                    chain: Vec::new(),
                 });
             }
         }

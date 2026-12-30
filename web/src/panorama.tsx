@@ -2,7 +2,8 @@ import { useEffect, useState } from "react";
 import { api, type CallChain, type CallNode, type EntryRoute, type MatchKind, type RouteAuth } from "./api";
 import type { Place } from "./workbench";
 
-const AUTH: Record<RouteAuth, string> = { unauthenticated: "未鉴权", unknown: "待确认", protected: "已鉴权" };
+const ACCESS: Record<EntryRoute["access"], string> = { public: "公开", unknown: "待确认", authenticated: "需登录", "role-restricted": "角色限制" };
+const TONE: Record<EntryRoute["access"], RouteAuth> = { public: "unauthenticated", unknown: "unknown", authenticated: "protected", "role-restricted": "protected" };
 
 export const matchTag = (match: MatchKind) => <i className={`wb-match ${match}`}>{match === "exact" ? "精确" : "同名"}</i>;
 
@@ -20,7 +21,7 @@ export function RouteTable({ scan, version, onJump }: { scan: string; version: u
   if (!all) return <p className="muted wb-note">解析路由中…</p>;
   const wanted = q.toLowerCase();
   const found = all.filter(
-    (r) => (!method || r.method === method) && (!auth || r.auth === auth) && `${r.path} ${r.handler} ${r.file}`.toLowerCase().includes(wanted),
+    (r) => (!method || r.method === method) && (!auth || r.access === auth) && `${r.path} ${r.handler} ${r.file}`.toLowerCase().includes(wanted),
   );
   return (
     <div className="wb-routes">
@@ -31,7 +32,7 @@ export function RouteTable({ scan, version, onJump }: { scan: string; version: u
         </select>
         <select aria-label="鉴权状态" value={auth} onChange={(e) => setAuth(e.target.value)}>
           <option value="">全部鉴权状态</option>
-          {(Object.keys(AUTH) as RouteAuth[]).map((a) => <option key={a} value={a}>{AUTH[a]} · {all.filter((r) => r.auth === a).length}</option>)}
+          {(Object.keys(ACCESS) as EntryRoute["access"][]).map((a) => <option key={a} value={a}>{ACCESS[a]} · {all.filter((r) => r.access === a).length}</option>)}
         </select>
         <input className="file-filter" value={q} onChange={(e) => setQ(e.target.value)} placeholder="按路径、处理函数或文件过滤" aria-label="过滤路由" />
         <span className="muted">{found.length} / {all.length} 个入口</span>
@@ -46,7 +47,14 @@ export function RouteTable({ scan, version, onJump }: { scan: string; version: u
               <tr key={n} tabIndex={0} onClick={() => onJump(r)} onKeyDown={(e) => e.key === "Enter" && onJump(r)}>
                 <td><b className="chip">{r.method}</b></td>
                 <td className="mono">{r.path}</td>
-                <td><span className={`wb-auth ${r.auth}`} title={r.evidence || "未发现鉴权注解或中间件"}>{AUTH[r.auth]}</span></td>
+                <td>
+                  <span className={`wb-auth ${TONE[r.access]}`} title={r.evidence || "未发现鉴权注解或中间件"}>{ACCESS[r.access]}</span>
+                  {r.chain.map((c, i) => (
+                    <button key={i} className="wb-proof" title={c.text} onClick={(e) => { e.stopPropagation(); onJump(c); }}>
+                      {c.file.split("/").pop()}:{c.line} <code>{c.text}</code>
+                    </button>
+                  ))}
+                </td>
                 <td>
                   <span className="mono">{r.handler}</span>
                   <small className="muted">{r.framework} · {r.file}:{r.line}</small>

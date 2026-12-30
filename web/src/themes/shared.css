@@ -514,4 +514,6 @@
   .gadget li button { background: none; border: 0; cursor: pointer; color: var(--text); text-align: left; }
   .gadget li button:hover code { text-decoration: underline; }
   .gadget li.sink code { color: var(--critical); }
+  .wb-proof { display: block; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 4px; background: none; border: 0; cursor: pointer; font-size: 11px; color: var(--muted); text-align: left; }
+  .wb-proof:hover { text-decoration: underline; }
 }

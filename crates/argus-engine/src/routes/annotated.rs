@@ -172,6 +172,8 @@ pub fn jvm_and_dotnet(sources: &[Source], out: &mut Vec<Route>) {
                     registered_line: func.line,
                     auth,
                     evidence: evidence.clone(),
+                    access: "",
+                    chain: Vec::new(),
                 });
             }
         }
@@ -215,6 +217,8 @@ fn minimal_api(sources: &[Source], s: &Source, global: &[Mark], out: &mut Vec<Ro
             registered_line: line,
             auth,
             evidence,
+            access: "",
+            chain: Vec::new(),
         });
     }
 }
@@ -378,6 +382,8 @@ pub fn python(sources: &[Source], out: &mut Vec<Route>) {
                         registered_line: func.line,
                         auth,
                         evidence: evidence.clone(),
+                        access: "",
+                        chain: Vec::new(),
                     });
                 }
             }
@@ -497,6 +503,8 @@ fn django(sources: &[Source], global: &[Mark], out: &mut Vec<Route>) {
                     registered_line: line,
                     auth,
                     evidence: evidence.clone(),
+                    access: "",
+                    chain: Vec::new(),
                 });
             }
         }

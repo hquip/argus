@@ -3,7 +3,9 @@
 
 mod annotated;
 mod calls;
+pub(crate) mod idor;
 mod parse;
+mod security;
 
 use parse::Source;
 use serde::Serialize;
@@ -29,6 +31,17 @@ pub struct Route {
     pub auth: &'static str,
     /// The code the classification rests on.
     pub evidence: String,
+    /// `public`, `authenticated`, `role-restricted` or `unknown`.
+    pub access: &'static str,
+    /// Where each thing deciding `access` is written.
+    pub chain: Vec<Step>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Step {
+    pub file: String,
+    pub line: usize,
+    pub text: String,
 }
 
 /// Something seen on a route that bears on who may call it.
@@ -149,13 +162,17 @@ pub fn routes(files: &[(String, String)]) -> Vec<Route> {
         .iter()
         .filter_map(|(path, text)| Source::parse(path, text))
         .collect();
+    declared(&sources)
+}
+
+fn declared(sources: &[Source]) -> Vec<Route> {
     let mut out = Vec::new();
-    annotated::jvm_and_dotnet(&sources, &mut out);
-    annotated::python(&sources, &mut out);
-    calls::javascript(&sources, &mut out);
-    calls::go(&sources, &mut out);
-    calls::php(&sources, &mut out);
-    calls::rust(&sources, &mut out);
+    annotated::jvm_and_dotnet(sources, &mut out);
+    annotated::python(sources, &mut out);
+    calls::javascript(sources, &mut out);
+    calls::go(sources, &mut out);
+    calls::php(sources, &mut out);
+    calls::rust(sources, &mut out);
     out.sort_by(|a, b| {
         (&a.path, &a.method, &a.file, a.line).cmp(&(&b.path, &b.method, &b.file, b.line))
     });
@@ -163,5 +180,6 @@ pub fn routes(files: &[(String, String)]) -> Vec<Route> {
         (&a.path, &a.method, &a.file, a.line) == (&b.path, &b.method, &b.file, b.line)
     });
     out.truncate(MAX_ROUTES);
+    security::resolve(sources, &mut out);
     out
 }

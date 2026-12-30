@@ -544,6 +544,7 @@ pub fn scan(root: &Path, options: Options) -> std::io::Result<ScanResult> {
     let rules = &options.rules;
     let (mut findings, program) = taint_findings(&files, rules);
     findings.extend(patterns::scan(&files, &rules.custom));
+    findings.extend(routes::idor::scan(&files));
     findings.extend(constant_findings(&program, &files, &findings));
     let (secret_findings, mut redacted) = secrets::scan(&files);
     let (iac_findings, literals) = iac::scan(&files);

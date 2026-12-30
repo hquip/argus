@@ -641,6 +641,8 @@ export interface EntryRoute {
   auth: RouteAuth;
   evidence: string;
   findings: number;
+  access: "public" | "authenticated" | "role-restricted" | "unknown";
+  chain: { file: string; line: number; text: string }[];
 }
 
 export interface CallNode {
