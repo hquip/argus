@@ -184,7 +184,7 @@
   .taint-tainted, .taint-partial, .taint-sanitized, .taint-clean { font-weight: 600; white-space: nowrap; color: var(--muted); }
   .taint-tainted { color: var(--critical); }
   .taint-partial { color: var(--high); }
-  .taint-sanitized { color: var(--ok); }
+  .taint-sanitized { color: var(--ok, #2dd4bf); }
   .branch-state { font-size: 12px; overflow-wrap: anywhere; }
   .dap-panel { border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); background: var(--panel); }
   .dap-toggle { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; text-align: left; color: var(--text); }
@@ -452,9 +452,9 @@
   .symbolic p { margin: 0; }
   .symbolic .verdict { border: 1px solid currentColor; border-radius: 6px; padding: 0 7px; font-weight: 600; white-space: nowrap; }
   .symbolic .verdict.sat { color: var(--high); }
-  .symbolic .verdict.unsat { color: var(--ok); }
+  .symbolic .verdict.unsat { color: var(--ok, #2dd4bf); }
   .symbolic .verdict.unknown { color: var(--muted); }
-  .contradiction { color: var(--muted); border-left: 2px solid var(--ok); padding-left: 8px; overflow-wrap: anywhere; }
+  .contradiction { color: var(--muted); border-left: 2px solid var(--ok, #2dd4bf); padding-left: 8px; overflow-wrap: anywhere; }
   .symbolic ul { list-style: none; margin: 0; padding: 0; }
   .symbolic li button { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; width: 100%; text-align: left; background: none; border: 0; border-radius: 6px; padding: 3px 4px; color: inherit; cursor: pointer; }
   .symbolic li button:hover { background: var(--panel-2); }
