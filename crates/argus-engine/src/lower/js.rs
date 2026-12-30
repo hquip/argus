@@ -1,5 +1,6 @@
 use super::*;
 use crate::ir::{Call, Func, Param};
+use std::collections::HashMap;
 
 pub fn lower(ctx: &mut Ctx, root: Node) {
     let mut top = Vec::new();
@@ -97,6 +98,126 @@ fn pattern_names(ctx: &mut Ctx, n: Node, out: &mut Vec<Expr>) {
             }
         }
         _ => out.push(expr(ctx, n)),
+    }
+}
+
+fn type_name(ctx: &Ctx, n: Node) -> Option<String> {
+    let text = ctx.field_text(n, "type")?;
+    let name = text
+        .trim_start_matches(':')
+        .trim()
+        .split('<')
+        .next()?
+        .trim();
+    Some(name.to_string())
+}
+
+/// `new Repo()` names the class of the value.
+fn constructed(ctx: &Ctx, n: Node) -> Option<String> {
+    if n.kind() != "new_expression" {
+        return None;
+    }
+    ctx.field_text(n, "constructor")
+}
+
+/// What a class extends and implements, and the types of its members, which
+/// is how NestJS wires `@Injectable()` providers into constructors.
+fn class_shape(ctx: &mut Ctx, n: Node, class: &str) {
+    let mut supers = Vec::new();
+    let heritage = named(n)
+        .into_iter()
+        .filter(|c| c.kind() == "class_heritage");
+    for clause in heritage.flat_map(named) {
+        let parts = match clause.kind() {
+            "extends_clause" | "implements_clause" => named(clause),
+            _ => vec![clause],
+        };
+        for part in parts.into_iter().filter(|p| p.kind() != "type_arguments") {
+            let text = ctx.text(part);
+            supers.push(text.split('<').next().unwrap_or(text).to_string());
+        }
+    }
+    ctx.module
+        .supertypes
+        .entry(class.to_string())
+        .or_default()
+        .extend(supers);
+    let decorated = |node: Node| {
+        named(node)
+            .into_iter()
+            .any(|c| c.kind() == "decorator" && ctx.text(c).starts_with("@Injectable"))
+    };
+    // `export` puts the decorator on the statement around the class
+    if decorated(n) || n.parent().is_some_and(decorated) {
+        ctx.module.beans.insert(class.to_string());
+    }
+    let Some(body) = n.child_by_field_name("body") else {
+        return;
+    };
+    for member in named(body) {
+        match member.kind() {
+            "public_field_definition" | "field_definition" => {
+                let name = ctx
+                    .field_text(member, "name")
+                    .or_else(|| ctx.field_text(member, "property"));
+                let ty = type_name(ctx, member).or_else(|| {
+                    member
+                        .child_by_field_name("value")
+                        .and_then(|v| constructed(ctx, v))
+                });
+                if let (Some(name), Some(ty)) = (name, ty) {
+                    ctx.module.fields.insert((class.to_string(), name), ty);
+                }
+            }
+            "method_definition"
+                if ctx.field_text(member, "name").as_deref() == Some("constructor") =>
+            {
+                constructor_fields(ctx, member, class);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn constructor_fields(ctx: &mut Ctx, n: Node, class: &str) {
+    let mut typed = HashMap::new();
+    if let Some(list) = n.child_by_field_name("parameters") {
+        for p in named(list) {
+            let (Some(name), Some(ty)) = (ctx.field_text(p, "pattern"), type_name(ctx, p)) else {
+                continue;
+            };
+            // `private repo: Repo` declares a field as well
+            let property = named(p)
+                .into_iter()
+                .any(|c| c.kind() == "accessibility_modifier")
+                || ctx.text(p).starts_with("readonly ");
+            if property {
+                let key = (class.to_string(), name.clone());
+                ctx.module.fields.insert(key, ty.clone());
+            }
+            typed.insert(name, ty);
+        }
+    }
+    let Some(body) = n.child_by_field_name("body") else {
+        return;
+    };
+    for statement in named(body) {
+        for a in named(statement) {
+            if a.kind() != "assignment_expression" {
+                continue;
+            }
+            let left = ctx.field_text(a, "left").unwrap_or_default();
+            let (Some(field), Some(right)) =
+                (left.strip_prefix("this."), a.child_by_field_name("right"))
+            else {
+                continue;
+            };
+            let ty = constructed(ctx, right).or_else(|| typed.get(ctx.text(right)).cloned());
+            if let Some(ty) = ty {
+                let key = (class.to_string(), field.to_string());
+                ctx.module.fields.insert(key, ty);
+            }
+        }
     }
 }
 
@@ -236,6 +357,7 @@ fn stmts(ctx: &mut Ctx, n: Node, out: &mut Vec<Stmt>) {
         }
         "class_declaration" => {
             let class = ctx.field_text(n, "name").unwrap_or_default();
+            class_shape(ctx, n, &class);
             if let Some(body) = n.child_by_field_name("body") {
                 for m in named(body) {
                     if m.kind() == "method_definition" {
@@ -252,6 +374,10 @@ fn stmts(ctx: &mut Ctx, n: Node, out: &mut Vec<Stmt>) {
                 return;
             };
             let value = n.child_by_field_name("value");
+            if let Some(ty) = value.and_then(|v| constructed(ctx, v)) {
+                let key = (String::new(), ctx.text(name).to_string());
+                ctx.module.fields.insert(key, ty);
+            }
             match value {
                 Some(v) if require(ctx, name, v) => {}
                 Some(v) if is_function(v) && name.kind() == "identifier" => {

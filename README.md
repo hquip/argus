@@ -244,6 +244,7 @@ cpg.literal.regex("(?i)select .* from")
 - 项目源码中的 `@*Mapping` 接口方法和 `@Service` 公有方法，如果经源码调用进入字节码并到达敏感调用，会以「源码入口」链列出。这是调用可达性，不分析参数能否影响该调用；仅有字节码（没有源码）的上传不产生这类链。
 - 点击链上节点在代码工作台打开源码；字节码节点在打开时反编译（离线）。扫描时只保留链上出现的类（合计最多 4 MB），原始归档不保留。
 - 污点分析按类层次分派接口调用，优先 Spring Bean 实现；MyBatis Mapper 接口方法与同名 XML 语句中的 `${}` 相连；常量字符串反射调用按目标方法处理。
+- 其他框架：Go 接口按方法集匹配实现（GORM / database/sql 只把字符串条件视为原始 SQL）；FastAPI `Depends` 提供者与类视图；ThinkPHP / Laravel 控制器到服务、模型；NestJS `@Injectable` 构造注入到 Prisma / TypeORM 原始查询。参数绑定与模板标签调用（`$queryRaw`）不报。
 - 带白名单的 `resolveClass` / `ObjectInputFilter` 不再报告反序列化问题，仅黑名单的会单独报告；限定基类的 Jackson `PolymorphicTypeValidator` 同样视为已防护。
 
 ## 鉴权链与越权（IDOR/BOLA）

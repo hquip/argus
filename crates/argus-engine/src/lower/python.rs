@@ -5,6 +5,10 @@ const SCALAR: &[&str] = &["int", "float", "bool", "UUID"];
 
 pub fn lower(ctx: &mut Ctx, root: Node) {
     let mut top = Vec::new();
+    for c in named(root) {
+        // module-level instances, typed like the attributes of an unnamed class
+        class_attribute(ctx, "", c);
+    }
     stmts(ctx, root, &mut top);
     ctx.module.funcs.push(Func {
         name: "<module>".into(),
@@ -60,6 +64,7 @@ fn func(ctx: &mut Ctx, n: Node, class: Option<String>, route: Option<String>) ->
         .values()
         .any(|v| v == "fastapi" || v.starts_with("fastapi."));
     let mut params = Vec::new();
+    let mut body = Vec::new();
     if let Some(list) = n.child_by_field_name("parameters") {
         for p in named(list) {
             let name = match p.kind() {
@@ -75,7 +80,24 @@ fn func(ctx: &mut Ctx, n: Node, class: Option<String>, route: Option<String>) ->
             if class.is_some() && params.is_empty() && (name == "self" || name == "cls") {
                 continue;
             }
-            let ty = ctx.field_text(p, "type");
+            let ty = annotation(ctx, p);
+            let text = ctx.text(p);
+            if let Some(provider) = provider(text) {
+                ctx.module.providers.insert(provider.to_string());
+                let value = Call {
+                    recv: None,
+                    name: provider.to_string(),
+                    args: Vec::new(),
+                    line: line(p),
+                    is_new: false,
+                };
+                body.push(assign(
+                    vec![Expr::Ident(name.clone())],
+                    Expr::Call(Box::new(value)),
+                    false,
+                    line(p),
+                ));
+            }
             let scalar = ty.as_deref().is_some_and(|t| SCALAR.contains(&t));
             let source = match &route {
                 // Flask path converters such as `<int:id>` are validated by the framework.
@@ -109,19 +131,99 @@ fn func(ctx: &mut Ctx, n: Node, class: Option<String>, route: Option<String>) ->
             });
         }
     }
-    let mut body = Vec::new();
     if let Some(b) = n.child_by_field_name("body") {
+        if let Some(class) = &class {
+            assigned_fields(ctx, class, &params, b);
+        }
         stmts(ctx, b, &mut body);
     }
+    let ret_type = ctx.field_text(n, "return_type").or_else(|| {
+        let b = n.child_by_field_name("body")?;
+        returned(ctx, b)
+    });
     Func {
         name: ctx.field_text(n, "name").unwrap_or_default(),
         class,
         params,
         body,
         line: line(n),
-        ret_type: ctx.field_text(n, "return_type"),
+        ret_type,
         entry,
     }
+}
+
+/// The class a value is evidently an instance of: `Repo(...)`.
+fn constructed(ctx: &Ctx, n: Node) -> Option<String> {
+    if n.kind() != "call" {
+        return None;
+    }
+    let callee = ctx.field_text(n, "function")?;
+    let name = callee.rsplit('.').next()?;
+    let class = name.starts_with(char::is_uppercase) && name.contains(char::is_lowercase);
+    class.then(|| name.to_string())
+}
+
+fn annotation(ctx: &Ctx, n: Node) -> Option<String> {
+    Some(
+        ctx.field_text(n, "type")?
+            .trim_matches(['"', '\''])
+            .to_string(),
+    )
+}
+
+/// `repo = Repo()` or `repo: Repo` in a class body.
+fn class_attribute(ctx: &mut Ctx, class: &str, n: Node) {
+    for a in named(n).into_iter().filter(|c| c.kind() == "assignment") {
+        let ty = annotation(ctx, a).or_else(|| {
+            a.child_by_field_name("right")
+                .and_then(|r| constructed(ctx, r))
+        });
+        if let (Some(name), Some(ty)) = (ctx.field_text(a, "left"), ty) {
+            ctx.module.fields.insert((class.to_string(), name), ty);
+        }
+    }
+}
+
+/// Field types a method gives away: `self.repo = repo` or `= Repo()`.
+fn assigned_fields(ctx: &mut Ctx, class: &str, params: &[Param], n: Node) {
+    if matches!(n.kind(), "function_definition" | "class_definition") {
+        return;
+    }
+    if n.kind() == "assignment" {
+        let left = ctx.field_text(n, "left").unwrap_or_default();
+        if let (Some(field), Some(right)) =
+            (left.strip_prefix("self."), n.child_by_field_name("right"))
+        {
+            let value = ctx.text(right);
+            let ty = constructed(ctx, right)
+                .or_else(|| params.iter().find(|p| p.name == value)?.ty.clone());
+            if let Some(ty) = ty {
+                let key = (class.to_string(), field.to_string());
+                ctx.module.fields.insert(key, ty);
+            }
+        }
+    }
+    for c in named(n) {
+        assigned_fields(ctx, class, params, c);
+    }
+}
+
+/// What a `return` in this body constructs.
+fn returned(ctx: &Ctx, n: Node) -> Option<String> {
+    if matches!(n.kind(), "function_definition" | "class_definition") {
+        return None;
+    }
+    if n.kind() == "return_statement" {
+        return named(n).into_iter().find_map(|v| constructed(ctx, v));
+    }
+    named(n).into_iter().find_map(|c| returned(ctx, c))
+}
+
+/// The provider in `Depends(provider)`, as a default or inside `Annotated`.
+fn provider(text: &str) -> Option<&str> {
+    let inner = text.split_once("Depends(")?.1.split_once(')')?.0;
+    let name = inner.split(',').next()?.trim().rsplit('.').next()?;
+    (!name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')).then_some(name)
 }
 
 fn definition(ctx: &mut Ctx, n: Node, class: Option<String>, route: Option<String>) {
@@ -158,6 +260,7 @@ fn definition(ctx: &mut Ctx, n: Node, class: Option<String>, route: Option<Strin
             ctx.module.supertypes.insert(name.clone(), supers);
             if let Some(body) = n.child_by_field_name("body") {
                 for c in named(body) {
+                    class_attribute(ctx, &name, c);
                     definition(ctx, c, Some(name.clone()), None);
                 }
             }

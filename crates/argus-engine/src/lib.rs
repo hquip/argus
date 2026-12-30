@@ -406,6 +406,7 @@ fn taint_findings(
     let mut modules: Vec<_> = modules.into_iter().map(|(m, _)| m).collect();
     local_go_imports(&mut modules, files);
     lower::helpers::apply(&mut modules);
+    lower::frameworks::apply(&mut modules);
     if let Some((findings, graph)) = project.as_ref().and_then(|(c, k)| c.get("taint", k)) {
         return (findings, reach::Program { modules, graph });
     }

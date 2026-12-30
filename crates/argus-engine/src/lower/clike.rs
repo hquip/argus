@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::ir::{Call, Func, Param};
+use std::collections::HashMap;
 
 const FUNCTIONS: &[&str] = &[
     "function_definition",
@@ -92,6 +93,8 @@ fn items(ctx: &mut Ctx, n: Node, class: Option<&str>, main: &mut Vec<Stmt>) {
             class_item(ctx, c, main);
         } else if CONTAINERS.contains(&kind) {
             items(ctx, c, class, main);
+        } else if kind == "namespace_use_declaration" {
+            php_use(ctx, c);
         } else if kind == "use_declaration" {
             rust_use(ctx, c);
         } else if matches!(kind, "field_declaration" | "property_declaration") && class.is_some() {
@@ -101,6 +104,86 @@ fn items(ctx: &mut Ctx, n: Node, class: Option<&str>, main: &mut Vec<Stmt>) {
         }
     }
     ctx.leave();
+}
+
+/// Fields a constructor declares by promotion or by `$this->x = $typed`.
+fn php_properties(ctx: &mut Ctx, n: Node, class: &str) {
+    let Some(body) = n.child_by_field_name("body") else {
+        return;
+    };
+    for method in named(body) {
+        let name = ctx.field_text(method, "name").unwrap_or_default();
+        if name != "__construct" {
+            continue;
+        }
+        let mut typed = HashMap::new();
+        let params = method.child_by_field_name("parameters");
+        for p in params.map(named).unwrap_or_default() {
+            let (Some(name), Some(ty)) = (ctx.field_text(p, "name"), ctx.field_text(p, "type"))
+            else {
+                continue;
+            };
+            let ty = base_type(&ty);
+            if p.kind() == "property_promotion_parameter" {
+                let field = name.trim_start_matches('$').to_string();
+                ctx.module
+                    .fields
+                    .insert((class.to_string(), field), ty.clone());
+            }
+            typed.insert(name, ty);
+        }
+        let body = method.child_by_field_name("body");
+        for statement in body.map(named).unwrap_or_default() {
+            for a in named(statement) {
+                if a.kind() != "assignment_expression" {
+                    continue;
+                }
+                let left = ctx.field_text(a, "left").unwrap_or_default();
+                let right = ctx.field_text(a, "right").unwrap_or_default();
+                if let (Some(field), Some(ty)) = (left.strip_prefix("$this->"), typed.get(&right)) {
+                    let key = (class.to_string(), field.to_string());
+                    ctx.module.fields.insert(key, ty.clone());
+                }
+            }
+        }
+    }
+}
+
+/// `use a\B as C;` and `use a\{B, C};`.
+fn php_use(ctx: &mut Ctx, n: Node) {
+    let text = ctx
+        .text(n)
+        .trim_start_matches("use")
+        .trim_end_matches(';')
+        .trim();
+    let (prefix, list) = match text.split_once('{') {
+        Some((prefix, list)) => (prefix.trim(), list.trim_end_matches('}')),
+        None => ("", text),
+    };
+    let clauses: Vec<(String, String)> = list
+        .split(',')
+        .filter_map(|clause| {
+            let mut words = clause.split_whitespace();
+            let path = format!("{prefix}{}", words.next()?);
+            let path = path.trim_start_matches('\\').replace('\\', ".");
+            let alias = match (words.next(), words.next()) {
+                (Some(_), Some(alias)) => alias.to_string(),
+                _ => path.rsplit('.').next()?.to_string(),
+            };
+            Some((alias, path))
+        })
+        .collect();
+    ctx.module.imports.extend(clauses);
+}
+
+/// The class a name stands for after `use ... as ...`.
+fn php_class(ctx: &Ctx, name: String) -> String {
+    ctx.module
+        .imports
+        .get(&name)
+        .filter(|_| ctx.module.lang == Lang::Php)
+        .and_then(|path| path.rsplit('.').next())
+        .map_or(name, str::to_string)
 }
 
 fn class_item(ctx: &mut Ctx, n: Node, main: &mut Vec<Stmt>) {
@@ -132,6 +215,9 @@ fn class_item(ctx: &mut Ctx, n: Node, main: &mut Vec<Stmt>) {
             }
             _ => {}
         }
+    }
+    if ctx.module.lang == Lang::Php {
+        php_properties(ctx, n, &name);
     }
     if let Some(t) = n.child_by_field_name("trait") {
         supers.push(base_type(ctx.text(t)));
@@ -798,7 +884,17 @@ fn expr(ctx: &mut Ctx, n: Node) -> Expr {
                 .child_by_field_name("object")
                 .or_else(|| n.child_by_field_name("scope"));
             let (recv, name) = match (object, n.child_by_field_name("name")) {
-                (Some(o), Some(name)) => (Some(expr(ctx, o)), ctx.text(name).to_string()),
+                (Some(o), Some(name)) => {
+                    let mut recv = expr(ctx, o);
+                    // facades keep their alias: sinks are named after them
+                    if let (true, Expr::Ident(n)) =
+                        (n.child_by_field_name("scope").is_some(), &recv)
+                    {
+                        let class = php_class(ctx, n.clone());
+                        recv = Expr::Ident(class);
+                    }
+                    (Some(recv), ctx.text(name).to_string())
+                }
                 _ => match n
                     .child_by_field_name("function")
                     .or_else(|| parts.first().copied())
@@ -816,6 +912,7 @@ fn expr(ctx: &mut Ctx, n: Node) -> Expr {
                 .or_else(|| parts.first().copied())
                 .map(|t| base_type(ctx.text(t)))
                 .unwrap_or_default();
+            let ty = php_class(ctx, ty);
             let args = n
                 .child_by_field_name("arguments")
                 .or_else(|| parts.iter().find(|c| c.kind() == "arguments").copied())
@@ -864,6 +961,9 @@ fn expr(ctx: &mut Ctx, n: Node) -> Expr {
                 }
             }
             union(parts)
+        }
+        "array_creation_expression" => {
+            Expr::List(named(n).into_iter().map(|c| expr(ctx, c)).collect())
         }
         "binary_expression" => {
             let l = n.child_by_field_name("left");

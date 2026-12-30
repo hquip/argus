@@ -167,8 +167,10 @@ pub struct Module {
     pub fields: HashMap<(String, String), String>,
     /// class -> implemented interfaces / base classes.
     pub supertypes: HashMap<String, Vec<String>>,
-    /// Classes a Spring container instantiates and injects.
+    /// Classes a container instantiates and injects (Spring, NestJS).
     pub beans: HashSet<String>,
+    /// Functions a framework calls to build a handler's arguments (`Depends`).
+    pub providers: HashSet<String>,
     /// (mapper class, method) -> (`@Param` name, parameter).
     #[serde(with = "crate::cache::pairs")]
     pub sql_aliases: HashMap<(String, String), Vec<(String, String)>>,

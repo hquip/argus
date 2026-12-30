@@ -499,6 +499,7 @@
   owasp: 'A03:2021'
   languages: [php]
   pattern: '->(order|orderRaw|field|fieldRaw|group)\s*\(\s*(input\s*\(|I\s*\(|\$_(GET|POST|REQUEST)|\$request->|request\(\)->|\$(order|sort|field)\w*)'
+  unless-file: 'Illuminate\\'
   remediation: '对排序字段做白名单映射。'
 
 - id: pattern/thinkphp-exp-query
@@ -682,6 +683,7 @@
   owasp: 'A03:2021'
   languages: [python]
   pattern: '(\.raw|RawSQL)\s*\(\s*(f["\'']|["\''][^"\'']*["\'']\s*(%\s*[\w(]|\+|\.format))|\.extra\s*\(\s*(where|select)\s*='
+  pattern-not: '\.extra\s*\(\s*where\s*=\s*\[\s*["''][^"'']*["'']\s*\]\s*,\s*params\s*='
   remediation: '使用参数列表传值。'
 
 - id: pattern/django-mark-safe

@@ -2,6 +2,7 @@
 
 mod clike;
 mod fold;
+pub mod frameworks;
 mod go;
 mod guard;
 pub mod helpers;
@@ -68,6 +69,7 @@ pub fn lower(path: &str, source: &str, props: &HashMap<String, String>) -> Optio
             fields: Default::default(),
             supertypes: Default::default(),
             beans: Default::default(),
+            providers: Default::default(),
             sql_aliases: Default::default(),
             weak: Vec::new(),
         },

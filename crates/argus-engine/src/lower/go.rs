@@ -50,6 +50,23 @@ fn struct_fields(ctx: &mut Ctx, n: Node) {
         ) else {
             continue;
         };
+        if ty.kind() == "interface_type" {
+            for method in named(ty) {
+                let Some(method_name) = ctx.field_text(method, "name") else {
+                    continue;
+                };
+                let params = params(ctx, method, "parameters");
+                ctx.module.declarations.push(Func {
+                    name: method_name,
+                    class: Some(name.clone()),
+                    params,
+                    body: Vec::new(),
+                    line: line(method),
+                    ret_type: ctx.field_text(method, "result"),
+                    entry: false,
+                });
+            }
+        }
         if ty.kind() != "struct_type" {
             continue;
         }

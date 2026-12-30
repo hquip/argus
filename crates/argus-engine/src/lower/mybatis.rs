@@ -204,6 +204,7 @@ fn bind(path: &str, text: &str, modules: &[(Module, &str)]) -> Option<Module> {
         fields: Default::default(),
         supertypes: Default::default(),
         beans: Default::default(),
+        providers: Default::default(),
         sql_aliases: Default::default(),
         weak: Vec::new(),
     })

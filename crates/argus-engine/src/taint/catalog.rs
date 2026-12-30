@@ -461,6 +461,12 @@ pub fn sinks() -> Vec<Sink> {
         add(Py, Sql, Method(m, &[], &[]), At(0));
     }
     add(Py, Sql, Method("raw", &[], &["objects"]), At(0));
+    add(
+        Py,
+        Sql,
+        Method("extra", &[], &["objects", "queryset"]),
+        From(0),
+    );
     add(Py, Sql, Func("sqlalchemy.text"), At(0));
     add(Py, Command, Func("os.system"), At(0));
     add(Py, Command, Func("os.popen"), At(0));
@@ -596,7 +602,48 @@ fn more_sinks(out: &mut Vec<Sink>) {
     for f in ["DB.raw", "DB.select", "DB.statement"] {
         add(Php, Sql, Func(f), At(0));
     }
-    add(Php, Sql, Method("whereRaw", &[], &[]), At(0));
+    for m in [
+        "whereRaw",
+        "orWhereRaw",
+        "orderByRaw",
+        "havingRaw",
+        "selectRaw",
+        "groupByRaw",
+    ] {
+        add(Php, Sql, Method(m, &[], &[]), At(0));
+    }
+    for f in ["Db.query", "Db.execute", "Db.raw"] {
+        add(Php, Sql, Func(f), At(0));
+    }
+    // ThinkPHP takes a string condition verbatim
+    add(Php, Sql, Method("where", &[], &[]), At(0));
+    for m in ["$queryRawUnsafe", "$executeRawUnsafe"] {
+        add(Lang::JavaScript, Sql, Method(m, &[], &[]), At(0));
+    }
+    add(
+        Lang::JavaScript,
+        Sql,
+        Func("@prisma/client.Prisma.raw"),
+        At(0),
+    );
+    add(
+        Lang::JavaScript,
+        Sql,
+        Method(
+            "query",
+            &[
+                "Repository",
+                "TreeRepository",
+                "MongoRepository",
+                "DataSource",
+                "EntityManager",
+                "QueryRunner",
+                "Connection",
+            ],
+            &["repo", "datasource", "manager", "queryrunner"],
+        ),
+        At(0),
+    );
     for f in [
         "system",
         "exec",
@@ -799,6 +846,8 @@ pub fn input_function(lang: Lang, path: &str) -> Option<Input> {
         (Lang::Rust, p) if p.ends_with(".read_line") => Writes(0, 1),
         (Lang::Kotlin, "readLine" | "readln") => Returns,
         (Lang::CSharp, "Console.ReadLine") => Returns,
+        // ThinkPHP's request helper
+        (Lang::Php, "input") => Returns,
         _ => return None,
     })
 }

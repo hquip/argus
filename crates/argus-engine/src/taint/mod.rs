@@ -880,11 +880,19 @@ impl<'a> Engine<'a> {
         match e {
             Expr::Ident(n) if n == "this" || n == "self" => frame.func.class.clone(),
             Expr::Ident(n) => state.types.get(n).cloned().or_else(|| {
-                let class = frame.func.class.clone()?;
-                self.modules[frame.module]
-                    .fields
-                    .get(&(class, n.clone()))
-                    .cloned()
+                let module = &self.modules[frame.module];
+                let fields = |class: String| module.fields.get(&(class, n.clone())).cloned();
+                match module.lang {
+                    // an instance held by the module itself
+                    Lang::Python | Lang::JavaScript => frame
+                        .func
+                        .class
+                        .clone()
+                        .filter(|_| module.lang == Lang::Python)
+                        .and_then(fields)
+                        .or_else(|| fields(String::new())),
+                    _ => frame.func.class.clone().and_then(fields),
+                }
             }),
             Expr::Field(b, f) => {
                 let owner = self.type_of(frame, state, b)?;
@@ -906,6 +914,16 @@ impl<'a> Engine<'a> {
                     && matches!(self.modules[frame.module].lang, Lang::Python | Lang::Kotlin) =>
             {
                 Some(c.name.clone())
+            }
+            Expr::Call(c)
+                if c.recv.is_none()
+                    && c.name == "model"
+                    && self.modules[frame.module].lang == Lang::Php =>
+            {
+                match c.args.first() {
+                    Some(Expr::Lit(name)) => Some(name.trim_matches(['"', '\'']).to_string()),
+                    _ => None,
+                }
             }
             Expr::Call(c) => {
                 let ids = self.resolve(frame, state, c);
@@ -1492,6 +1510,14 @@ impl<'a> Engine<'a> {
     fn is_request(&self, frame: &Frame<'a>, state: &State, e: &Expr) -> bool {
         let lang = self.modules[frame.module].lang;
         match lang {
+            // `request()` and the `$this->request` of a base controller
+            Lang::Php
+                if matches!(e, Expr::Call(c) if c.recv.is_none() && c.name == "request")
+                    || matches!(e, Expr::Field(b, f) if f == "request"
+                        && matches!(&**b, Expr::Ident(n) if n == "this")) =>
+            {
+                true
+            }
             Lang::CSharp
                 if matches!(
                     self.path_of(frame.module, e).as_str(),
@@ -1823,8 +1849,13 @@ impl<'a> Engine<'a> {
                     }
                 }
                 Args::From(i) => {
-                    for a in args.iter().skip(i) {
-                        merge(&mut val, a.clone());
+                    for (j, a) in args.iter().enumerate().skip(i) {
+                        // values bound to placeholders
+                        let bound = matches!(call.args.get(j), Some(Expr::Kw(k, _))
+                            if lang == Lang::Python && (k == "params" || k == "select_params"));
+                        if !bound {
+                            merge(&mut val, a.clone());
+                        }
                     }
                 }
             }
@@ -1962,6 +1993,36 @@ impl<'a> Engine<'a> {
                 Some(Expr::Union(parts)) => !parts.iter().any(|p| matches!(p, Expr::Kw(..))),
                 _ => true,
             },
+            (Lang::Php, Vuln::Sql) if call.name == "where" => {
+                let think = self.modules[frame.module]
+                    .imports
+                    .values()
+                    .any(|v| v.starts_with("think."));
+                // arrays and closures are bound by the query builder
+                let array = matches!(call.args.first(), Some(Expr::Ident(n))
+                    if state.lists.contains_key(n)
+                        || crate::lower::frameworks::builds_array(&frame.func.body, n)
+                        || frame.func.params.iter().any(|p| {
+                            p.name == *n && p.ty.as_deref() == Some("array")
+                        }));
+                think
+                    && !array
+                    && call.args.len() == 1
+                    && !matches!(
+                        call.args.first(),
+                        Some(Expr::Kw(..) | Expr::List(_) | Expr::Closure(_))
+                    )
+            }
+            // GORM binds the values of a map or struct condition
+            (Lang::Go, Vuln::Sql) if matches!(call.name.as_str(), "Where" | "Order") => {
+                call.args.first().is_none_or(|a| match a {
+                    Expr::Kw(..) | Expr::Addr(_) => false,
+                    Expr::Call(c) if c.is_new => false,
+                    a => self
+                        .type_of(frame, state, a)
+                        .is_none_or(|t| t == "string" || t == "any"),
+                })
+            }
             _ => true,
         }
     }
