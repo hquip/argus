@@ -27,7 +27,7 @@ const SYSTEM_PROMPT: &str = "你是资深应用安全审计员，正在协助人
 /// Recently built graphs, by a digest of the sources.
 static GRAPHS: Mutex<Vec<([u8; 32], Arc<Cpg>)>> = Mutex::new(Vec::new());
 
-fn build(files: &[(String, String)]) -> Arc<Cpg> {
+pub(crate) fn build(files: &[(String, String)]) -> Arc<Cpg> {
     let mut hash = Sha256::new();
     for (path, text) in files {
         hash.update((path.len() as u64).to_le_bytes());

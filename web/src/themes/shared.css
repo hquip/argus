@@ -184,7 +184,7 @@
   .taint-tainted, .taint-partial, .taint-sanitized, .taint-clean { font-weight: 600; white-space: nowrap; color: var(--muted); }
   .taint-tainted { color: var(--critical); }
   .taint-partial { color: var(--high); }
-  .taint-sanitized { color: var(--ok, #2dd4bf); }
+  .taint-sanitized { color: var(--ok); }
   .branch-state { font-size: 12px; overflow-wrap: anywhere; }
   .dap-panel { border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); background: var(--panel); }
   .dap-toggle { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; text-align: left; color: var(--text); }
@@ -452,9 +452,9 @@
   .symbolic p { margin: 0; }
   .symbolic .verdict { border: 1px solid currentColor; border-radius: 6px; padding: 0 7px; font-weight: 600; white-space: nowrap; }
   .symbolic .verdict.sat { color: var(--high); }
-  .symbolic .verdict.unsat { color: var(--ok, #2dd4bf); }
+  .symbolic .verdict.unsat { color: var(--ok); }
   .symbolic .verdict.unknown { color: var(--muted); }
-  .contradiction { color: var(--muted); border-left: 2px solid var(--ok, #2dd4bf); padding-left: 8px; overflow-wrap: anywhere; }
+  .contradiction { color: var(--muted); border-left: 2px solid var(--ok); padding-left: 8px; overflow-wrap: anywhere; }
   .symbolic ul { list-style: none; margin: 0; padding: 0; }
   .symbolic li button { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; width: 100%; text-align: left; background: none; border: 0; border-radius: 6px; padding: 3px 4px; color: inherit; cursor: pointer; }
   .symbolic li button:hover { background: var(--panel-2); }
@@ -463,4 +463,20 @@
   .symbolic code { font-family: var(--mono); overflow-wrap: anywhere; min-width: 0; }
   .symbolic .witness > div { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .symbolic pre { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--panel-2); border-radius: 6px; padding: 6px 8px; font: 11.5px var(--mono); }
+  .ai-kind { margin-bottom: 8px; }
+  .agent-turns { display: flex; gap: 8px; align-items: center; font-size: 12px; }
+  .agent-turns input { width: 64px; }
+  .agent-steps, .agent-evidence { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; font-size: 12px; min-width: 0; }
+  .agent-steps li { border: 1px solid var(--line); border-radius: 8px; padding: 4px 8px; min-width: 0; }
+  .agent-steps summary { cursor: pointer; overflow-wrap: anywhere; }
+  .agent-steps summary > * { margin-right: 6px; }
+  .agent-steps .turn { color: var(--muted); font-size: 11px; }
+  .agent-steps .failed { color: var(--critical); }
+  .agent-steps p { margin: 4px 0; overflow-wrap: anywhere; }
+  .agent-steps pre, .agent-patch { margin: 4px 0; max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--panel-2); border-radius: 6px; padding: 6px 8px; font: 11.5px var(--mono); }
+  .agent-evidence li { display: grid; justify-items: start; overflow-wrap: anywhere; }
+  .agent-verdict { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0; font-size: 12px; }
+  .agent-summary { margin: 0; font-size: 12.5px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .verdict-chip { border: 1px solid currentColor; border-radius: 6px; padding: 0 7px; font-weight: 600; }
+  .v-vulnerable { color: var(--critical); } .v-suspected { color: var(--high); } .v-not_found { color: var(--ok); } .v-inconclusive { color: var(--muted); }
 }

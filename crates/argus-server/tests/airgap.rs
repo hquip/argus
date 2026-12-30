@@ -157,5 +157,11 @@ async fn strict_offline_mode() {
         assert_eq!(status, StatusCode::BAD_GATEWAY, "{url}: {body}");
         let error = body["error"].as_str().unwrap();
         assert!(error.contains(expected), "{url}: {error}");
+        let agent = format!("{base}/workbench/ai-agent");
+        let goal = json!({ "goal": "authz_idor" });
+        let (status, body) = call(&app, "POST", &agent, Some(goal)).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{url}: {body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains(expected), "{url}: {error}");
     }
 }

@@ -198,6 +198,12 @@ cpg.literal.regex("(?i)select .* from")
 
 右侧栏的 **AI 审计**（`POST /api/scans/{id}/workbench/ai-audit`）把所选代码、路由鉴权状态和调用上下游发给「设置 / AI 配置」中的模型（OpenAI 兼容接口，如内网 Ollama、vLLM），支持解释逻辑、鉴权/越权排查、验证 PoC 三种模式，可一键转为手工发现。发送前按密钥规则脱敏；`--airgap` 下只允许本机和内网地址。
 
+同一面板可切换到 **多轮自主审计 (Agent)**（`POST /api/scans/{id}/workbench/ai-agent`），由模型在限定轮次内（`max_turns`，默认 6，最多 12）自行调用只读工具取证：`query_cpg`、`list_routes`、`get_callers` / `get_callees`、`search_code`、`read_file_slice`、`check_symbolic`。审计目标为 `authz_idor`（鉴权/越权）、`business_logic`（状态机、竞态、流程校验）或 `deep_triage`（跨文件根因与修复补丁）。
+
+- 返回 `steps`（逐轮工具、参数与摘要）、`verdict`、`confidence`、`evidence_locations`（仅保留仓库中真实存在的文件与行）和 `remediation_patch`；界面实时显示调用轨迹，可跳转到代码并转为手工发现。
+- 工具只读取扫描源码，不执行任何代码，也不访问被审系统；发送给模型和返回的内容按密钥规则脱敏，每次运行（含失败）记入审计日志。
+- 模型接口需支持 OpenAI `tools` 调用（如 vLLM 需开启 `--enable-auto-tool-choice`，Ollama 需选用支持工具调用的模型）。同样遵循 `--airgap`。
+
 ## 符号执行 / 路径可达性
 
 在发现详情或 `代码工作台` 中点击「分析」，沿该发现记录的传播路径提取分支、守卫与赋值条件，用内置的纯 Rust 求解器（整数区间与线性运算、布尔、字符串相等 / 前缀 / 后缀 / 包含 / 长度）判定：

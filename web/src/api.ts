@@ -509,7 +509,33 @@ export interface AiAudit {
   };
 }
 
+export type AgentGoal = "authz_idor" | "business_logic" | "deep_triage";
+export interface AgentStep {
+  turn: number;
+  tool: string;
+  args: Record<string, unknown>;
+  summary: string;
+  ok: boolean;
+  output: string;
+}
+export interface AgentReport {
+  goal: AgentGoal;
+  model: string;
+  turns: number;
+  max_turns: number;
+  truncated: boolean;
+  steps: AgentStep[];
+  verdict: "vulnerable" | "suspected" | "not_found" | "inconclusive";
+  confidence: number;
+  summary: string;
+  evidence_locations: { file: string; line: number; note: string }[];
+  remediation_patch: string;
+}
+
 export const cpgApi = {
+  agent: (scan: string, body: { goal: AgentGoal; file: string; start_line: number; end_line: number; symbol: string; finding: string; max_turns: number; run_id: string }) =>
+    request<AgentReport>(`/api/scans/${scan}/workbench/ai-agent`, { method: "POST", body: JSON.stringify(body) }),
+  agentSteps: (scan: string, run: string) => request<{ steps: AgentStep[] }>(`/api/scans/${scan}/workbench/ai-agent/${run}`),
   stats: (scan: string) => request<GraphStats>(`/api/scans/${scan}/cpg/stats`),
   query: (scan: string, query: string) => request<GraphQueryResult>(`/api/scans/${scan}/cpg/query`, { method: "POST", body: JSON.stringify({ query }) }),
   audit: (scan: string, body: { file: string; start_line: number; end_line: number; symbol: string; mode: AuditMode }) =>

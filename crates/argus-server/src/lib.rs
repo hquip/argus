@@ -1,5 +1,6 @@
 //! Argus HTTP server: JSON API plus the embedded single-page console.
 
+mod agent;
 mod ai;
 mod auth;
 mod checklist;
@@ -952,6 +953,8 @@ fn action_of(method: &Method, path: &str) -> Option<&'static str> {
         p if p.ends_with("/dap-verify") => return None,
         p if p.ends_with("/cpg/query") || p.ends_with("/symbolic") => return None,
         p if p.ends_with("/workbench/ai-audit") => "ai.audit",
+        // the agent records each run itself, including failed ones
+        p if p.ends_with("/workbench/ai-agent") => return None,
         // waivers record each state change themselves
         p if p.starts_with("/api/waivers") || p.ends_with("/waivers") => return None,
         p if p.ends_with("/findings/manual") => "finding.manual",
@@ -1139,6 +1142,7 @@ fn assemble(config: Config, queue: Option<Queue>) -> io::Result<(Router, Shared)
         .merge(debugger::routes())
         .merge(workbench::routes())
         .merge(cpg::routes())
+        .merge(agent::routes())
         .merge(checklist::routes())
         .merge(retest::routes())
         .merge(dashboard::routes())

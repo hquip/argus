@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { api, CATEGORY_LABEL, SEVERITIES, SEVERITY_LABEL, type Bookmark, type CallChain, type CodeSymbol, type Finding, type MatchKind, type Navigation, type Scan, type SearchHits, type Severity } from "./api";
 import { CodeView, type Reader } from "./code";
-import { AiAuditPanel, CpgPanel } from "./cpg";
+import { AiPanel } from "./agent";
+import { CpgPanel } from "./cpg";
 import { SymbolicPanel } from "./symbolic";
 import type { DebugStart } from "./debug";
 import { EvidencePanel } from "./evidence";
@@ -465,7 +466,7 @@ export function Workbench({ scan, reload, onDebug }: { scan: Scan; reload: () =>
           <button className={right === "ai" ? "on" : ""} onClick={() => setRight("ai")}>AI 审计</button>
         </div>
         <div hidden={right !== "ai"}>
-          <AiAuditPanel scan={scan.id} file={active} range={selected} symbol={word} readOnly={readOnly} onSaved={(f) => { setNotice(`已记录手工发现「${f.title}」，已计入发现列表、质量门禁与报告`); reload(); }} />
+          <AiPanel finding={here.find((f) => f.category !== "dependency")} onJump={jump} scan={scan.id} file={active} range={selected} symbol={word} readOnly={readOnly} onSaved={(f) => { setNotice(`已记录手工发现「${f.title}」，已计入发现列表、质量门禁与报告`); reload(); }} />
         </div>
         {right === "ai" ? null : right === "marks" ? (
           <>

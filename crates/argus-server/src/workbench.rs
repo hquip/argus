@@ -30,7 +30,7 @@ const CACHED_GRAPHS: usize = 4;
 /// Recently built call graphs, by a digest of the sources.
 static GRAPHS: Mutex<Vec<([u8; 32], Arc<Graph>)>> = Mutex::new(Vec::new());
 
-fn call_graph(files: &[(String, String)]) -> Arc<Graph> {
+pub(crate) fn call_graph(files: &[(String, String)]) -> Arc<Graph> {
     let mut hash = Sha256::new();
     for (path, text) in files {
         hash.update((path.len() as u64).to_le_bytes());

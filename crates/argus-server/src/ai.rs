@@ -194,6 +194,10 @@ impl Ai {
         self.db.save(Kind::AiSettings, "ai", &sealed)
     }
 
+    pub(crate) fn model(&self) -> String {
+        lock(&self.settings).model.clone()
+    }
+
     fn settings(&self) -> Settings {
         lock(&self.settings).clone()
     }
@@ -229,13 +233,27 @@ impl Ai {
 }
 
 /// An endpoint failure, worded for the person configuring it.
-struct Failure {
-    message: String,
+pub(crate) struct Failure {
+    pub(crate) message: String,
     /// Every further call would fail the same way.
     fatal: bool,
 }
 
+const INCOMPATIBLE: &str = "响应不是 OpenAI 兼容格式";
+
 fn chat(settings: &Settings, messages: Value) -> Result<String, Failure> {
+    let message = complete(settings, json!({ "messages": messages }))?;
+    message["content"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| Failure {
+            message: INCOMPATIBLE.into(),
+            fatal: false,
+        })
+}
+
+/// Sends one chat completion request and returns the reply's message object.
+pub(crate) fn complete(settings: &Settings, mut body: Value) -> Result<Value, Failure> {
     let fail = |message: String, fatal: bool| Failure { message, fatal };
     argus_engine::airgap::check_url(&settings.base_url).map_err(|e| fail(e.to_string(), true))?;
     let agent = argus_engine::airgap::agent()
@@ -247,8 +265,8 @@ fn chat(settings: &Settings, messages: Value) -> Result<String, Failure> {
     if !settings.api_key.is_empty() {
         request = request.set("Authorization", &format!("Bearer {}", settings.api_key));
     }
-    let response = match request.send_json(json!({ "model": settings.model, "messages": messages }))
-    {
+    body["model"] = json!(settings.model);
+    let response = match request.send_json(body) {
         Ok(r) if r.status() < 300 => r,
         Ok(r) => {
             return Err(fail(
@@ -292,16 +310,13 @@ fn chat(settings: &Settings, messages: Value) -> Result<String, Failure> {
         .map_err(|_| fail("读取模型响应超时或中断".into(), true))?;
     serde_json::from_slice::<Value>(&body)
         .ok()
-        .and_then(|v| {
-            v["choices"][0]["message"]["content"]
-                .as_str()
-                .map(str::to_string)
-        })
-        .ok_or_else(|| fail("响应不是 OpenAI 兼容格式".into(), false))
+        .and_then(|mut v| v.pointer_mut("/choices/0/message").map(Value::take))
+        .filter(Value::is_object)
+        .ok_or_else(|| fail(INCOMPATIBLE.into(), false))
 }
 
 /// Accepts bare JSON as well as JSON wrapped in prose, reasoning or code fences.
-fn parse_reply(text: &str) -> Option<Value> {
+pub(crate) fn parse_reply(text: &str) -> Option<Value> {
     let text = text.rsplit("</think>").next().unwrap_or(text);
     let end = text.rfind('}')?;
     text.match_indices('{')
@@ -427,11 +442,11 @@ async fn write_settings(
     Ok((Extension(detail), Json(public)).into_response())
 }
 
-fn upstream(message: String) -> ApiError {
+pub(crate) fn upstream(message: String) -> ApiError {
     ApiError(StatusCode::BAD_GATEWAY, message)
 }
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     app: &Shared,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> ApiResult<T> {
@@ -473,7 +488,7 @@ async fn test_settings(
     Ok(Json(json!({ "model": model, "reply": reply })))
 }
 
-fn enabled(t: &Tenant) -> ApiResult<Settings> {
+pub(crate) fn enabled(t: &Tenant) -> ApiResult<Settings> {
     let settings = t.ai.settings();
     if !settings.enabled {
         return Err(bad(
