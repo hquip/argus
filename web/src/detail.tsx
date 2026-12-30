@@ -11,7 +11,8 @@ import { useRole } from "./session";
 import { Compliance, WaiverPanel } from "./governance";
 import { PrReviewBar, TicketBatch, TicketPanel, useIntegrations } from "./integrations";
 import { EvidencePanel } from "./evidence";
-import { FindingForm, Workbench } from "./workbench";
+import { FindingForm, reveal, Workbench } from "./workbench";
+import { AuditChecklist } from "./checklist";
 
 const KIND_LABEL = { source: "污点源", propagate: "传播", call: "跨函数", sink: "危险点", manual: "取证" };
 
@@ -501,7 +502,7 @@ export function ScanDetail({ id }: { id: string }) {
   const [baselineError, setBaselineError] = useState("");
   const load = useCallback(() => api.scan(id), [id]);
   const { data: scan, error, reload } = useLoad(load, (s) => s.state === "queued" || s.state === "running");
-  const [tab, setTab] = useState<"findings" | "deps" | "compliance" | "debug" | "workbench">("findings");
+  const [tab, setTab] = useState<"findings" | "deps" | "compliance" | "debug" | "workbench" | "checklist">("findings");
   const [debugging, setDebugging] = useState<DebugStart>();
   const [dap, setDap] = useState(false);
   useEffect(() => {
@@ -608,9 +609,10 @@ export function ScanDetail({ id }: { id: string }) {
             <button className={tab === "deps" ? "on" : ""} onClick={() => setTab("deps")}>依赖 <b>{scan.dependencies?.length ?? 0}</b></button>
             <button className={tab === "compliance" ? "on" : ""} onClick={() => setTab("compliance")}>合规</button>
             <button className={tab === "workbench" ? "on" : ""} onClick={() => setTab("workbench")}>代码工作台</button>
+            <button className={tab === "checklist" ? "on" : ""} onClick={() => setTab("checklist")}>审计清单</button>
             <button className={tab === "debug" ? "on" : ""} onClick={() => setTab("debug")}>断点审计</button>
           </div>
-          {tab === "workbench" ? <Workbench scan={scan} reload={reload} onDebug={debug} /> : tab === "debug" ? <Debugger scan={scan} start={debugging} dap={dap} reload={reload} /> : tab === "compliance" ? <Compliance scanId={scan.id} /> : tab === "findings" ? <Findings scan={scan} trackers={integrations.trackers} reload={reload} hide={hide} setHide={setHide} dap={dap} onDebug={debug} /> : <Dependencies scan={scan} hide={hide} setHide={setHide} />}
+          {tab === "checklist" ? <AuditChecklist scanId={scan.id} onOpen={(file, line) => { reveal(scan.id, { file, line }); setTab("workbench"); }} /> : tab === "workbench" ? <Workbench scan={scan} reload={reload} onDebug={debug} /> : tab === "debug" ? <Debugger scan={scan} start={debugging} dap={dap} reload={reload} /> : tab === "compliance" ? <Compliance scanId={scan.id} /> : tab === "findings" ? <Findings scan={scan} trackers={integrations.trackers} reload={reload} hide={hide} setHide={setHide} dap={dap} onDebug={debug} /> : <Dependencies scan={scan} hide={hide} setHide={setHide} />}
         </>
       )}
     </div>

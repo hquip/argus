@@ -2,13 +2,36 @@
 
 use crate::ir::Lang;
 use crate::taint::catalog::{self, Args, Matcher, Sink, Vuln, MAX_CUSTOM};
-use crate::{iac, patterns, secrets, taint, Finding, Severity};
+use crate::{iac, patterns, secrets, semgrep, taint, Finding, Severity};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
 
 const MAX_YAML: usize = 16 * 1024;
 const MAX_CODE: usize = 128 * 1024;
 pub const DOCKERFILE: &str = "dockerfile";
+/// File groups that pattern rules can target besides programming languages.
+pub const FILE_GROUPS: [(&str, &[&str]); 3] = [
+    ("xml", &["xml"]),
+    (
+        "config",
+        &[
+            "properties",
+            "yml",
+            "yaml",
+            "json",
+            "toml",
+            "ini",
+            "conf",
+            "env",
+            "config",
+        ],
+    ),
+    (
+        "html",
+        &["html", "htm", "jsp", "ftl", "vm", "twig", "vue", "cshtml"],
+    ),
+];
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -59,6 +82,47 @@ pub struct RuleSpec {
     /// Zero-based sink argument to check; every argument when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub argument: Option<usize>,
+    /// Framework or topic the rule belongs to.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub framework: String,
+    /// Only files matching this are checked.
+    #[serde(default, rename = "if-file", skip_serializing_if = "Option::is_none")]
+    pub if_file: Option<String>,
+    /// Files matching this are not checked.
+    #[serde(
+        default,
+        rename = "unless-file",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unless_file: Option<String>,
+    /// Set for rules imported from Semgrep, whose YAML is read separately.
+    #[serde(skip)]
+    pub semgrep: Option<Arc<semgrep::Matcher>>,
+}
+
+impl Default for RuleSpec {
+    fn default() -> Self {
+        RuleSpec {
+            id: String::new(),
+            title: String::new(),
+            kind: RuleKind::Pattern,
+            severity: Severity::Medium,
+            cwe: String::new(),
+            owasp: String::new(),
+            languages: vec![],
+            message: String::new(),
+            remediation: String::new(),
+            pattern: None,
+            pattern_not: None,
+            sinks: vec![],
+            sanitizers: vec![],
+            argument: None,
+            framework: String::new(),
+            if_file: None,
+            unless_file: None,
+            semgrep: None,
+        }
+    }
 }
 
 /// A registry entry.
@@ -72,6 +136,7 @@ pub struct RuleInfo {
     pub owasp: String,
     pub languages: Vec<String>,
     pub remediation: String,
+    pub framework: String,
     pub yaml: String,
 }
 
@@ -86,6 +151,15 @@ impl RuleInfo {
             owasp: spec.owasp.clone(),
             languages: spec.languages.clone(),
             remediation: spec.remediation.clone(),
+            framework: match (spec.framework.as_str(), spec.kind) {
+                ("", _) if spec.semgrep.is_some() => "Semgrep",
+                ("", RuleKind::Taint) => "数据流分析",
+                ("", RuleKind::Secret) => "密钥泄露",
+                ("", RuleKind::Iac) => "部署配置",
+                ("", RuleKind::Pattern) => "通用",
+                (framework, _) => framework,
+            }
+            .to_string(),
             yaml,
         }
     }
@@ -107,6 +181,7 @@ fn all_languages() -> Vec<&'static str> {
         .iter()
         .map(|l| l.id())
         .chain([DOCKERFILE])
+        .chain(FILE_GROUPS.map(|g| g.0))
         .collect()
 }
 
@@ -123,6 +198,9 @@ fn check_regex(field: &str, pattern: &str) -> Result<(), String> {
 pub fn parse_rule(yaml: &str) -> Result<RuleSpec, String> {
     if yaml.len() > MAX_YAML {
         return Err("规则超过 16 KB".into());
+    }
+    if semgrep::is_semgrep(yaml) {
+        return semgrep::parse(yaml);
     }
     let mut spec: RuleSpec =
         serde_yaml_ng::from_str(yaml).map_err(|e| format!("YAML 解析失败：{e}"))?;
@@ -162,6 +240,14 @@ pub fn parse_rule(yaml: &str) -> Result<RuleSpec, String> {
             check_regex("pattern", pattern)?;
             if let Some(not) = &spec.pattern_not {
                 check_regex("pattern-not", not)?;
+            }
+            for (field, file) in [
+                ("if-file", &spec.if_file),
+                ("unless-file", &spec.unless_file),
+            ] {
+                if let Some(file) = file {
+                    check_regex(field, file)?;
+                }
             }
             if !spec.sinks.is_empty() || !spec.sanitizers.is_empty() || spec.argument.is_some() {
                 return Err("sinks / sanitizers / argument 仅用于 taint 规则".into());
@@ -230,6 +316,7 @@ pub fn builtin() -> Vec<RuleInfo> {
             sinks: vec![],
             sanitizers: vec![],
             argument: None,
+            ..RuleSpec::default()
         };
         let mut yaml = yaml_of(&spec);
         yaml.push_str("sinks:\n");
@@ -263,6 +350,7 @@ pub fn builtin() -> Vec<RuleInfo> {
             sinks: vec![],
             sanitizers: vec![],
             argument: None,
+            ..RuleSpec::default()
         };
         let yaml = yaml_of(&spec);
         spec.pattern = None;
@@ -284,6 +372,7 @@ pub fn builtin() -> Vec<RuleInfo> {
             sinks: vec![],
             sanitizers: vec![],
             argument: None,
+            ..RuleSpec::default()
         };
         RuleInfo::new(&spec, yaml_of(&spec))
     });
@@ -334,6 +423,8 @@ pub fn dry_run(spec: &RuleSpec, language: &str, code: &str) -> Result<Vec<Findin
         "snippet.yaml".to_string()
     } else if language == "terraform" {
         "snippet.tf".to_string()
+    } else if FILE_GROUPS.iter().any(|g| g.0 == language) || language == "generic" {
+        "snippet.txt".to_string()
     } else {
         let lang = Lang::ALL
             .iter()
@@ -341,12 +432,16 @@ pub fn dry_run(spec: &RuleSpec, language: &str, code: &str) -> Result<Vec<Findin
             .ok_or("未知语言")?;
         format!("snippet.{}", lang.extensions()[0])
     };
+    let file = match FILE_GROUPS.iter().find(|g| g.0 == language) {
+        Some(group) => format!("snippet.{}", group.1[0]),
+        None => file,
+    };
     let files = vec![(file, code.to_string())];
     let mut rules = RuleSet::default();
     let findings = match spec.kind {
         RuleKind::Secret => secrets::scan(&files).0,
         RuleKind::Iac => iac::scan(&files).0,
-        _ if spec.id.starts_with("custom/") => {
+        _ if spec.id.starts_with("custom/") || spec.semgrep.is_some() => {
             rules.custom.push(spec.clone());
             let mut out = patterns::scan(&files, &rules.custom);
             out.extend(crate::taint_findings(&files, &rules).0);
@@ -385,6 +480,7 @@ pub fn dry_run_builtin(id: &str, language: &str, code: &str) -> Result<Vec<Findi
         sinks: vec![],
         sanitizers: vec![],
         argument: None,
+        ..RuleSpec::default()
     };
     dry_run(&spec, language, code)
 }

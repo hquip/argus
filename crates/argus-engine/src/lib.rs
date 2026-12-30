@@ -19,6 +19,7 @@ pub mod sarif;
 pub mod sbom;
 mod sca;
 mod secrets;
+pub mod semgrep;
 mod taint;
 
 use serde::{Deserialize, Serialize};
@@ -515,6 +516,21 @@ pub fn scan(root: &Path, options: Options) -> std::io::Result<ScanResult> {
     result.dependencies = dependencies;
     findings.extend(dependency_findings);
     findings.retain(|f| !rules.disabled.contains(&f.rule_id));
+    // a traced flow says more than a line pattern for the same weakness
+    let class = |cwe: &str| match cwe {
+        "CWE-95" => "CWE-94".to_string(),
+        "CWE-98" => "CWE-22".to_string(),
+        other => other.to_string(),
+    };
+    let traced: HashSet<(String, usize, String)> = findings
+        .iter()
+        .filter(|f| f.rule_id.starts_with("taint/"))
+        .map(|f| (f.file.clone(), f.line, class(&f.cwe)))
+        .collect();
+    findings.retain(|f| {
+        !f.rule_id.starts_with("pattern/")
+            || !traced.contains(&(f.file.clone(), f.line, class(&f.cwe)))
+    });
     // one finding per credential: the configuration check is the more specific one
     let config_credentials: HashSet<(String, usize)> = findings
         .iter()

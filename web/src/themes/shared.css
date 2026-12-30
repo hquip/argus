@@ -350,4 +350,23 @@
   .evidence-add input { position: absolute; width: 1px; height: 1px; opacity: 0; }
   .evidence-full { max-width: 92vw; max-height: 90vh; margin: auto; border-radius: 8px; }
   .manual-actions { display: flex; gap: 8px; }
+
+  .rules-head label.btn { cursor: pointer; }
+  .import-report ul { margin: 6px 0 0; padding-left: 18px; max-height: 120px; overflow: auto; }
+  .item-meta > span.tag.semgrep { display: inline-block; margin-left: 4px; color: #0d9488; border-color: currentColor; }
+  .checklist { display: flex; flex-direction: column; gap: 14px; padding: 14px 0; }
+  .checklist-progress { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .checklist-progress progress { flex: 1; min-width: 160px; height: 10px; accent-color: var(--accent, #2563eb); }
+  .checklist-progress em { font-style: normal; color: #dc2626; }
+  .checklist h3 { margin: 6px 0 8px; }
+  .check-item { border: 1px solid rgba(128, 128, 128, 0.25); border-left: 3px solid rgba(128, 128, 128, 0.35); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; display: flex; flex-direction: column; gap: 6px; }
+  .check-item.passed { border-left-color: #16a34a; }
+  .check-item.risk { border-left-color: #dc2626; }
+  .check-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+  .check-head p { margin: 2px 0 0; }
+  .check-head .segmented button { white-space: nowrap; }
+  .check-item textarea { width: 100%; resize: vertical; font: inherit; color: inherit; background: transparent; border: 1px solid rgba(128, 128, 128, 0.25); border-radius: 6px; padding: 6px 8px; }
+  .check-item summary { cursor: pointer; }
+  .check-item .related { display: flex; gap: 8px; align-items: center; width: 100%; text-align: left; background: none; border: 0; color: inherit; padding: 4px 0; cursor: pointer; }
+  .check-item .related code { margin-left: auto; opacity: 0.7; }
 }

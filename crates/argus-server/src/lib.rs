@@ -2,6 +2,7 @@
 
 mod ai;
 mod auth;
+mod checklist;
 mod compliance;
 pub mod dap;
 mod db;
@@ -17,7 +18,7 @@ pub mod pgtls;
 mod pipeline;
 mod projects;
 pub mod queue;
-mod registry;
+pub mod registry;
 mod report;
 mod runtime;
 pub mod secrets;
@@ -985,6 +986,7 @@ fn action_of(method: &Method, path: &str) -> Option<&'static str> {
                 "bookmark.add"
             }
         }
+        p if p.ends_with("/checklist") => "checklist.update",
         "/api/workspace/import" => "workspace.import",
         "/api/settings/sso" => "settings.sso",
         "/api/settings/osv-db/import" => "osv.import",
@@ -1009,6 +1011,7 @@ fn action_of(method: &Method, path: &str) -> Option<&'static str> {
             Method::DELETE => "user.delete",
             _ => "user.update",
         },
+        "/api/rules/import/semgrep" => "rule.import",
         p if p.starts_with("/api/rules") => {
             if delete {
                 "rule.delete"
@@ -1150,6 +1153,7 @@ fn assemble(config: Config, queue: Option<Queue>) -> io::Result<(Router, Shared)
         .merge(integrations::routes())
         .merge(debugger::routes())
         .merge(workbench::routes())
+        .merge(checklist::routes())
         .merge(evidence::routes())
         .merge(workspace::routes())
         .merge(runtime::routes())

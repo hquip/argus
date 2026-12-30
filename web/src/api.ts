@@ -361,6 +361,35 @@ export interface Overview {
 
 export type RuleKind = "pattern" | "taint" | "secret" | "iac";
 
+export type Review = "pending" | "passed" | "risk" | "not_applicable";
+
+export interface ChecklistItem {
+  id: string;
+  category: string;
+  title: string;
+  hint: string;
+  status: Review;
+  note: string;
+  updated_by: string;
+  updated_at: number;
+  findings: { fingerprint: string; title: string; severity: Severity; file: string; line: number }[];
+  finding_count: number;
+}
+
+export interface Checklist {
+  items: ChecklistItem[];
+  total: number;
+  reviewed: number;
+  risks: number;
+  percent: number;
+}
+
+export interface RuleImport {
+  imported: string[];
+  updated: number;
+  skipped: { file: string; id: string; reason: string }[];
+}
+
 export interface Rule {
   id: string;
   title: string;
@@ -371,7 +400,8 @@ export interface Rule {
   languages: string[];
   remediation: string;
   yaml: string;
-  source: "builtin" | "custom";
+  source: "builtin" | "custom" | "semgrep";
+  framework: string;
   enabled: boolean;
 }
 
@@ -435,6 +465,7 @@ export interface ImportSummary {
   bookmarks: MergeCount;
   evidence: MergeCount;
   waivers: MergeCount;
+  checklist: MergeCount;
   notes: string[];
 }
 
@@ -634,6 +665,11 @@ export const api = {
     request<ImportSummary>(`/api/workspace/import?${target ? `mode=merge&target=${target}` : "mode=new"}`, { method: "POST", body: file }),
   source: (id: string, path: string) =>
     request<{ content: string }>(`/api/scans/${id}/source?path=${encodeURIComponent(path)}`),
+  checklist: (id: string) => request<Checklist>(`/api/scans/${id}/checklist`),
+  saveChecklist: (id: string, items: { id: string; status: Review; note: string }[]) =>
+    request<Checklist>(`/api/scans/${id}/checklist`, { method: "PUT", body: JSON.stringify({ items }) }),
+  importSemgrep: (file: File) =>
+    request<RuleImport>(`/api/rules/import/semgrep?name=${encodeURIComponent(file.name)}`, { method: "POST", body: file }),
   rules: () => request<{ rules: Rule[] }>("/api/rules"),
   createRule: (yaml: string) => request<Rule>("/api/rules", { method: "POST", body: JSON.stringify({ yaml }) }),
   updateRule: (id: string, yaml: string) =>

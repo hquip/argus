@@ -6,7 +6,7 @@ use crate::auth::{Actor, Role};
 use crate::db::{Db, Kind, DEFAULT_TENANT};
 use crate::objects::{self, Objects};
 use crate::secrets::Vault;
-use crate::store::{self, Bookmark, Evidence, Scan, ScanState, Status, Triage};
+use crate::store::{self, Bookmark, Checklist, Evidence, Review, Scan, ScanState, Status, Triage};
 use crate::tenant::{Tenant, Tenants};
 use crate::waivers::{self, Waiver};
 use crate::{bad, evidence, find, ApiResult, AuditDetail, Shared};
@@ -69,6 +69,7 @@ pub struct Summary {
     pub bookmarks: Count,
     pub evidence: Count,
     pub waivers: Count,
+    pub checklist: Count,
     /// Why records were left out or kept as they were.
     pub notes: Vec<String>,
 }
@@ -125,6 +126,10 @@ fn export(t: &Tenant, objects: &Objects, id: &str, include_source: bool) -> io::
     add(
         "bookmarks.json",
         &serde_json::to_vec_pretty(&t.store.bookmarks(&scan.project)?)?,
+    )?;
+    add(
+        "checklist.json",
+        &serde_json::to_vec_pretty(&t.store.checklist(&scan.project)?)?,
     )?;
     let project = crate::projects::id_of(&scan.project);
     let mut carried = Vec::new();
@@ -227,6 +232,7 @@ fn import(by: &Importer, data: Vec<u8>, mode: Mode) -> io::Result<Summary> {
         bookmarks: Count::default(),
         evidence: Count::default(),
         waivers: Count::default(),
+        checklist: Count::default(),
         notes: Vec::new(),
     };
     let (scan, sources) = match mode {
@@ -291,6 +297,15 @@ fn import(by: &Importer, data: Vec<u8>, mode: Mode) -> io::Result<Summary> {
     )?;
     merge_evidence(by, &scan.project, &mut bundle, &known, &mut summary)?;
     merge_waivers(by, &scan, bundle.json("waivers.json")?, &mut summary)?;
+    // bundles written before the checklist existed have no entry for it
+    if bundle.read("checklist.json")?.is_some() {
+        merge_checklist(
+            t,
+            &scan.project,
+            bundle.json("checklist.json")?,
+            &mut summary,
+        )?;
+    }
     Ok(summary)
 }
 
@@ -437,6 +452,49 @@ fn merge_bookmarks(
     })
 }
 
+/// Unreviewed items take the other auditor's mark; reviewed ones keep their status.
+fn merge_checklist(
+    t: &Tenant,
+    project: &str,
+    incoming: Checklist,
+    summary: &mut Summary,
+) -> io::Result<()> {
+    let count = &mut summary.checklist;
+    let notes = &mut summary.notes;
+    t.store.change_checklist(project, |all| {
+        for (id, theirs) in incoming {
+            if !crate::checklist::known(&id) {
+                count.skipped += 1;
+                continue;
+            }
+            let Some(mine) = all.get_mut(&id) else {
+                all.insert(id, theirs);
+                count.added += 1;
+                continue;
+            };
+            let mut changed = false;
+            if mine.status == Review::Pending && theirs.status != Review::Pending {
+                mine.status = theirs.status;
+                changed = true;
+            } else if theirs.status != Review::Pending && theirs.status != mine.status {
+                notes.push(format!(
+                    "检查项 {id} 结论不一致，保留现有的 {}（对方：{}）",
+                    mine.status.id(),
+                    theirs.status.id()
+                ));
+            }
+            if let Some(note) = joined(&mine.note, &theirs.note, 4096) {
+                mine.note = note;
+                changed = true;
+            }
+            match changed {
+                true => count.updated += 1,
+                false => count.skipped += 1,
+            }
+        }
+    })
+}
+
 fn merge_evidence(
     by: &Importer,
     project: &str,
@@ -553,7 +611,7 @@ fn merge_waivers(
 }
 
 /// The tenant's records under a data directory, for use without a server.
-fn open_offline(
+pub(crate) fn open_offline(
     data: &Path,
     database_url: Option<&str>,
     tenant: &str,

@@ -2,7 +2,7 @@ import { useState } from "react";
 import { api, type ImportSummary, type Scan } from "./api";
 import { Icon } from "./ui";
 
-const KINDS = [["findings", "发现项"], ["triage", "研判"], ["bookmarks", "书签"], ["evidence", "证据截图"], ["waivers", "豁免"]] as const;
+const KINDS = [["findings", "发现项"], ["triage", "研判"], ["bookmarks", "书签"], ["evidence", "证据截图"], ["waivers", "豁免"], ["checklist", "审计清单"]] as const;
 
 export function ImportResult({ summary }: { summary: ImportSummary }) {
   return (
@@ -33,7 +33,7 @@ export function WorkspaceExport({ scan }: { scan: Scan }) {
               <h2>导出工作区</h2>
               <button className="icon-btn" onClick={() => setOpen(false)} aria-label="关闭"><Icon name="close" /></button>
             </header>
-            <div className="note">打包扫描结果、研判、豁免、书签笔记和证据截图，可在另一台离线 Argus 上还原或合并。</div>
+            <div className="note">打包扫描结果、研判、豁免、书签笔记、审计清单和证据截图，可在另一台离线 Argus 上还原或合并。</div>
             <label className="check">
               <input type="checkbox" checked={source} onChange={(e) => setSource(e.target.checked)} />
               包含源码快照 <span className="muted">不包含时，还原后无法在代码工作台查看文件</span>

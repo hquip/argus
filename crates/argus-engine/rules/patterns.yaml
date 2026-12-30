@@ -1,4 +1,5 @@
 - id: pattern/weak-hash
+  framework: '加密与 TLS'
   title: '使用弱哈希算法 (MD5/SHA-1)'
   severity: medium
   cwe: CWE-328
@@ -8,6 +9,7 @@
   remediation: '安全用途请使用 SHA-256 及以上；口令存储使用 bcrypt/argon2。'
 
 - id: pattern/weak-cipher
+  framework: '加密与 TLS'
   title: '使用弱加密算法或 ECB 模式'
   severity: high
   cwe: CWE-327
@@ -17,6 +19,7 @@
   remediation: '使用 AES-GCM 或 ChaCha20-Poly1305。'
 
 - id: pattern/tls-verify-disabled
+  framework: '加密与 TLS'
   title: '关闭了 TLS 证书校验'
   severity: high
   cwe: CWE-295
@@ -26,6 +29,7 @@
   remediation: '保持证书校验开启；私有 CA 应加入信任链。'
 
 - id: pattern/insecure-random
+  framework: '加密与 TLS'
   title: '安全场景使用了可预测随机数'
   severity: medium
   cwe: CWE-338
@@ -35,6 +39,7 @@
   remediation: '使用 crypto/rand、SecureRandom、secrets 或 crypto.randomBytes。'
 
 - id: pattern/cors-wildcard
+  framework: '通用'
   title: 'CORS 允许任意来源'
   severity: medium
   cwe: CWE-942
@@ -44,6 +49,7 @@
   remediation: '显式列出允许的来源。'
 
 - id: pattern/debug-enabled
+  framework: 'Python'
   title: '生产代码开启了调试模式'
   severity: medium
   cwe: CWE-489
@@ -53,6 +59,7 @@
   remediation: '生产环境关闭 debug。'
 
 - id: pattern/react-dangerous-html
+  framework: 'Node.js'
   title: '直接注入 HTML (dangerouslySetInnerHTML)'
   severity: medium
   cwe: CWE-79
@@ -62,6 +69,7 @@
   remediation: '避免直接注入 HTML，或先用 DOMPurify 净化。'
 
 - id: pattern/xxe
+  framework: 'Java / Spring'
   title: 'XML 解析器可能允许外部实体'
   severity: medium
   cwe: CWE-611
@@ -71,6 +79,7 @@
   remediation: '禁用 DTD 与外部实体 (disallow-doctype-decl)。'
 
 - id: pattern/c-unsafe-function
+  framework: 'C / C++'
   title: '使用无边界检查的 C 函数'
   severity: high
   cwe: CWE-242
@@ -80,6 +89,7 @@
   remediation: '改用 fgets、snprintf、strlcpy 等带长度限制的接口。'
 
 - id: pattern/c-tmpnam
+  framework: 'C / C++'
   title: '可被竞争利用的临时文件'
   severity: medium
   cwe: CWE-377
@@ -89,6 +99,7 @@
   remediation: '使用 mkstemp 创建临时文件。'
 
 - id: pattern/php-dangerous-config
+  framework: 'PHP'
   title: '危险的 PHP 运行配置'
   severity: medium
   cwe: CWE-16
@@ -98,6 +109,7 @@
   remediation: '生产环境关闭错误回显与远程包含，不要对请求数组使用 extract。'
 
 - id: pattern/csharp-insecure-deserializer
+  framework: 'C#'
   title: '使用不安全的反序列化器'
   severity: high
   cwe: CWE-502
@@ -107,6 +119,7 @@
   remediation: '改用 System.Text.Json 并限定目标类型。'
 
 - id: pattern/rust-unsafe-transmute
+  framework: 'Rust'
   title: '使用 transmute 绕过类型系统'
   severity: low
   cwe: CWE-704
@@ -116,6 +129,7 @@
   remediation: '优先使用安全的类型转换接口。'
 
 - id: pattern/android-webview-js
+  framework: 'Android'
   title: 'WebView 启用 JavaScript 接口'
   severity: medium
   cwe: CWE-749
@@ -125,6 +139,7 @@
   remediation: '仅加载可信内容，避免向网页暴露原生接口。'
 
 - id: pattern/java-weak-random
+  framework: '加密与 TLS'
   title: '使用可预测的随机数生成器'
   severity: low
   cwe: CWE-330
@@ -134,6 +149,7 @@
   remediation: '安全用途请使用 SecureRandom。'
 
 - id: pattern/insecure-cookie
+  framework: 'Java / Spring'
   title: 'Cookie 未启用 Secure 属性'
   severity: medium
   cwe: CWE-614
@@ -141,3 +157,803 @@
   languages: [java, kotlin]
   pattern: '\.setSecure\(\s*false\s*\)'
   remediation: '对会话与敏感 Cookie 调用 setSecure(true) 与 setHttpOnly(true)。'
+
+- id: pattern/mybatis-xml-dollar
+  framework: 'MyBatis'
+  title: 'MyBatis XML 中使用 ${} 拼接 SQL'
+  severity: high
+  cwe: CWE-89
+  owasp: 'A03:2021'
+  languages: [xml]
+  pattern: '\$\{\s*[A-Za-z_][\w.]*[^}]*\}'
+  if-file: '<mapper[\s>]'
+  remediation: '改用 #{} 参数绑定；排序字段等须白名单校验。'
+
+- id: pattern/mybatis-annotation-dollar
+  framework: 'MyBatis'
+  title: 'MyBatis 注解 SQL 使用 ${} 拼接'
+  severity: high
+  cwe: CWE-89
+  owasp: 'A03:2021'
+  languages: [java, kotlin]
+  pattern: '@(Select|Insert|Update|Delete)\s*\(.*\$\{'
+  remediation: '改用 #{} 参数绑定。'
+
+- id: pattern/mybatis-plus-raw
+  framework: 'MyBatis'
+  title: 'MyBatis-Plus 条件构造器拼接原始 SQL'
+  severity: high
+  cwe: CWE-89
+  owasp: 'A03:2021'
+  languages: [java, kotlin]
+  pattern: '\.(apply|last|inSql|exists|having|orderBySql)\s*\(\s*(".*"\s*\+|[a-z]\w*\s*\+)'
+  remediation: '使用占位符 {0} 传参。'
+
+- id: pattern/fastjson-parse
+  framework: 'Fastjson'
+  title: 'Fastjson 解析外部数据（autoType 反序列化风险）'
+  severity: high
+  cwe: CWE-502
+  owasp: 'A08:2021'
+  languages: [java, kotlin]
+  pattern: '\b(JSON|JSONObject)\.(parse|parseObject)\s*\(\s*[A-Za-z_]'
+  if-file: 'com\.alibaba\.fastjson'
+  remediation: '升级到 Fastjson2 并开启 safeMode。'
+
+- id: pattern/fastjson-autotype
+  framework: 'Fastjson'
+  title: 'Fastjson 开启了 autoType'
+  severity: critical
+  cwe: CWE-502
+  owasp: 'A08:2021'
+  languages: [java, kotlin]
+  pattern: 'setAutoTypeSupport\s*\(\s*true|Feature\.SupportAutoType|JSONReader\.Feature\.SupportAutoType'
+  remediation: '关闭 autoType，仅使用显式类型。'
+
+- id: pattern/shiro-hardcoded-key
+  framework: 'Shiro'
+  title: 'Shiro rememberMe 使用硬编码 AES 密钥'
+  severity: critical
+  cwe: CWE-798
+  owasp: 'A07:2021'
+  languages: [java, kotlin]
+  pattern: 'setCipherKey\s*\(\s*(Base64\.(decode|getDecoder\(\)\.decode)\s*\(\s*)?"|kPH\+bIxk5D2deZiIxcaaaA=='
+  remediation: '为每个部署随机生成密钥并从安全配置读取。'
+
+- id: pattern/shiro-anon-wildcard
+  framework: 'Shiro'
+  title: 'Shiro 过滤链放行了过宽的路径'
+  severity: high
+  cwe: CWE-863
+  owasp: 'A01:2021'
+  languages: [java, kotlin, config]
+  pattern: '("/(\*\*|[\w-]*admin[\w/-]*\*\*)"\s*,\s*"anon")|^\s*/(\*\*|[\w-]*admin[\w/-]*\*\*)\s*=\s*anon\b'
+  remediation: '默认要求认证，仅逐条放行公开接口。'
+
+- id: pattern/shiro-path-bypass
+  framework: 'Shiro'
+  title: 'Shiro 权限路径仅匹配单层（易被绕过）'
+  severity: medium
+  cwe: CWE-863
+  owasp: 'A01:2021'
+  languages: [java, kotlin]
+  pattern: '(put|addPathDefinition)\s*\(\s*"/[\w/-]+/\*"\s*,\s*"(authc|roles|perms)'
+  remediation: '使用 /** 并升级 Shiro 到修复版本。'
+
+- id: pattern/log4j-lookup
+  framework: 'Log4j2'
+  title: '日志内容直接拼接请求数据（Log4Shell 风险）'
+  severity: high
+  cwe: CWE-917
+  owasp: 'A06:2021'
+  languages: [java, kotlin]
+  pattern: '\b(log|logger|LOG|LOGGER)\.(trace|debug|info|warn|error|fatal)\s*\(.*\b(request\.get(Parameter|Header)|getQueryString)\s*\('
+  if-file: 'org\.apache\.logging\.log4j'
+  remediation: '升级 Log4j2 ≥ 2.17.1，避免记录原始请求数据。'
+
+- id: pattern/log4j-jndi-config
+  framework: 'Log4j2'
+  title: '日志配置启用了 JNDI 查找'
+  severity: high
+  cwe: CWE-917
+  owasp: 'A06:2021'
+  languages: [config, xml]
+  pattern: 'log4j2\.enableJndi\w*\s*=\s*true|\$\{jndi:'
+  remediation: '移除 JNDI 查找并升级 Log4j2。'
+
+- id: pattern/jackson-default-typing
+  framework: 'Jackson'
+  title: 'Jackson 开启默认类型推断'
+  severity: critical
+  cwe: CWE-502
+  owasp: 'A08:2021'
+  languages: [java, kotlin]
+  pattern: '\.(enableDefaultTyping|activateDefaultTyping)\s*\('
+  remediation: '移除默认类型；必要时用白名单 PolymorphicTypeValidator。'
+
+- id: pattern/xstream-unrestricted
+  framework: 'Java / Spring'
+  title: 'XStream 反序列化未限制类型'
+  severity: high
+  cwe: CWE-502
+  owasp: 'A08:2021'
+  languages: [java, kotlin]
+  pattern: 'new\s+XStream\s*\('
+  unless-file: 'allowTypes|addPermission|setupDefaultSecurity'
+  remediation: '配置 allowTypes 白名单。'
+
+- id: pattern/snakeyaml-constructor
+  framework: 'Java / Spring'
+  title: 'SnakeYAML 使用默认构造器加载'
+  severity: high
+  cwe: CWE-502
+  owasp: 'A08:2021'
+  languages: [java, kotlin]
+  pattern: 'new\s+Yaml\s*\(\s*\)'
+  if-file: 'org\.yaml\.snakeyaml'
+  remediation: '使用 SafeConstructor。'
+
+- id: pattern/java-native-deserialize
+  framework: 'Java / Spring'
+  title: 'Java 原生反序列化'
+  severity: medium
+  cwe: CWE-502
+  owasp: 'A08:2021'
+  languages: [java, kotlin]
+  pattern: 'new\s+ObjectInputStream\s*\('
+  unless-file: 'ObjectInputFilter|resolveClass'
+  remediation: '避免反序列化不可信数据或设置 ObjectInputFilter。'
+
+- id: pattern/spel-parser
+  framework: 'Java / Spring'
+  title: 'SpEL 解析动态表达式'
+  severity: high
+  cwe: CWE-917
+  owasp: 'A03:2021'
+  languages: [java, kotlin]
+  pattern: '\.parseExpression\s*\(\s*[A-Za-z_]'
+  if-file: 'SpelExpressionParser|ExpressionParser'
+  remediation: '使用 SimpleEvaluationContext，勿拼接用户输入。'
+
+- id: pattern/jndi-lookup-dynamic
+  framework: 'Java / Spring'
+  title: 'JNDI / LDAP 动态查找'
+  severity: high
+  cwe: CWE-74
+  owasp: 'A03:2021'
+  languages: [java, kotlin]
+  pattern: '\b(\w*[Cc]tx|\w*[Cc]ontext|InitialContext\(\)|jndiTemplate)\.lookup\s*\(\s*[A-Za-z_]'
+  if-file: 'javax\.naming|jakarta\.naming|InitialContext|JndiTemplate'
+  remediation: '限定查找名称白名单，禁用远程 codebase。'
+
+- id: pattern/ldap-filter-concat
+  framework: 'Java / Spring'
+  title: 'LDAP 过滤器字符串拼接'
+  severity: high
+  cwe: CWE-90
+  owasp: 'A03:2021'
+  languages: [java, kotlin]
+  pattern: '"\(&?\(?(uid|cn|sAMAccountName|mail)="\s*\+'
+  remediation: '对过滤器值做转义或使用参数化过滤。'
+
+- id: pattern/java-xxe-reader
+  framework: 'Java / Spring'
+  title: '第三方 / 转换类 XML 解析器未禁用外部实体'
+  severity: medium
+  cwe: CWE-611
+  owasp: 'A05:2021'
+  languages: [java, kotlin]
+  pattern: 'new\s+(SAXReader|SAXBuilder)\s*\(|(SchemaFactory|TransformerFactory|SAXTransformerFactory)\.newInstance\s*\(|XMLReaderFactory\.createXMLReader'
+  unless-file: 'disallow-doctype-decl|SUPPORT_DTD|ACCESS_EXTERNAL|external-general-entities'
+  remediation: '禁用 DTD 与外部实体。'
+
+- id: pattern/java-zip-slip
+  framework: 'Java / Spring'
+  title: '解压时用条目名拼接路径 (Zip Slip)'
+  severity: high
+  cwe: CWE-22
+  owasp: 'A01:2021'
+  languages: [java, kotlin]
+  pattern: 'new\s+File\s*\([^;]*\b\w*[Ee]ntry\.getName\(\)|\.resolve\s*\(\s*\w*[Ee]ntry\.getName\(\)'
+  unless-file: 'startsWith\s*\('
+  remediation: '规范化后校验目标仍位于解压目录内。'
+
+- id: pattern/actuator-expose-all
+  framework: 'Spring Actuator'
+  title: 'Actuator 暴露全部端点'
+  severity: high
+  cwe: CWE-200
+  owasp: 'A05:2021'
+  languages: [config]
+  pattern: 'management\.endpoints\.web\.exposure\.include\s*[=:]\s*["\'']?\*|^\s*include\s*:\s*["\'']\*["\'']'
+  if-file: 'exposure'
+  remediation: '仅暴露 health、info，并对管理端点鉴权。'
+
+- id: pattern/actuator-env-values
+  framework: 'Spring Actuator'
+  title: 'Actuator 明文展示敏感配置值'
+  severity: medium
+  cwe: CWE-200
+  owasp: 'A05:2021'
+  languages: [config]
+  pattern: 'show-values\s*[=:]\s*ALWAYS|management\.security\.enabled\s*=\s*false'
+  remediation: '保持默认脱敏并开启鉴权。'
+
+- id: pattern/spring-cors-credentials
+  framework: 'Java / Spring'
+  title: 'CORS 通配来源同时允许携带凭据'
+  severity: high
+  cwe: CWE-942
+  owasp: 'A05:2021'
+  languages: [java, kotlin]
+  pattern: 'allowCredentials\s*\(\s*(true|Boolean\.TRUE)|setAllowCredentials\s*\(\s*(true|Boolean\.TRUE)|allowCredentials\s*=\s*"true"'
+  if-file: '(allowedOrigin\w*|addAllowedOrigin\w*|origins|originPatterns)\s*[(=]\s*\{?\s*"\*"|@CrossOrigin\(\s*"\*"'
+  remediation: '显式列出可信来源。'
+
+- id: pattern/spring-csrf-disabled
+  framework: 'Java / Spring'
+  title: 'Spring Security 关闭 CSRF 防护'
+  severity: medium
+  cwe: CWE-352
+  owasp: 'A01:2021'
+  languages: [java, kotlin]
+  pattern: 'csrf\s*\(\s*\)\s*\.disable\(\)|csrf\s*\(\s*(\w+\s*->\s*\w+\.disable\(\)|AbstractHttpConfigurer::disable)'
+  remediation: '基于 Cookie 的会话应保留 CSRF 防护。'
+
+- id: pattern/spring-permit-all
+  framework: 'Java / Spring'
+  title: 'Spring Security 放行全部或管理路径'
+  severity: high
+  cwe: CWE-862
+  owasp: 'A01:2021'
+  languages: [java, kotlin]
+  pattern: '(antMatchers|requestMatchers|mvcMatchers)\s*\(\s*"/(\*\*|admin[\w/*-]*)"\s*\)\s*\.permitAll'
+  remediation: '默认要求认证。'
+
+- id: pattern/spring-ssrf-client
+  framework: 'Java / Spring'
+  title: '服务端 HTTP 请求目标来自变量 (SSRF)'
+  severity: medium
+  cwe: CWE-918
+  owasp: 'A10:2021'
+  languages: [java, kotlin]
+  pattern: '(restTemplate\.(getForObject|getForEntity|postForObject|postForEntity|exchange)\s*\(\s*[a-z]\w*\s*[,)]|new\s+Http(Get|Post)\s*\(\s*[a-z]\w*\s*\)|HttpRequest\.newBuilder\s*\(\s*URI\.create\s*\(\s*[a-z]\w*)'
+  remediation: '对目标主机做白名单校验并拒绝内网地址。'
+
+- id: pattern/java-trust-all
+  framework: '加密与 TLS'
+  title: '自定义 TrustManager 接受任意证书'
+  severity: high
+  cwe: CWE-295
+  owasp: 'A07:2021'
+  languages: [java, kotlin]
+  pattern: 'checkServerTrusted\s*\([^)]*\)\s*(throws\s+[\w.]+\s*)?\{\s*\}|return\s+new\s+X509Certificate\s*\[\s*0\s*\]'
+  remediation: '使用系统信任链校验证书。'
+
+- id: pattern/java-password-encoder-noop
+  framework: '加密与 TLS'
+  title: '口令明文或弱摘要存储'
+  severity: high
+  cwe: CWE-916
+  owasp: 'A02:2021'
+  languages: [java, kotlin]
+  pattern: 'NoOpPasswordEncoder|new\s+(Md5|Sha|MessageDigest)PasswordEncoder|DigestUtils\.md5(Hex|DigestAsHex)\s*\(\s*\w*([Pp]assword|[Pp]wd)'
+  remediation: '使用 BCrypt / Argon2 / SM3 加盐慢哈希。'
+
+- id: pattern/java-static-iv
+  framework: '加密与 TLS'
+  title: '使用固定 IV 或硬编码对称密钥'
+  severity: medium
+  cwe: CWE-329
+  owasp: 'A02:2021'
+  languages: [java, kotlin]
+  pattern: 'new\s+(IvParameterSpec|SecretKeySpec)\s*\(\s*(new\s+byte\s*\[|"[^"]*"\.getBytes)'
+  remediation: '密钥从密钥管理读取，IV 每次随机生成。'
+
+- id: pattern/jwt-alg-none
+  framework: 'JWT'
+  title: 'JWT 允许 none 算法'
+  severity: critical
+  cwe: CWE-347
+  owasp: 'A02:2021'
+  languages: [java, kotlin, javascript, python, go, php, csharp]
+  pattern: '(?i)algorithms?\s*[:=(]\s*\[?\s*["\'']none["\'']|SignatureAlgorithm\.NONE|UnsafeAllowNoneSignatureType|Algorithm\.none\s*\('
+  remediation: '固定允许的签名算法，拒绝 none。'
+
+- id: pattern/jwt-hardcoded-secret
+  framework: 'JWT'
+  title: 'JWT 签名密钥硬编码或过弱'
+  severity: high
+  cwe: CWE-798
+  owasp: 'A02:2021'
+  languages: [java, kotlin, javascript, python, go, php, csharp]
+  pattern: 'jwt\.(sign|verify|encode|decode)\s*\([^,]+,\s*["\''][^"\'']{1,}["\'']|signWith\s*\([^)]*"[^"]+"|HMAC(256|384|512)\s*\(\s*"|(?i)jwt[_-]?(secret|key)\s*(:=|=)\s*(\[\]byte\()?["\''][^"\''$]{1,}["\'']'
+  remediation: '使用高强度随机密钥并从安全配置读取。'
+
+- id: pattern/jwt-no-verify
+  framework: 'JWT'
+  title: 'JWT 解析时未校验签名'
+  severity: high
+  cwe: CWE-347
+  owasp: 'A02:2021'
+  languages: [java, kotlin, javascript, python, go, php, csharp]
+  pattern: 'verify_signature["\'']?\s*:\s*False|jwt\.decode\s*\([^)]*verify\s*=\s*False|ParseUnverified\s*\(|parseClaimsJwt\s*\(|ValidateIssuerSigningKey\s*=\s*false|RequireSignedTokens\s*=\s*false'
+  remediation: '始终校验签名与过期时间。'
+
+- id: pattern/thinkphp-raw-where
+  framework: 'ThinkPHP'
+  title: 'ThinkPHP 查询条件拼接变量 (SQL 注入)'
+  severity: high
+  cwe: CWE-89
+  owasp: 'A03:2021'
+  languages: [php]
+  pattern: '->(where|whereRaw|whereOr|having|field|group)\s*\(\s*("[^"]*\$\w|\$_(GET|POST|REQUEST)|[^)]*["\'']\s*\.\s*\$)'
+  remediation: '使用数组条件或参数绑定。'
+
+- id: pattern/thinkphp-order-input
+  framework: 'ThinkPHP'
+  title: 'ThinkPHP 排序 / 字段参数来自请求'
+  severity: high
+  cwe: CWE-89
+  owasp: 'A03:2021'
+  languages: [php]
+  pattern: '->(order|orderRaw|field|fieldRaw|group)\s*\(\s*(input\s*\(|I\s*\(|\$_(GET|POST|REQUEST)|\$request->|request\(\)->|\$(order|sort|field)\w*)'
+  remediation: '对排序字段做白名单映射。'
+
+- id: pattern/thinkphp-exp-query
+  framework: 'ThinkPHP'
+  title: 'ThinkPHP exp / Db::raw 原始表达式'
+  severity: high
+  cwe: CWE-89
+  owasp: 'A03:2021'
+  languages: [php]
+  pattern: 'Db::raw\s*\(\s*[^)]*\$|["\'']exp["\'']\s*,\s*[^)\]]*\$|(->|Db::)(exp|query|execute)\s*\(\s*["\''][^"\'']*["\'']\s*\.\s*\$'
+  remediation: '避免原始表达式，使用绑定参数。'
+
+- id: pattern/thinkphp-debug
+  framework: 'ThinkPHP'
+  title: 'ThinkPHP 开启应用调试'
+  severity: medium
+  cwe: CWE-489
+  owasp: 'A05:2021'
+  languages: [php]
+  pattern: '["\'']app_debug["\'']\s*=>\s*true|define\s*\(\s*["\'']APP_DEBUG["\'']\s*,\s*true'
+  remediation: '生产环境关闭调试。'
+
+- id: pattern/php-unserialize
+  framework: 'PHP'
+  title: 'unserialize 处理外部数据'
+  severity: high
+  cwe: CWE-502
+  owasp: 'A08:2021'
+  languages: [php]
+  pattern: '\bunserialize\s*\(\s*[^)]*\$'
+  pattern-not: 'allowed_classes'
+  remediation: '改用 json_decode 或限定 allowed_classes。'
+
+- id: pattern/php-phar-deserialize
+  framework: 'PHP'
+  title: '文件函数处理可控路径（Phar 反序列化）'
+  severity: medium
+  cwe: CWE-502
+  owasp: 'A08:2021'
+  languages: [php]
+  pattern: '\b(file_exists|is_dir|is_file|filesize|file_get_contents|fopen|md5_file|getimagesize)\s*\(\s*\$_(GET|POST|REQUEST|COOKIE)|["\'']phar://["\'']\s*\.\s*\$'
+  remediation: '拒绝 phar:// 等协议前缀并限定目录。'
+
+- id: pattern/php-dynamic-eval
+  framework: 'PHP'
+  title: '动态执行代码 (eval/assert/create_function)'
+  severity: critical
+  cwe: CWE-95
+  owasp: 'A03:2021'
+  languages: [php]
+  pattern: '(^|[^\w>:])(eval|assert|create_function)\s*\(\s*[^)]*\$'
+  remediation: '移除动态执行。'
+
+- id: pattern/php-dynamic-call
+  framework: 'PHP'
+  title: '回调函数名来自请求'
+  severity: critical
+  cwe: CWE-94
+  owasp: 'A03:2021'
+  languages: [php]
+  pattern: '\bcall_user_func(_array)?\s*\(\s*\$_(GET|POST|REQUEST)|\$_(GET|POST|REQUEST)\s*\[[^\]]+\]\s*\('
+  remediation: '使用固定的处理函数映射。'
+
+- id: pattern/php-preg-eval
+  framework: 'PHP'
+  title: 'preg_replace 使用 /e 修饰符'
+  severity: critical
+  cwe: CWE-95
+  owasp: 'A03:2021'
+  languages: [php]
+  pattern: 'preg_replace\s*\(\s*["\''][/#~|].*?[/#~|][imsxuADSUXJ]*e[imsxuADSUXJ]*["\'']'
+  remediation: '改用 preg_replace_callback。'
+
+- id: pattern/php-file-include
+  framework: 'PHP'
+  title: '包含路径来自变量 (文件包含)'
+  severity: high
+  cwe: CWE-98
+  owasp: 'A03:2021'
+  languages: [php]
+  pattern: '\b(include|require)(_once)?\b\s*\(?\s*[^;]*\$_(GET|POST|REQUEST|COOKIE)'
+  remediation: '使用固定白名单路径。'
+
+- id: pattern/php-upload-original-name
+  framework: 'PHP'
+  title: '上传文件沿用客户端文件名'
+  severity: high
+  cwe: CWE-434
+  owasp: 'A04:2021'
+  languages: [php]
+  pattern: 'move_uploaded_file\s*\([^;]*\$_FILES\s*\[[^\]]+\]\s*\[\s*["\'']name["\'']|getClientOriginalName\s*\(\s*\)\s*\)|->move\s*\([^;]*getClientOriginal(Name|Extension)'
+  remediation: '服务端生成文件名并校验扩展名与内容。'
+
+- id: pattern/laravel-db-raw
+  framework: 'Laravel'
+  title: 'Laravel 原始 SQL 拼接变量'
+  severity: high
+  cwe: CWE-89
+  owasp: 'A03:2021'
+  languages: [php]
+  pattern: '(DB::(raw|select|statement|unprepared|insert|update|delete)|(->|::)(whereRaw|orWhereRaw|selectRaw|orderByRaw|havingRaw|groupByRaw))\s*\(\s*("[^"]*\$\w|[^,)]*["\'']\s*\.\s*\$|\$)'
+  remediation: '使用第二个参数做绑定。'
+
+- id: pattern/laravel-blade-unescaped
+  framework: 'Laravel'
+  title: 'Blade 未转义输出 {!! !!}'
+  severity: medium
+  cwe: CWE-79
+  owasp: 'A03:2021'
+  languages: [php]
+  pattern: '\{!!.*\$.*!!\}'
+  remediation: '使用 {{ }} 或先行净化。'
+
+- id: pattern/laravel-mass-assignment
+  framework: 'Laravel'
+  title: '批量赋值未做字段限制'
+  severity: medium
+  cwe: CWE-915
+  owasp: 'A04:2021'
+  languages: [php]
+  pattern: '\$guarded\s*=\s*(\[\s*\]|array\(\s*\))|(create|update|fill)\s*\(\s*\$request->all\(\)'
+  remediation: '声明 $fillable 并用 $request->validated()。'
+
+- id: pattern/jinja2-ssti
+  framework: 'Python'
+  title: 'Jinja2 / Flask 渲染动态模板 (SSTI)'
+  severity: high
+  cwe: CWE-1336
+  owasp: 'A03:2021'
+  languages: [python]
+  pattern: '(render_template_string|\bjinja2\.Template|\.from_string)\s*\(\s*(f["\'']|[a-z_]\w*\s*[,)+]|["\''][^"\'']*["\'']\s*(%|\+|\.format))'
+  remediation: '模板内容固定，数据通过变量传入。'
+
+- id: pattern/jinja2-autoescape-off
+  framework: 'Python'
+  title: 'Jinja2 关闭自动转义'
+  severity: medium
+  cwe: CWE-79
+  owasp: 'A03:2021'
+  languages: [python]
+  pattern: 'Environment\s*\([^)]*autoescape\s*=\s*False'
+  remediation: '开启 autoescape。'
+
+- id: pattern/mako-ssti
+  framework: 'Python'
+  title: 'Mako 渲染动态模板 (SSTI)'
+  severity: high
+  cwe: CWE-1336
+  owasp: 'A03:2021'
+  languages: [python]
+  pattern: '\bTemplate\s*\(\s*(f["\'']|[a-z_]\w*\s*\))'
+  if-file: 'from mako|import mako'
+  remediation: '不要用外部输入构造模板。'
+
+- id: pattern/pyyaml-unsafe-load
+  framework: 'Python'
+  title: 'PyYAML 不安全加载'
+  severity: high
+  cwe: CWE-502
+  owasp: 'A08:2021'
+  languages: [python]
+  pattern: '\byaml\.(load|load_all|unsafe_load|full_load)\s*\('
+  pattern-not: 'SafeLoader|CSafeLoader'
+  remediation: '使用 yaml.safe_load。'
+
+- id: pattern/python-pickle
+  framework: 'Python'
+  title: '反序列化 pickle / marshal / shelve'
+  severity: high
+  cwe: CWE-502
+  owasp: 'A08:2021'
+  languages: [python]
+  pattern: '\b(c?[Pp]ickle|dill|marshal|jsonpickle)\.(loads?|decode)\s*\(|shelve\.open\s*\('
+  remediation: '改用 JSON 等数据格式。'
+
+- id: pattern/django-raw-sql
+  framework: 'Django'
+  title: 'Django raw()/extra()/execute() 拼接 SQL'
+  severity: high
+  cwe: CWE-89
+  owasp: 'A03:2021'
+  languages: [python]
+  pattern: '(\.raw|RawSQL)\s*\(\s*(f["\'']|["\''][^"\'']*["\'']\s*(%\s*[\w(]|\+|\.format))|\.extra\s*\(\s*(where|select)\s*='
+  remediation: '使用参数列表传值。'
+
+- id: pattern/django-mark-safe
+  framework: 'Django'
+  title: 'mark_safe 标记动态内容'
+  severity: medium
+  cwe: CWE-79
+  owasp: 'A03:2021'
+  languages: [python]
+  pattern: '\bmark_safe\s*\(\s*(f["\'']|[a-z_]\w*|["\''][^"\'']*["\'']\s*(%|\+|\.format))'
+  remediation: '使用 format_html。'
+
+- id: pattern/django-settings-insecure
+  framework: 'Django'
+  title: 'Django 安全配置过宽'
+  severity: medium
+  cwe: CWE-16
+  owasp: 'A05:2021'
+  languages: [python]
+  pattern: '^ALLOWED_HOSTS\s*=\s*\[\s*["\'']\*["\'']|^(SESSION|CSRF)_COOKIE_SECURE\s*=\s*False|@csrf_exempt'
+  remediation: '限定主机并启用 Cookie / CSRF 防护。'
+
+- id: pattern/python-shell-true
+  framework: 'Python'
+  title: '子进程启用 shell'
+  severity: high
+  cwe: CWE-78
+  owasp: 'A03:2021'
+  languages: [python]
+  pattern: 'subprocess\.\w+\s*\(.*shell\s*=\s*True'
+  remediation: '使用参数列表且 shell=False。'
+
+- id: pattern/python-tempfile-mktemp
+  framework: 'Python'
+  title: '不安全的临时文件'
+  severity: low
+  cwe: CWE-377
+  owasp: 'A01:2021'
+  languages: [python]
+  pattern: 'tempfile\.mktemp\s*\('
+  remediation: '使用 mkstemp / NamedTemporaryFile。'
+
+- id: pattern/go-text-template
+  framework: 'Go'
+  title: 'text/template 输出 HTML 不转义 (XSS)'
+  severity: high
+  cwe: CWE-79
+  owasp: 'A03:2021'
+  languages: [go]
+  pattern: '"text/template"'
+  if-file: 'net/http|gin-gonic|labstack/echo|gofiber'
+  remediation: '输出 HTML 时使用 html/template。'
+
+- id: pattern/go-template-unescaped
+  framework: 'Go'
+  title: 'template.HTML 绕过转义'
+  severity: medium
+  cwe: CWE-79
+  owasp: 'A03:2021'
+  languages: [go]
+  pattern: 'template\.(HTML|JS|URL|HTMLAttr)\s*\(\s*[a-zA-Z_]'
+  remediation: '避免将外部数据转换为可信类型。'
+
+- id: pattern/gorm-raw-order
+  framework: 'GORM'
+  title: 'GORM Order/Raw/Where 拼接变量'
+  severity: high
+  cwe: CWE-89
+  owasp: 'A03:2021'
+  languages: [go]
+  pattern: '\.(Order|Raw|Exec|Where|Group|Having|Select)\s*\(\s*(fmt\.Sprintf|"[^"]*"\s*\+|(c\.(Query|Param|PostForm)\s*\()|(order|sort)\w*\s*\))'
+  if-file: 'gorm'
+  remediation: '使用 ? 占位符；排序字段做白名单。'
+
+- id: pattern/go-weak-tls
+  framework: '加密与 TLS'
+  title: '允许过时的 TLS 版本'
+  severity: medium
+  cwe: CWE-326
+  owasp: 'A02:2021'
+  languages: [go, java, kotlin, python, javascript]
+  pattern: 'tls\.Version(SSL30|TLS10|TLS11)\b|SSLContext\.getInstance\(\s*"(SSL|SSLv3|TLSv1|TLSv1\.1)"|ssl\.PROTOCOL_(SSLv2|SSLv3|TLSv1|TLSv1_1)\b|secureProtocol\s*:\s*["\''](SSLv3|TLSv1_method|TLSv1_1)'
+  remediation: '最低使用 TLS 1.2。'
+
+- id: pattern/go-file-server-root
+  framework: 'Go'
+  title: '静态文件服务暴露根目录或工作目录'
+  severity: high
+  cwe: CWE-538
+  owasp: 'A05:2021'
+  languages: [go]
+  pattern: 'http\.FileServer\s*\(\s*http\.Dir\s*\(\s*"(/|\.|\./)?"'
+  remediation: '仅暴露专用静态目录。'
+
+- id: pattern/go-pprof-exposed
+  framework: 'Go'
+  title: '引入 net/http/pprof 暴露调试端点'
+  severity: medium
+  cwe: CWE-489
+  owasp: 'A05:2021'
+  languages: [go]
+  pattern: '_\s+"net/http/pprof"'
+  remediation: '生产环境移除或置于鉴权的内网端口。'
+
+- id: pattern/node-prototype-pollution
+  framework: 'Node.js'
+  title: '按外部键递归赋值（原型污染）'
+  severity: high
+  cwe: CWE-1321
+  owasp: 'A08:2021'
+  languages: [javascript]
+  pattern: '(_\.|lodash\.)?\b(merge|mergeWith|defaultsDeep|set|setWith)\s*\([^)]*req\.(body|query|params)|Object\.assign\s*\(\s*\w+\.prototype\s*,|\[\s*["\'']__proto__["\'']\s*\]\s*='
+  remediation: '过滤 __proto__/constructor，或用 Map。'
+
+- id: pattern/node-vm-eval
+  framework: 'Node.js'
+  title: 'vm 模块执行动态代码'
+  severity: high
+  cwe: CWE-94
+  owasp: 'A03:2021'
+  languages: [javascript]
+  pattern: '\bvm\.(runInNewContext|runInContext|runInThisContext|compileFunction)\s*\(|new\s+vm\.Script\s*\(|new\s+VM\s*\('
+  remediation: 'vm 不是安全沙箱，勿执行外部代码。'
+
+- id: pattern/node-child-exec
+  framework: 'Node.js'
+  title: 'child_process 执行拼接命令'
+  severity: high
+  cwe: CWE-78
+  owasp: 'A03:2021'
+  languages: [javascript]
+  pattern: '\b(exec|execSync)\s*\(\s*(`[^`]*\$\{|["\''][^"\'']*["\'']\s*\+|req\.)|spawn\w*\s*\([^)]*shell\s*:\s*true'
+  if-file: 'child_process'
+  remediation: '使用 execFile 并以数组传参。'
+
+- id: pattern/node-eval-request
+  framework: 'Node.js'
+  title: 'eval / Function 处理请求数据'
+  severity: critical
+  cwe: CWE-95
+  owasp: 'A03:2021'
+  languages: [javascript]
+  pattern: '\beval\s*\(\s*req\.|new\s+Function\s*\([^)]*req\.|setTimeout\s*\(\s*req\.'
+  remediation: '移除动态执行。'
+
+- id: pattern/node-serialize
+  framework: 'Node.js'
+  title: '不安全的对象反序列化'
+  severity: critical
+  cwe: CWE-502
+  owasp: 'A08:2021'
+  languages: [javascript]
+  pattern: '\bunserialize\s*\(\s*\w|yaml\.load\s*\([^)]*DEFAULT_FULL_SCHEMA'
+  if-file: 'node-serialize|serialize-to-js|js-yaml'
+  remediation: '改用 JSON.parse。'
+
+- id: pattern/express-session-insecure
+  framework: 'Node.js'
+  title: '会话密钥硬编码或 Cookie 不安全'
+  severity: medium
+  cwe: CWE-614
+  owasp: 'A05:2021'
+  languages: [javascript]
+  pattern: 'session\s*\(\s*\{[^}]*secret\s*:\s*["\'']|httpOnly\s*:\s*false'
+  remediation: '密钥走环境配置，开启 httpOnly/secure。'
+
+- id: pattern/dom-xss-sink
+  framework: 'Node.js'
+  title: 'DOM 写入动态 HTML'
+  severity: medium
+  cwe: CWE-79
+  owasp: 'A03:2021'
+  languages: [javascript, html]
+  pattern: '\.(innerHTML|outerHTML)\s*\+?=\s*[^"\'';\s]|document\.write\s*\(\s*[^"\'')]|v-html\s*='
+  remediation: '使用 textContent 或先净化。'
+
+- id: pattern/jsp-unescaped-el
+  framework: 'Java / Spring'
+  title: '模板未转义输出请求参数'
+  severity: high
+  cwe: CWE-79
+  owasp: 'A03:2021'
+  languages: [html]
+  pattern: '<%=\s*request\.getParameter|\$\{\s*param\.|th:utext\s*=|<#noescape>'
+  remediation: '使用 c:out / th:text。'
+
+- id: pattern/csharp-sql-concat
+  framework: 'C#'
+  title: '拼接 SQL (SqlCommand / FromSqlRaw)'
+  severity: high
+  cwe: CWE-89
+  owasp: 'A03:2021'
+  languages: [csharp]
+  pattern: '(new\s+(Sql|MySql|Npgsql|Oracle)Command|FromSqlRaw|ExecuteSqlRaw(Async)?)\s*\(\s*(\$"[^"]*\{|"[^"]*"\s*\+|string\.Format)'
+  remediation: '使用参数化查询。'
+
+- id: pattern/csharp-xxe
+  framework: 'C#'
+  title: 'XML 解析器允许 DTD'
+  severity: medium
+  cwe: CWE-611
+  owasp: 'A05:2021'
+  languages: [csharp]
+  pattern: 'DtdProcessing\s*=\s*DtdProcessing\.Parse|XmlResolver\s*=\s*new\s+XmlUrlResolver'
+  remediation: '禁用 DTD 并置空 XmlResolver。'
+
+- id: pattern/csharp-html-raw
+  framework: 'C#'
+  title: 'Html.Raw 输出未转义内容'
+  severity: medium
+  cwe: CWE-79
+  owasp: 'A03:2021'
+  languages: [csharp, html]
+  pattern: '@?Html\.Raw\s*\(\s*(Model|ViewBag|ViewData|Request|[a-z])'
+  remediation: '移除 Html.Raw 或先净化。'
+
+- id: pattern/csharp-request-validation-off
+  framework: 'C#'
+  title: '关闭请求校验或暴露详细错误'
+  severity: medium
+  cwe: CWE-16
+  owasp: 'A05:2021'
+  languages: [csharp, xml, config]
+  pattern: 'ValidateInput\s*\(\s*false\s*\)|validateRequest\s*=\s*"false"|customErrors\s+mode\s*=\s*"Off"|UseDeveloperExceptionPage\s*\(\s*\)'
+  remediation: '生产环境开启校验与自定义错误页。'
+
+- id: pattern/rust-sql-format
+  framework: 'Rust'
+  title: 'format! 拼接 SQL'
+  severity: high
+  cwe: CWE-89
+  owasp: 'A03:2021'
+  languages: [rust]
+  pattern: '(?i)(query|execute|sql_query|query_as|prepare)\w*\s*(::<[^>]*>)?\(\s*&?\s*format!\s*\('
+  remediation: '使用绑定参数。'
+
+- id: pattern/rust-shell-command
+  framework: 'Rust'
+  title: '经由 shell 执行命令'
+  severity: medium
+  cwe: CWE-78
+  owasp: 'A03:2021'
+  languages: [rust]
+  pattern: 'Command::new\s*\(\s*"(sh|bash|cmd|powershell)"'
+  remediation: '直接执行目标程序并逐个传参。'
+
+- id: pattern/rust-unchecked
+  framework: 'Rust'
+  title: '跳过边界或 UTF-8 检查的 unsafe 调用'
+  severity: low
+  cwe: CWE-119
+  owasp: 'A04:2021'
+  languages: [rust]
+  pattern: '\b(get_unchecked(_mut)?|from_utf8_unchecked|from_raw_parts(_mut)?)\s*\('
+  remediation: '优先使用带检查的接口。'
+
+- id: pattern/config-druid-console
+  framework: 'Java / Spring'
+  title: 'Druid 监控台对外开放'
+  severity: medium
+  cwe: CWE-306
+  owasp: 'A07:2021'
+  languages: [config]
+  pattern: 'stat-view-servlet\.enabled\s*=\s*true'
+  unless-file: 'login-password'
+  remediation: '限制访问来源并设置口令。'
+
+- id: pattern/config-h2-console
+  framework: 'Java / Spring'
+  title: '开启 H2 Web 控制台'
+  severity: high
+  cwe: CWE-489
+  owasp: 'A05:2021'
+  languages: [config]
+  pattern: 'spring\.h2\.console\.enabled\s*=\s*true|web-allow-others\s*[=:]\s*true'
+  remediation: '生产环境关闭 H2 控制台。'

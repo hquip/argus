@@ -211,6 +211,11 @@ export function FindingForm({ scan, file, range, existing, onDone, onClose }: { 
   );
 }
 
+/** Opens `place` the next time the scan's workbench is shown. */
+export function reveal(scanId: string, place: Place) {
+  views.set(scanId, visit(views.get(scanId) ?? EMPTY, place));
+}
+
 export function Workbench({ scan, reload, onDebug }: { scan: Scan; reload: () => void; onDebug: (start: DebugStart) => void }) {
   const role = useRole();
   const readOnly = role === "viewer";

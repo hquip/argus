@@ -1,5 +1,5 @@
 use argus_engine::{bench, osvdb, sarif, sbom, Options, Severity};
-use argus_server::workspace;
+use argus_server::{registry, workspace};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -90,6 +90,11 @@ enum Command {
         #[command(subcommand)]
         command: WorkspaceCommand,
     },
+    /// 管理扫描规则
+    Rules {
+        #[command(subcommand)]
+        command: RulesCommand,
+    },
     /// 用 OWASP Benchmark 测试集给引擎打分
     Benchmark {
         /// BenchmarkJava 仓库目录
@@ -114,6 +119,16 @@ struct Records {
     /// 租户 id
     #[arg(long)]
     tenant: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum RulesCommand {
+    /// 导入 Semgrep YAML 规则文件或 zip 规则包
+    ImportSemgrep {
+        path: PathBuf,
+        #[command(flatten)]
+        records: Records,
+    },
 }
 
 #[derive(Subcommand)]
@@ -146,6 +161,31 @@ enum WorkspaceCommand {
 enum ImportMode {
     New,
     Merge,
+}
+
+fn rules_command(command: RulesCommand) -> Result<(), Box<dyn std::error::Error>> {
+    let RulesCommand::ImportSemgrep { path, records } = command;
+    if std::fs::metadata(&path)?.len() > registry::MAX_PACK as u64 {
+        return Err("规则文件超过 8 MB".into());
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let report = registry::import_offline(
+        &records.data,
+        records.database_url.as_deref().filter(|u| !u.is_empty()),
+        records.tenant.as_deref(),
+        &name,
+        &std::fs::read(&path)?,
+    )?;
+    for skipped in &report.skipped {
+        eprintln!("跳过 {} {}：{}", skipped.file, skipped.id, skipped.reason);
+    }
+    println!(
+        "导入 {} 条规则（更新 {}），跳过 {} 条",
+        report.imported.len(),
+        report.updated,
+        report.skipped.len()
+    );
+    Ok(())
 }
 
 fn workspace_command(command: WorkspaceCommand) -> Result<(), Box<dyn std::error::Error>> {
@@ -313,6 +353,10 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 },
             };
             tokio::runtime::Runtime::new()?.block_on(argus_server::serve(config))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Rules { command } => {
+            rules_command(command)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Workspace { command } => {

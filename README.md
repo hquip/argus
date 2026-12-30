@@ -212,6 +212,23 @@ argus workspace import audit.zip --mode merge --target-scan <scan_id> --data arg
 
 命令行导入直接写数据目录，请先停止服务（运行中的服务缓存了记录）。合并只追加不覆盖：相同记录跳过；备注与书签笔记以 `[导入]` 追加；研判结论冲突时保留现有结论并在摘要中列出。非管理员导入的已批准豁免回到待审批。AI 研判意见、工单链接、运行时验证记录和基线标记不随包导出。压缩包未加密。
 
+## Semgrep 规则与框架规则包
+
+内置规则按框架分类（MyBatis、Fastjson、Shiro、ThinkPHP、Laravel、Django、GORM、JWT 等），在规则中心可按分类筛选。
+
+规则中心的“导入 Semgrep 规则”接受单个 YAML 或 zip 规则包，完全离线执行：
+
+```bash
+argus rules import-semgrep ./rules.zip --data argus-data
+curl -H 'X-Argus: 1' --data-binary @rules.yaml 'http://127.0.0.1:7878/api/rules/import/semgrep?name=rules.yaml'
+```
+
+支持 `pattern`、`patterns`、`pattern-either`、`pattern-not`、`pattern-inside`、`pattern-not-inside`、`pattern-regex`、`pattern-not-regex`、`metavariable-regex`、`$VAR` 与 `...`。其它写法（`mode: taint`、`metavariable-comparison`、深度匹配 `<... ...>`、`paths` 等）按规则跳过并给出原因。匹配基于语法树，不做 Semgrep 的常量传播与等价改写，结果可能与 Semgrep 不完全一致。CLI 直接写数据目录，服务运行中请导入后重启。
+
+## 手工审计清单
+
+扫描详情的“审计清单”页提供六类检查项（待审 / 通过 / 存在风险 / 不适用、审计笔记、按 CWE 关联的发现），按项目保存，并随离线工作区导出、还原与合并。
+
 ## 增量扫描
 
 CLI 用 `--incremental --base <ref>`，API 在 `POST /api/scans` 里传 `base_ref`（别名 `base_commit`）、`head_ref`（仅 Git 仓库）、

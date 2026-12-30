@@ -169,6 +169,42 @@ pub struct Evidence {
     pub created_at: u64,
 }
 
+/// How far an auditor got with one checklist item.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Review {
+    #[default]
+    Pending,
+    Passed,
+    Risk,
+    NotApplicable,
+}
+
+impl Review {
+    pub fn id(self) -> &'static str {
+        match self {
+            Review::Pending => "pending",
+            Review::Passed => "passed",
+            Review::Risk => "risk",
+            Review::NotApplicable => "not_applicable",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Mark {
+    pub status: Review,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub by: String,
+    #[serde(default)]
+    pub at: u64,
+}
+
+/// Marks by checklist item id; items never touched are absent.
+pub type Checklist = std::collections::BTreeMap<String, Mark>;
+
 /// A line an auditor pinned, shared by every scan of the project.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Bookmark {
@@ -502,6 +538,26 @@ impl Store {
         let out = change(&mut all);
         self.db
             .save(Kind::Bookmarks, &projects::id_of(project), &all)?;
+        Ok(out)
+    }
+
+    pub fn checklist(&self, project: &str) -> io::Result<Checklist> {
+        Ok(self
+            .db
+            .load(Kind::Checklists, &projects::id_of(project))?
+            .unwrap_or_default())
+    }
+
+    pub fn change_checklist<T>(
+        &self,
+        project: &str,
+        change: impl FnOnce(&mut Checklist) -> T,
+    ) -> io::Result<T> {
+        let _held = self.lock();
+        let mut all = self.checklist(project)?;
+        let out = change(&mut all);
+        self.db
+            .save(Kind::Checklists, &projects::id_of(project), &all)?;
         Ok(out)
     }
 

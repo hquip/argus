@@ -1,11 +1,14 @@
 //! The Rules Center: persisted custom rules and on/off switches, plus its API.
 
 use crate::auth::AuditDetail;
-use crate::db::{Db, Kind};
+use crate::db::{Db, Kind, DEFAULT_TENANT};
 use crate::tenant::Tenant;
+use crate::workspace::open_offline;
 use crate::{bad, ApiError, ApiResult, Shared};
+use argus_engine::semgrep::{self, Skipped};
 use argus_engine::{RuleInfo, RuleKind, RuleSet, RuleSpec, MAX_CUSTOM_TAINT};
-use axum::extract::{Extension, Path as UrlPath, State};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Extension, Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -13,9 +16,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 const MAX_RULES: usize = 200;
+const MAX_IMPORTED: usize = 2000;
+/// Largest rule file or zip accepted for import.
+pub const MAX_PACK: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Saved {
@@ -36,6 +43,19 @@ pub struct Entry {
     rule: RuleInfo,
     source: &'static str,
     enabled: bool,
+}
+
+/// What an import did.
+#[derive(Debug, Default, Serialize)]
+pub struct Imported {
+    pub imported: Vec<String>,
+    /// Ids that already existed and were replaced.
+    pub updated: usize,
+    pub skipped: Vec<Skipped>,
+}
+
+fn imported_id(id: &str) -> bool {
+    id.starts_with("semgrep/")
 }
 
 fn not_found() -> ApiError {
@@ -96,7 +116,11 @@ impl Registry {
         let saved = self.lock();
         let custom = saved.custom.values().filter_map(|yaml| {
             let spec = argus_engine::parse_rule(yaml).ok()?;
-            Some((RuleInfo::custom(&spec, yaml), "custom"))
+            let source = match imported_id(&spec.id) {
+                true => "semgrep",
+                false => "custom",
+            };
+            Some((RuleInfo::custom(&spec, yaml), source))
         });
         self.builtin
             .iter()
@@ -138,7 +162,9 @@ impl Registry {
                 None if saved.custom.contains_key(&id) => {
                     return Err(ApiError(StatusCode::CONFLICT, "规则 id 已存在".into()));
                 }
-                None if saved.custom.len() >= MAX_RULES => {
+                None if !imported_id(&id)
+                    && saved.custom.keys().filter(|k| !imported_id(k)).count() >= MAX_RULES =>
+                {
                     return Err(bad("自定义规则数量已达上限"));
                 }
                 None => {}
@@ -157,12 +183,64 @@ impl Registry {
         })?;
         self.entry(&id)
     }
+
+    /// Adds every supported rule of a Semgrep file or zip, replacing same ids.
+    pub(crate) fn import_semgrep(&self, name: &str, data: &[u8]) -> ApiResult<Imported> {
+        let pack = semgrep::read_pack(name, data).map_err(|e| bad(&e))?;
+        let mut report = Imported {
+            skipped: pack.skipped,
+            ..Imported::default()
+        };
+        self.change(|saved| {
+            for (id, yaml) in pack.rules {
+                if report.imported.contains(&id) {
+                    report.skipped.push(Skipped {
+                        file: name.to_string(),
+                        id,
+                        reason: "规则包内 id 重复".into(),
+                    });
+                    continue;
+                }
+                if saved.custom.insert(id.clone(), yaml).is_some() {
+                    report.updated += 1;
+                }
+                report.imported.push(id);
+            }
+            if saved.custom.keys().filter(|k| imported_id(k)).count() > MAX_IMPORTED {
+                return Err(bad("导入的规则数量已达上限 (2000)"));
+            }
+            Ok(())
+        })?;
+        Ok(report)
+    }
+}
+
+/// `argus rules import-semgrep`.
+pub fn import_offline(
+    data: &Path,
+    database_url: Option<&str>,
+    tenant: Option<&str>,
+    name: &str,
+    pack: &[u8],
+) -> io::Result<Imported> {
+    let (t, _) = open_offline(data, database_url, tenant.unwrap_or(DEFAULT_TENANT))?;
+    let report = t
+        .rules
+        .import_semgrep(name, pack)
+        .map_err(|e| io::Error::other(e.1))?;
+    let detail = format!("semgrep {name}: {} 条", report.imported.len());
+    t.db.audit_append("cli", "rule.import", name, &detail)?;
+    Ok(report)
 }
 
 pub(crate) fn routes() -> Router<Shared> {
     Router::new()
         .route("/api/rules", get(list).post(create))
         .route("/api/rules/test", post(test))
+        .route(
+            "/api/rules/import/semgrep",
+            post(import).layer(DefaultBodyLimit::max(MAX_PACK)),
+        )
         .route(
             "/api/rules/{ns}/{name}",
             get(inspect).put(update).delete(remove),
@@ -172,6 +250,30 @@ pub(crate) fn routes() -> Router<Shared> {
 
 async fn list(Extension(t): Extension<Arc<Tenant>>) -> Json<Value> {
     Json(json!({ "rules": t.rules.entries() }))
+}
+
+#[derive(Deserialize)]
+struct ImportParams {
+    name: Option<String>,
+}
+
+/// The body is the rule file or zip itself.
+async fn import(
+    Extension(t): Extension<Arc<Tenant>>,
+    Query(params): Query<ImportParams>,
+    body: Bytes,
+) -> ApiResult<(Extension<AuditDetail>, Json<Imported>)> {
+    let name = params.name.unwrap_or_else(|| "rules.yaml".into());
+    let name: String = name.chars().take(120).collect();
+    let report = tokio::task::spawn_blocking(move || t.rules.import_semgrep(&name, &body))
+        .await
+        .map_err(|_| io::Error::other("rule import panicked"))??;
+    let detail = AuditDetail(format!(
+        "semgrep 导入 {} 条，跳过 {} 条",
+        report.imported.len(),
+        report.skipped.len()
+    ));
+    Ok((Extension(detail), Json(report)))
 }
 
 async fn inspect(

@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import { api, SEVERITIES, SEVERITY_LABEL, type Finding, type Rule, type RuleKind, type Severity } from "./api";
+import { api, SEVERITIES, SEVERITY_LABEL, type Finding, type Rule, type RuleImport, type RuleKind, type Severity } from "./api";
 import { useLoad } from "./pages";
 import { Empty, Icon, SeverityBadge } from "./ui";
 import { useRole } from "./session";
@@ -16,11 +16,15 @@ const LANGUAGES: Record<string, string> = {
   rust: "Rust",
   kotlin: "Kotlin",
   dockerfile: "Dockerfile",
+  xml: "XML",
+  config: "配置文件",
+  html: "页面模板",
+  generic: "任意文本",
   kubernetes: "Kubernetes",
   terraform: "Terraform",
 };
 const KINDS: Record<RuleKind, string> = { pattern: "模式规则", taint: "污点规则", secret: "密钥检测", iac: "配置审计" };
-const SOURCES = { builtin: "内置", custom: "自定义" };
+const SOURCES = { builtin: "内置", custom: "自定义", semgrep: "Semgrep" };
 
 const TEMPLATES = {
   pattern: {
@@ -76,6 +80,9 @@ export function Rules() {
   const [source, setSource] = useState("");
   const [kind, setKind] = useState("");
   const [query, setQuery] = useState("");
+  const [framework, setFramework] = useState("");
+  const [imported, setImported] = useState<RuleImport>();
+  const [failure, setFailure] = useState("");
   const [selected, setSelected] = useState<string>();
 
   const rules = data?.rules ?? [];
@@ -85,7 +92,8 @@ export function Rules() {
       (!language || r.languages.includes(language)) &&
       (!source || r.source === source) &&
       (!kind || r.kind === kind) &&
-      (!text || [r.id, r.title, r.cwe, r.owasp].join(" ").toLowerCase().includes(text)),
+      (!framework || r.framework === framework) &&
+      (!text || [r.id, r.title, r.cwe, r.owasp, r.framework].join(" ").toLowerCase().includes(text)),
   );
   const shown = matching.filter((r) => !severity || r.severity === severity);
   const draft = selected && isDraft(selected) ? selected : undefined;
@@ -94,17 +102,56 @@ export function Rules() {
   if (!data) return error ? <div className="alert">{error}</div> : <Empty>加载中…</Empty>;
   const enabled = rules.filter((r) => r.enabled).length;
   const custom = rules.filter((r) => r.source === "custom").length;
+  const semgrep = rules.filter((r) => r.source === "semgrep").length;
+  const frameworks = [...new Set(rules.map((r) => r.framework))].sort();
+  const importPack = (file: File) => {
+    setImported(undefined);
+    setFailure("");
+    api.importSemgrep(file)
+      .then((report) => {
+        setImported(report);
+        setSelected(report.imported[0]);
+        setSource("semgrep");
+        reload();
+      })
+      .catch((e: Error) => setFailure(e.message));
+  };
 
   return (
     <div className="stack rules">
       <div className="rules-head">
         <span className="muted">
-          共 {rules.length} 条规则 · 启用 {enabled} · 自定义 {custom}
+          共 {rules.length} 条规则 · 启用 {enabled} · 自定义 {custom} · Semgrep {semgrep}
         </span>
+        {admin && (
+          <label className="btn">
+            <Icon name="download" /> 导入 Semgrep 规则
+            <input
+              type="file"
+              accept=".yml,.yaml,.zip"
+              hidden
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (file) importPack(file);
+              }}
+            />
+          </label>
+        )}
         {admin && <button className="btn" onClick={() => setSelected("pattern")}><Icon name="plus" /> 模式规则</button>}
         {admin && <button className="btn" onClick={() => setSelected("taint")}><Icon name="plus" /> 污点规则</button>}
       </div>
-      {error && <div className="alert">{error}</div>}
+      {(error || failure) && <div className="alert">{error || failure}</div>}
+      {imported && (
+        <div className="alert warn import-report" role="status">
+          <b>已导入 {imported.imported.length} 条规则（更新 {imported.updated}），跳过 {imported.skipped.length} 条</b>
+          {imported.skipped.length > 0 && (
+            <ul>
+              {imported.skipped.map((s, i) => <li key={i}><code>{s.id || s.file}</code> {s.reason}</li>)}
+            </ul>
+          )}
+        </div>
+      )}
       <div className="filters">
         <div className="pills">
           <button className={severity ? "" : "on"} onClick={() => setSeverity(undefined)}>全部<b>{matching.length}</b></button>
@@ -116,6 +163,10 @@ export function Rules() {
             </button>
           ))}
         </div>
+        <select value={framework} onChange={(e) => setFramework(e.target.value)} aria-label="框架分类">
+          <option value="">全部框架 / 分类</option>
+          {frameworks.map((f) => <option key={f} value={f}>{f}（{rules.filter((r) => r.framework === f).length}）</option>)}
+        </select>
         <select value={language} onChange={(e) => setLanguage(e.target.value)} aria-label="语言">
           <option value="">全部语言</option>
           {Object.entries(LANGUAGES).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
@@ -141,7 +192,8 @@ export function Rules() {
               <span className="item-title">{r.title}</span>
               <span className="item-loc">{r.id}</span>
               <span className="item-meta">
-                <span>{KINDS[r.kind]}</span>
+                <span>{r.framework} · {KINDS[r.kind]}</span>
+                {r.source === "semgrep" && <span className="tag semgrep">Semgrep</span>}
                 {!r.enabled ? <span className="tag">停用</span> : r.source === "custom" && <span className="tag">自定义</span>}
               </span>
             </button>
@@ -171,7 +223,7 @@ export function Rules() {
 function RuleDetail({ rule, draft, onChanged }: { rule?: Rule; draft?: Draft; onChanged: (id?: string) => void }) {
   const role = useRole();
   const admin = role === "admin";
-  const editable = !rule || (admin && rule.source === "custom");
+  const editable = !rule || (admin && rule.source !== "builtin");
   const languages = rule?.languages.length ? rule.languages : Object.keys(LANGUAGES);
   const [yaml, setYaml] = useState(rule?.yaml ?? TEMPLATES[draft!].yaml);
   const [language, setLanguage] = useState(draft ? TEMPLATES[draft].language : languages.includes("python") ? "python" : languages[0]);
@@ -212,6 +264,7 @@ function RuleDetail({ rule, draft, onChanged }: { rule?: Rule; draft?: Draft; on
               <SeverityBadge severity={rule.severity} />
               <span className="chip">{KINDS[rule.kind]}</span>
               <span className="chip">{SOURCES[rule.source]}</span>
+              {rule.framework !== SOURCES[rule.source] && <span className="chip">{rule.framework}</span>}
               {rule.cwe && <span className="chip">{rule.cwe}</span>}
               {rule.owasp && <span className="chip">OWASP {rule.owasp}</span>}
             </div>

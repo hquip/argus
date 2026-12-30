@@ -40,6 +40,8 @@ pub enum Kind {
     Bookmarks,
     /// Metadata of the screenshots attached to findings, per project.
     Evidence,
+    /// Manual audit checklist progress, per project.
+    Checklists,
     /// Shared by all tenants, like users and sessions.
     Tenants,
 }
@@ -70,6 +72,7 @@ impl Kind {
             Kind::Proofs => "proofs",
             Kind::Bookmarks => "bookmarks",
             Kind::Evidence => "evidence",
+            Kind::Checklists => "checklists",
             Kind::Tenants => "tenants",
         }
     }
@@ -185,6 +188,8 @@ const MIGRATIONS: &[&str] = &[
        tenant_id TEXT NOT NULL DEFAULT 'default', PRIMARY KEY (tenant_id, id));",
     "CREATE TABLE evidence (id TEXT NOT NULL, body JSONB NOT NULL,
        tenant_id TEXT NOT NULL DEFAULT 'default', PRIMARY KEY (tenant_id, id));",
+    "CREATE TABLE checklists (id TEXT NOT NULL, body JSONB NOT NULL,
+       tenant_id TEXT NOT NULL DEFAULT 'default', PRIMARY KEY (tenant_id, id));",
 ];
 
 fn failed(e: postgres::Error) -> io::Error {
@@ -293,7 +298,8 @@ fn file_path(dir: &Path, kind: Kind, id: &str) -> io::Result<PathBuf> {
         | Kind::Tickets
         | Kind::Proofs
         | Kind::Bookmarks
-        | Kind::Evidence => dir.join(format!("{}/{id}.json", kind.table())),
+        | Kind::Evidence
+        | Kind::Checklists => dir.join(format!("{}/{id}.json", kind.table())),
         Kind::Triage
         | Kind::Rules
         | Kind::AiSettings
