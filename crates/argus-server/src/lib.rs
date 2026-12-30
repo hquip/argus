@@ -5,21 +5,27 @@ mod auth;
 mod checklist;
 mod compliance;
 pub mod dap;
+mod dashboard;
 mod db;
 mod debugger;
+mod doc;
+mod docx;
 mod evidence;
+pub mod export;
 mod hooks;
 mod intake;
 mod integrations;
 mod jdwp;
 pub mod objects;
 mod osv;
+mod pdf;
 pub mod pgtls;
 mod pipeline;
 mod projects;
 pub mod queue;
 pub mod registry;
 mod report;
+mod retest;
 mod runtime;
 pub mod secrets;
 mod sso;
@@ -586,6 +592,7 @@ async fn overview(Extension(t): Extension<Arc<Tenant>>) -> Json<Value> {
             continue;
         }
         let triage = t.store.triage(&scan.project);
+        let retests = t.store.retests(&scan.project).unwrap_or_default();
         for (lang, lines) in &scan.languages {
             *languages.entry(lang.clone()).or_default() += lines;
         }
@@ -595,7 +602,9 @@ async fn overview(Extension(t): Extension<Arc<Tenant>>) -> Json<Value> {
                 .map(|t| t.status)
                 .unwrap_or_default();
             *status.entry(wire(&s)).or_default() += 1;
-            if !matches!(s, Status::Open | Status::Confirmed) {
+            if s == Status::FalsePositive
+                || store::closed(triage.get(&b.fingerprint), retests.get(&b.fingerprint))
+            {
                 continue;
             }
             *severity.entry(wire(&b.severity)).or_default() += 1;
@@ -637,6 +646,7 @@ async fn get_scan(
     let triage = t.store.triage(&scan.project);
     let mut body = summary(&scan, &triage);
     if scan.state == ScanState::Done {
+        let retests = t.store.retests(&scan.project)?;
         let result = t.store.result(&id)?;
         let opinions = t.ai.opinions(&id);
         let tickets = integrations::linked(&t, &scan.project)?;
@@ -650,6 +660,7 @@ async fn get_scan(
                 let t = triage.get(&f.fingerprint).cloned().unwrap_or_default();
                 v["status"] = json!(t.status);
                 v["note"] = json!(t.note);
+                v["retest"] = json!(retests.get(&f.fingerprint));
                 v["ai"] = json!(opinions.get(&f.fingerprint));
                 v["linked_tickets"] = json!(tickets.get(&f.fingerprint));
                 v["runtime_proof"] = json!(proofs.get(&f.fingerprint));
@@ -761,35 +772,6 @@ async fn triage(
     Ok((
         StatusCode::NO_CONTENT,
         axum::Extension(AuditDetail(detail.chars().take(600).collect())),
-    )
-        .into_response())
-}
-
-async fn export_report(
-    State(app): State<Shared>,
-    Extension(t): Extension<Arc<Tenant>>,
-    UrlPath(id): UrlPath<String>,
-) -> ApiResult<Response> {
-    let scan = find(&t, &id)?;
-    if scan.state != ScanState::Done {
-        return Err(bad("扫描尚未完成"));
-    }
-    let result = t.store.result(&id)?;
-    let triage = t.store.triage(&scan.project);
-    let html = report::render(&report::Input {
-        scan: &scan,
-        result: &result,
-        triage: &triage,
-        diff: projects::diff(&t, &scan)?,
-        gate: hooks::evaluate(&t, &scan)?,
-        evidence: evidence::embedded(app, t.clone(), scan.project.clone()).await?,
-    });
-    Ok((
-        [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CONTENT_SECURITY_POLICY, report::CSP),
-        ],
-        html,
     )
         .into_response())
 }
@@ -987,6 +969,7 @@ fn action_of(method: &Method, path: &str) -> Option<&'static str> {
             }
         }
         p if p.ends_with("/checklist") => "checklist.update",
+        p if p.ends_with("/retest") => "finding.retest",
         "/api/workspace/import" => "workspace.import",
         "/api/settings/sso" => "settings.sso",
         "/api/settings/osv-db/import" => "osv.import",
@@ -1139,7 +1122,6 @@ fn assemble(config: Config, queue: Option<Queue>) -> io::Result<(Router, Shared)
         .route("/api/scans/{id}/sarif", get(export_sarif))
         .route("/api/scans/{id}/sbom.cdx.json", get(export_cyclonedx))
         .route("/api/scans/{id}/sbom.spdx.json", get(export_spdx))
-        .route("/api/scans/{id}/report.html", get(export_report))
         .merge(auth::routes())
         .merge(projects::routes())
         .merge(hooks::routes())
@@ -1154,6 +1136,9 @@ fn assemble(config: Config, queue: Option<Queue>) -> io::Result<(Router, Shared)
         .merge(debugger::routes())
         .merge(workbench::routes())
         .merge(checklist::routes())
+        .merge(retest::routes())
+        .merge(dashboard::routes())
+        .merge(export::routes())
         .merge(evidence::routes())
         .merge(workspace::routes())
         .merge(runtime::routes())

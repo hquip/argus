@@ -169,6 +169,55 @@ pub struct Evidence {
     pub created_at: u64,
 }
 
+/// Where the remediation of one finding stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetestState {
+    /// 待整改
+    #[default]
+    Pending,
+    /// 已提交修复
+    Submitted,
+    /// 复测通过
+    Passed,
+    /// 复测未通过
+    Failed,
+}
+
+impl RetestState {
+    pub fn label(self) -> &'static str {
+        match self {
+            RetestState::Pending => "待整改",
+            RetestState::Submitted => "已提交修复",
+            RetestState::Passed => "复测通过",
+            RetestState::Failed => "复测未通过",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Retest {
+    pub status: RetestState,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub verifier: String,
+    #[serde(default)]
+    pub at: u64,
+}
+
+/// Retests by finding fingerprint, per project.
+pub type Retests = std::collections::BTreeMap<String, Retest>;
+
+/// Whether a finding counts as remediated. A retest outranks the triage status.
+pub fn closed(triage: Option<&Triage>, retest: Option<&Retest>) -> bool {
+    match retest.map(|r| r.status).unwrap_or_default() {
+        RetestState::Passed => true,
+        RetestState::Submitted | RetestState::Failed => false,
+        RetestState::Pending => triage.is_some_and(|t| t.status == Status::Fixed),
+    }
+}
+
 /// How far an auditor got with one checklist item.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -187,6 +236,15 @@ impl Review {
             Review::Passed => "passed",
             Review::Risk => "risk",
             Review::NotApplicable => "not_applicable",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Review::Pending => "待审",
+            Review::Passed => "通过",
+            Review::Risk => "存在风险",
+            Review::NotApplicable => "不适用",
         }
     }
 }
@@ -558,6 +616,26 @@ impl Store {
         let out = change(&mut all);
         self.db
             .save(Kind::Checklists, &projects::id_of(project), &all)?;
+        Ok(out)
+    }
+
+    pub fn retests(&self, project: &str) -> io::Result<Retests> {
+        Ok(self
+            .db
+            .load(Kind::Retests, &projects::id_of(project))?
+            .unwrap_or_default())
+    }
+
+    pub fn change_retests<T>(
+        &self,
+        project: &str,
+        change: impl FnOnce(&mut Retests) -> T,
+    ) -> io::Result<T> {
+        let _held = self.lock();
+        let mut all = self.retests(project)?;
+        let out = change(&mut all);
+        self.db
+            .save(Kind::Retests, &projects::id_of(project), &all)?;
         Ok(out)
     }
 

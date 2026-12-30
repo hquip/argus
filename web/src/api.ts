@@ -38,8 +38,34 @@ export interface Finding {
   diff?: "new" | "existing";
   status: Status;
   note: string;
+  retest?: Retest | null;
   waiver?: { id: string; status: WaiverState; scope: WaiverScope; expires_at: number } | null;
   runtime_proof?: RuntimeProof | null;
+}
+
+export type RetestState = "pending" | "submitted" | "passed" | "failed";
+export const RETEST_STATES: RetestState[] = ["pending", "submitted", "passed", "failed"];
+export const RETEST_LABEL: Record<RetestState, string> = { pending: "待整改", submitted: "已提交修复", passed: "复测通过", failed: "复测未通过" };
+export interface Retest {
+  status: RetestState;
+  note: string;
+  verifier: string;
+  at: number;
+}
+
+export interface Metrics {
+  projects: number;
+  scans: number;
+  open_critical: number;
+  open_high: number;
+  closed: number;
+  tracked: number;
+  closure_rate: number;
+  checklist_progress: number;
+  trend: (Record<Severity, number> & { at: number; scan_id: string; project: string })[];
+  ranking: (Record<Severity, number> & { project: string; scan_id: string; score: number; closed: number; tracked: number; checklist: number })[];
+  cwes: { name: string; count: number }[];
+  categories: Partial<Record<Category, number>>;
 }
 
 export type DapPreset = "python" | "go" | "node" | "java";
@@ -465,6 +491,7 @@ export interface ImportSummary {
   bookmarks: MergeCount;
   evidence: MergeCount;
   waivers: MergeCount;
+  retests: MergeCount;
   checklist: MergeCount;
   notes: string[];
 }
@@ -650,6 +677,9 @@ export const api = {
   projects: () => request<{ projects: Project[] }>("/api/projects"),
   setBaseline: (id: string, on: boolean) => request<void>(`/api/scans/${id}/baseline`, { method: on ? "PUT" : "DELETE" }),
   overview: () => request<Overview>("/api/overview"),
+  metrics: () => request<Metrics>("/api/dashboard/metrics"),
+  retest: (scan: string, fingerprint: string, status: RetestState, note: string) =>
+    request<Retest>(`/api/scans/${scan}/findings/${fingerprint}/retest`, { method: "PUT", body: JSON.stringify({ status, note }) }),
   scans: () => request<Scan[]>("/api/scans"),
   scan: (id: string) => request<Scan>(`/api/scans/${id}`),
   remove: (id: string) => request<void>(`/api/scans/${id}`, { method: "DELETE" }),

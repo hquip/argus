@@ -2,7 +2,7 @@ import { useState } from "react";
 import { api, type ImportSummary, type Scan } from "./api";
 import { Icon } from "./ui";
 
-const KINDS = [["findings", "发现项"], ["triage", "研判"], ["bookmarks", "书签"], ["evidence", "证据截图"], ["waivers", "豁免"], ["checklist", "审计清单"]] as const;
+const KINDS = [["findings", "发现项"], ["triage", "研判"], ["bookmarks", "书签"], ["evidence", "证据截图"], ["waivers", "豁免"], ["checklist", "审计清单"], ["retests", "复测记录"]] as const;
 
 export function ImportResult({ summary }: { summary: ImportSummary }) {
   return (

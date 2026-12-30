@@ -12,10 +12,8 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
-use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 
@@ -197,26 +195,6 @@ pub(crate) async fn discard(
     blocking(move || {
         gone.iter()
             .try_for_each(|e| app.objects.delete(&key(&t, &project, &e.id)))
-    })
-    .await
-}
-
-/// Every screenshot of the project as a data URI, for reports read offline.
-pub(crate) async fn embedded(
-    app: Shared,
-    t: Arc<Tenant>,
-    project: String,
-) -> io::Result<HashMap<String, Vec<(String, String)>>> {
-    blocking(move || {
-        let mut out: HashMap<String, Vec<(String, String)>> = HashMap::new();
-        for e in t.store.evidence(&project)? {
-            let Some(data) = app.objects.get(&key(&t, &project, &e.id))? else {
-                continue;
-            };
-            let uri = format!("data:{};base64,{}", e.mime, STANDARD.encode(data));
-            out.entry(e.fingerprint).or_default().push((e.name, uri));
-        }
-        Ok(out)
     })
     .await
 }

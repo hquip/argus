@@ -93,7 +93,7 @@ fn applies(standard: Standard, control: &Control, f: &Finding) -> bool {
 
 #[derive(Serialize)]
 #[serde(rename_all = "lowercase")]
-enum Verdict {
+pub(crate) enum Verdict {
     Pass,
     Warning,
     Fail,
@@ -102,48 +102,48 @@ enum Verdict {
 }
 
 #[derive(Serialize)]
-struct Item {
-    fingerprint: String,
-    title: String,
-    severity: Severity,
-    location: String,
-    waived: bool,
-    fails: bool,
+pub(crate) struct Item {
+    pub(crate) fingerprint: String,
+    pub(crate) title: String,
+    pub(crate) severity: Severity,
+    pub(crate) location: String,
+    pub(crate) waived: bool,
+    pub(crate) fails: bool,
 }
 
 #[derive(Serialize)]
-struct Outcome {
-    id: &'static str,
-    name: &'static str,
-    status: Verdict,
-    fail: usize,
-    warning: usize,
-    findings: Vec<Item>,
+pub(crate) struct Outcome {
+    pub(crate) id: &'static str,
+    pub(crate) name: &'static str,
+    pub(crate) status: Verdict,
+    pub(crate) fail: usize,
+    pub(crate) warning: usize,
+    pub(crate) findings: Vec<Item>,
 }
 
 #[derive(Default, Serialize)]
-struct Summary {
-    pass: usize,
-    warning: usize,
-    fail: usize,
-    manual: usize,
+pub(crate) struct Summary {
+    pub(crate) pass: usize,
+    pub(crate) warning: usize,
+    pub(crate) fail: usize,
+    pub(crate) manual: usize,
     /// Open findings no control of this standard covers.
-    unmapped: usize,
+    pub(crate) unmapped: usize,
 }
 
 #[derive(Serialize)]
-pub struct Assessment {
-    standard: Standard,
-    title: &'static str,
-    scan: String,
-    project: String,
-    summary: Summary,
-    controls: Vec<Outcome>,
+pub(crate) struct Assessment {
+    pub(crate) standard: Standard,
+    pub(crate) title: &'static str,
+    pub(crate) scan: String,
+    pub(crate) project: String,
+    pub(crate) summary: Summary,
+    pub(crate) controls: Vec<Outcome>,
 }
 
 /// Open critical and high findings fail a control; lower ones and waived ones
 /// leave a warning. Dismissed and fixed findings do not count.
-fn assess(t: &Tenant, scan: &Scan, standard: Standard) -> ApiResult<Assessment> {
+pub(crate) fn assess(t: &Tenant, scan: &Scan, standard: Standard) -> ApiResult<Assessment> {
     if scan.state != ScanState::Done {
         return Err(bad("扫描尚未完成"));
     }
@@ -241,7 +241,7 @@ th{background:#f3f4f6}
 @media print{@page{size:A4;margin:14mm}*{-webkit-print-color-adjust:exact;print-color-adjust:exact}
  body{max-width:none;padding:0;font-size:12px}h2{break-after:avoid}tr{break-inside:avoid}}";
 
-fn verdict(v: &Verdict) -> (&'static str, &'static str) {
+pub(crate) fn verdict(v: &Verdict) -> (&'static str, &'static str) {
     match v {
         Verdict::Pass => ("pass", "通过"),
         Verdict::Warning => ("warning", "警告"),

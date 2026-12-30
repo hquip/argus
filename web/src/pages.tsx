@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, CATEGORY_LABEL, formatTime, SEVERITIES, SEVERITY_LABEL, STATUSES, STATUS_LABEL, type Category, type Overview, type Scan } from "./api";
 import { useTheme } from "./theme";
+import { AssetDashboard } from "./assets";
 import { Card, Empty, Icon, SeverityBar, SeverityCounts, StateBadge } from "./ui";
 import { useRole } from "./session";
 
@@ -160,6 +161,7 @@ export function Dashboard({ onNew }: { onNew: () => void }) {
     ];
     return (
       <div className="stack">
+        <AssetDashboard />
         <section className="card lead">
           <div className="lead-main">
             <div className="total">
@@ -202,6 +204,7 @@ export function Dashboard({ onNew }: { onNew: () => void }) {
   ];
   return (
     <div className="stack">
+        <AssetDashboard />
       <section className="summary">
         <div className="stats">
           {stats.map((s) => (

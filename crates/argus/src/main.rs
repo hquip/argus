@@ -1,5 +1,5 @@
 use argus_engine::{bench, osvdb, sarif, sbom, Options, Severity};
-use argus_server::{registry, workspace};
+use argus_server::{export, registry, workspace};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -90,6 +90,22 @@ enum Command {
         #[command(subcommand)]
         command: WorkspaceCommand,
     },
+    /// 导出一次扫描的正式审计报告（读写数据目录）
+    Report {
+        scan_id: String,
+        #[arg(long, value_enum, default_value = "docx")]
+        format: ReportFormat,
+        #[arg(long, short)]
+        output: PathBuf,
+        #[arg(long)]
+        include_false_positives: bool,
+        #[arg(long)]
+        no_checklist: bool,
+        #[arg(long)]
+        no_routes: bool,
+        #[command(flatten)]
+        records: Records,
+    },
     /// 管理扫描规则
     Rules {
         #[command(subcommand)]
@@ -106,6 +122,13 @@ enum Command {
         #[arg(long)]
         json: Option<PathBuf>,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ReportFormat {
+    Html,
+    Docx,
+    Pdf,
 }
 
 #[derive(Args)]
@@ -475,6 +498,37 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
             });
             let failed = threshold.is_some_and(|t| result.findings.iter().any(|f| f.severity <= t));
             Ok(ExitCode::from(failed as u8))
+        }
+        Command::Report {
+            scan_id,
+            format,
+            output,
+            include_false_positives,
+            no_checklist,
+            no_routes,
+            records,
+        } => {
+            let format = match format {
+                ReportFormat::Html => export::Format::Html,
+                ReportFormat::Docx => export::Format::Docx,
+                ReportFormat::Pdf => export::Format::Pdf,
+            };
+            let choices = export::Choices {
+                exclude_false_positives: !include_false_positives,
+                checklist: !no_checklist,
+                routes: !no_routes,
+            };
+            let report = export::report_offline(
+                &records.data,
+                records.database_url.as_deref().filter(|u| !u.is_empty()),
+                records.tenant.as_deref(),
+                &scan_id,
+                format,
+                choices,
+            )?;
+            std::fs::write(&output, report)?;
+            println!("已导出报告: {}", output.display());
+            Ok(ExitCode::SUCCESS)
         }
         Command::Benchmark { suite, split, json } => {
             let split = match split {

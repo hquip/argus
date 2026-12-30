@@ -6,7 +6,10 @@ use crate::auth::{Actor, Role};
 use crate::db::{Db, Kind, DEFAULT_TENANT};
 use crate::objects::{self, Objects};
 use crate::secrets::Vault;
-use crate::store::{self, Bookmark, Checklist, Evidence, Review, Scan, ScanState, Status, Triage};
+use crate::store::{
+    self, Bookmark, Checklist, Evidence, RetestState, Retests, Review, Scan, ScanState, Status,
+    Triage,
+};
 use crate::tenant::{Tenant, Tenants};
 use crate::waivers::{self, Waiver};
 use crate::{bad, evidence, find, ApiResult, AuditDetail, Shared};
@@ -70,6 +73,7 @@ pub struct Summary {
     pub evidence: Count,
     pub waivers: Count,
     pub checklist: Count,
+    pub retests: Count,
     /// Why records were left out or kept as they were.
     pub notes: Vec<String>,
 }
@@ -131,6 +135,9 @@ fn export(t: &Tenant, objects: &Objects, id: &str, include_source: bool) -> io::
         "checklist.json",
         &serde_json::to_vec_pretty(&t.store.checklist(&scan.project)?)?,
     )?;
+    let mut retests = t.store.retests(&scan.project)?;
+    retests.retain(|fp, _| known.contains(fp.as_str()));
+    add("retests.json", &serde_json::to_vec_pretty(&retests)?)?;
     let project = crate::projects::id_of(&scan.project);
     let mut carried = Vec::new();
     for shot in shots {
@@ -179,7 +186,7 @@ impl Bundle {
 }
 
 /// The source files of a snapshot, refusing oversized ones.
-fn unpack_source(data: &[u8]) -> io::Result<BTreeMap<String, String>> {
+pub(crate) fn unpack_source(data: &[u8]) -> io::Result<BTreeMap<String, String>> {
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(data));
     let mut files = BTreeMap::new();
     let mut total = 0;
@@ -233,6 +240,7 @@ fn import(by: &Importer, data: Vec<u8>, mode: Mode) -> io::Result<Summary> {
         evidence: Count::default(),
         waivers: Count::default(),
         checklist: Count::default(),
+        retests: Count::default(),
         notes: Vec::new(),
     };
     let (scan, sources) = match mode {
@@ -297,6 +305,9 @@ fn import(by: &Importer, data: Vec<u8>, mode: Mode) -> io::Result<Summary> {
     )?;
     merge_evidence(by, &scan.project, &mut bundle, &known, &mut summary)?;
     merge_waivers(by, &scan, bundle.json("waivers.json")?, &mut summary)?;
+    if bundle.read("retests.json")?.is_some() {
+        merge_retests(t, &scan, bundle.json("retests.json")?, &mut summary)?;
+    }
     // bundles written before the checklist existed have no entry for it
     if bundle.read("checklist.json")?.is_some() {
         merge_checklist(
@@ -447,6 +458,54 @@ fn merge_bookmarks(
                 count.added += 1;
             } else {
                 count.skipped += 1;
+            }
+        }
+    })
+}
+
+/// A finding nobody retested takes the other auditor's result; others keep theirs.
+fn merge_retests(
+    t: &Tenant,
+    scan: &Scan,
+    incoming: Retests,
+    summary: &mut Summary,
+) -> io::Result<()> {
+    let count = &mut summary.retests;
+    let notes = &mut summary.notes;
+    let have = t.store.get(&scan.id).map(|s| s.briefs).unwrap_or_default();
+    let known: HashSet<&str> = have.iter().map(|b| b.fingerprint.as_str()).collect();
+    t.store.change_retests(&scan.project, |all| {
+        for (fp, theirs) in incoming {
+            if !known.contains(fp.as_str()) {
+                count.skipped += 1;
+                continue;
+            }
+            let Some(mine) = all.get_mut(&fp) else {
+                all.insert(fp, theirs);
+                count.added += 1;
+                continue;
+            };
+            let undecided = mine.status == RetestState::Pending;
+            let mut changed = false;
+            if undecided && theirs.status != RetestState::Pending {
+                mine.status = theirs.status;
+                mine.verifier = theirs.verifier;
+                mine.at = theirs.at;
+                changed = true;
+            } else if theirs.status != RetestState::Pending && theirs.status != mine.status {
+                notes.push(format!(
+                    "复测结论冲突，保留现有结论：{fp}（现有 {}，导入 {}）",
+                    mine.status.label(),
+                    theirs.status.label()
+                ));
+            }
+            if let Some(note) = joined(&mine.note, &theirs.note, MAX_NOTE) {
+                mine.note = note;
+                changed = true;
+            }
+            match changed {
+                true => count.updated += 1,
+                false => count.skipped += 1,
             }
         }
     })

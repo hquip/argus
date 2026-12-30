@@ -229,6 +229,22 @@ curl -H 'X-Argus: 1' --data-binary @rules.yaml 'http://127.0.0.1:7878/api/rules/
 
 扫描详情的“审计清单”页提供六类检查项（待审 / 通过 / 存在风险 / 不适用、审计笔记、按 CWE 关联的发现），按项目保存，并随离线工作区导出、还原与合并。
 
+## 正式审计报告
+
+扫描详情页的「导出报告」可下载 Word（`.docx`，可编辑）、PDF 或 HTML，可选排除误报、包含手工审计清单和接口入口概览。Word 内容：封面与执行摘要（目标、时间、语言、质量门禁、严重级别表、OWASP Top 10 与等保 2.0 对照、清单汇总）、接口入口（未鉴权优先）、发现详情（代码片段、污点数据流、修复建议、研判与复测状态、内嵌证据截图）。全部在本机生成，不依赖 LibreOffice / Pandoc。
+
+```bash
+argus report <scan_id> --format docx -o report.docx   # docx | pdf | html
+```
+
+PDF 优先使用本机的 Chromium / Chrome 无头打印（`ARGUS_CHROMIUM=<路径>` 指定，`ARGUS_CHROMIUM=none` 关闭）；没有浏览器时用内置生成器，中文使用阅读器自带的 STSong-Light 字体（未内嵌字体；仅嵌入 JPEG 与 8 位非隔行 PNG 截图）。
+
+## 资产大盘与复测闭环
+
+「总览」页汇总各项目最新一次完整扫描：项目与扫描数、未整改严重/高危、整改闭环率、清单平均进度、漏洞趋势曲线、项目风险排行、Top CWE（`GET /api/dashboard/metrics`，按租户隔离）。
+
+每个发现可设置复测状态：待整改 / 已提交修复 / 复测通过 / 复测未通过（`PUT /api/scans/{id}/findings/{fp}/retest`，记录复测人与时间并写入审计日志）。「复测通过」计为已整改；研判为「已修复」且没有复测记录的也计入。复测记录按项目保存，随工作区导出与合并。质量门禁仍只看研判状态与豁免。
+
 ## 增量扫描
 
 CLI 用 `--incremental --base <ref>`，API 在 `POST /api/scans` 里传 `base_ref`（别名 `base_commit`）、`head_ref`（仅 Git 仓库）、

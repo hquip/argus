@@ -1,9 +1,9 @@
 //! The self-contained HTML audit report, laid out for printing to PDF.
 
-use crate::projects::Diff;
-use crate::store::{Scan, Status, Triage};
-use argus_engine::{sbom, Category, Finding, Reachability, ScanResult, Severity};
-use serde_json::Value;
+use crate::doc::retest_line;
+use crate::export::Data;
+use crate::store::Status;
+use argus_engine::{sbom, Category, Finding, Reachability, Severity};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -48,12 +48,8 @@ figcaption{font-size:12px;color:#6b7280}
  article,tr,.cards,.verdict{break-inside:avoid}
 }";
 
-pub struct Input<'a> {
-    pub scan: &'a Scan,
-    pub result: &'a ScanResult,
-    pub triage: &'a HashMap<String, Triage>,
-    pub diff: Option<Diff>,
-    pub gate: Option<Value>,
+pub(crate) struct Input<'a> {
+    pub data: &'a Data,
     /// (name, data URI) of the screenshots attached to each fingerprint.
     pub evidence: HashMap<String, Vec<(String, String)>>,
 }
@@ -123,14 +119,9 @@ fn screenshots(out: &mut String, images: Option<&Vec<(String, String)>>) {
 }
 
 pub fn render(input: &Input) -> String {
-    let Input {
-        scan,
-        result,
-        triage,
-        diff,
-        gate,
-        evidence,
-    } = input;
+    let Input { data, evidence } = input;
+    let (scan, result, triage) = (&data.scan, &data.result, &data.triage);
+    let (diff, gate) = (&data.diff, &data.gate);
     let status = |f: &Finding| {
         triage
             .get(&f.fingerprint)
@@ -141,7 +132,11 @@ pub fn render(input: &Input) -> String {
     let mut open: Vec<&Finding> = result
         .findings
         .iter()
-        .filter(|f| matches!(status(f), Status::Open | Status::Confirmed))
+        .filter(|f| match status(f) {
+            Status::Open | Status::Confirmed => true,
+            Status::FalsePositive => !data.exclude_false_positives,
+            Status::Fixed => false,
+        })
         .collect();
     open.sort_by(|a, b| {
         a.severity
@@ -167,6 +162,12 @@ pub fn render(input: &Input) -> String {
         version = env!("CARGO_PKG_VERSION"),
     );
 
+    // findings verified as fixed stay in the details but are not counted as open
+    let outstanding: Vec<&Finding> = open
+        .iter()
+        .copied()
+        .filter(|f| status(f) != Status::FalsePositive && !data.closed(f))
+        .collect();
     out.push_str("<h2>执行摘要</h2><div class=\"cards\">");
     for s in [
         Severity::Critical,
@@ -175,15 +176,29 @@ pub fn render(input: &Input) -> String {
         Severity::Low,
     ] {
         let (class, label) = severity(s);
-        let n = open.iter().filter(|f| f.severity == s).count();
+        let n = outstanding.iter().filter(|f| f.severity == s).count();
         let _ = write!(out, "<div class=\"card {class}\">{label}<b>{n}</b></div>");
     }
     out.push_str("</div>");
+    let dismissed = result
+        .findings
+        .iter()
+        .filter(|f| status(f) == Status::FalsePositive)
+        .count();
+    let closed = result
+        .findings
+        .iter()
+        .filter(|f| status(f) != Status::FalsePositive && data.closed(f))
+        .count();
     let _ = write!(
         out,
-        "<p class=\"muted\">未关闭 {} 项；已标记误报或修复 {} 项（不计入上面的统计与下文）。</p>",
-        open.len(),
-        result.findings.len() - open.len()
+        "<p class=\"muted\">未整改 {} 项；已整改 {closed} 项；误报 {dismissed} 项{}。</p>",
+        outstanding.len(),
+        if data.exclude_false_positives {
+            "（本报告不含误报）"
+        } else {
+            ""
+        }
     );
     if let Some(gate) = gate {
         if gate["passed"] == true {
@@ -214,13 +229,13 @@ pub fn render(input: &Input) -> String {
     }
 
     out.push_str("<h2>重点问题</h2>");
-    if open.is_empty() {
+    if outstanding.is_empty() {
         out.push_str("<p>没有未关闭的问题。</p>");
     } else {
         out.push_str(
             "<table><thead><tr><th>级别</th><th>问题</th><th>类型</th><th>位置</th></tr></thead><tbody>",
         );
-        for f in open.iter().take(10) {
+        for f in outstanding.iter().take(10) {
             let _ = write!(
                 out,
                 "<tr><td>{}</td><td>{}{}</td><td>{}</td><td><code>{}</code></td></tr>",
@@ -268,6 +283,13 @@ pub fn render(input: &Input) -> String {
             esc(&f.message),
             esc(&f.snippet)
         );
+        if let Some(retest) = data.retests.get(&f.fingerprint) {
+            let _ = write!(
+                out,
+                "<p><b>复测：</b>{}</p>",
+                esc(&retest_line(Some(retest)))
+            );
+        }
         if !f.trace.is_empty() {
             out.push_str(if f.category == Category::Manual {
                 "<b>取证步骤</b><ol>"
@@ -382,8 +404,91 @@ pub fn render(input: &Input) -> String {
         }
         out.push_str("</tbody></table>");
     }
+    appendix(&mut out, data);
     let _ = write!(out, "<script>{SCRIPT}</script></body></html>");
     out
+}
+
+/// Retest records, the manual checklist and the entry points.
+fn appendix(out: &mut String, data: &Data) {
+    let findings = data.findings();
+    let retested: Vec<&&Finding> = findings
+        .iter()
+        .filter(|f| data.retests.contains_key(&f.fingerprint))
+        .collect();
+    out.push_str("<h2>复测记录</h2>");
+    let closed = findings.iter().filter(|f| data.closed(f)).count();
+    let _ = write!(
+        out,
+        "<p>已整改 {closed} / {} 项；有复测记录 {} 项。</p>",
+        findings.len(),
+        retested.len()
+    );
+    if !retested.is_empty() {
+        out.push_str(
+            "<table><thead><tr><th>发现</th><th>位置</th><th>复测</th></tr></thead><tbody>",
+        );
+        for f in retested {
+            let _ = write!(
+                out,
+                "<tr><td>{}</td><td><code>{}</code></td><td>{}</td></tr>",
+                esc(&f.title),
+                location(f),
+                esc(&retest_line(data.retests.get(&f.fingerprint)))
+            );
+        }
+        out.push_str("</tbody></table>");
+    }
+    if let Some(list) = &data.checklist {
+        let _ = write!(
+            out,
+            "<h2>手工审计清单</h2><p>完成度 {}%（已审 {}/{}），存在风险 {} 项。</p>\
+             <table><thead><tr><th>类别</th><th>检查项</th><th>结论</th><th>审计笔记</th></tr></thead><tbody>",
+            list.percent, list.reviewed, list.total, list.risks
+        );
+        for i in &list.items {
+            let _ = write!(
+                out,
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                i.category,
+                i.title,
+                i.status.label(),
+                esc(&i.note)
+            );
+        }
+        out.push_str("</tbody></table>");
+    }
+    if let Some(routes) = &data.routes {
+        let open = routes
+            .iter()
+            .filter(|r| r.auth == "unauthenticated")
+            .count();
+        let _ = write!(
+            out,
+            "<h2>接口入口概览</h2><p>共 {} 个接口，其中未鉴权 {open} 个。</p>",
+            routes.len()
+        );
+        if !routes.is_empty() {
+            out.push_str("<table><thead><tr><th>方法</th><th>路径</th><th>处理函数</th><th>鉴权</th><th>位置</th></tr></thead><tbody>");
+            for r in routes {
+                let auth = match r.auth {
+                    "unauthenticated" => "<b class=\"fail\">未鉴权</b>",
+                    "protected" => "已鉴权",
+                    _ => "未知",
+                };
+                let _ = write!(
+                    out,
+                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{auth}</td><td><code>{}:{}</code></td></tr>",
+                    esc(&r.method),
+                    esc(&r.path),
+                    esc(&r.handler),
+                    esc(&r.file),
+                    r.line
+                );
+            }
+            out.push_str("</tbody></table>");
+        }
+    }
 }
 
 #[cfg(test)]

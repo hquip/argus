@@ -207,36 +207,36 @@ const CATEGORIES: [(&str, &[Template]); 6] = [
 ];
 
 #[derive(Serialize)]
-struct Related {
-    fingerprint: String,
-    title: String,
-    severity: Severity,
-    file: String,
-    line: usize,
+pub(crate) struct Related {
+    pub(crate) fingerprint: String,
+    pub(crate) title: String,
+    pub(crate) severity: Severity,
+    pub(crate) file: String,
+    pub(crate) line: usize,
 }
 
 #[derive(Serialize)]
-struct Item {
-    id: &'static str,
-    category: &'static str,
-    title: &'static str,
-    hint: &'static str,
-    status: Review,
-    note: String,
-    updated_by: String,
-    updated_at: u64,
-    findings: Vec<Related>,
+pub(crate) struct Item {
+    pub(crate) id: &'static str,
+    pub(crate) category: &'static str,
+    pub(crate) title: &'static str,
+    pub(crate) hint: &'static str,
+    pub(crate) status: Review,
+    pub(crate) note: String,
+    pub(crate) updated_by: String,
+    pub(crate) updated_at: u64,
+    pub(crate) findings: Vec<Related>,
     /// All related findings, including those not listed.
-    finding_count: usize,
+    pub(crate) finding_count: usize,
 }
 
 #[derive(Serialize)]
-struct View {
-    items: Vec<Item>,
-    total: usize,
-    reviewed: usize,
-    risks: usize,
-    percent: usize,
+pub(crate) struct View {
+    pub(crate) items: Vec<Item>,
+    pub(crate) total: usize,
+    pub(crate) reviewed: usize,
+    pub(crate) risks: usize,
+    pub(crate) percent: usize,
 }
 
 pub(crate) fn known(id: &str) -> bool {
@@ -247,7 +247,12 @@ fn cwe(finding: &Finding) -> Option<u32> {
     finding.cwe.strip_prefix("CWE-")?.parse().ok()
 }
 
-fn view(marks: &Checklist, findings: &[Finding]) -> View {
+/// Share of the items an auditor has reviewed.
+pub(crate) fn percent(marks: &Checklist) -> usize {
+    view(marks, &[]).percent
+}
+
+pub(crate) fn view(marks: &Checklist, findings: &[Finding]) -> View {
     let items: Vec<Item> = CATEGORIES
         .iter()
         .flat_map(|(category, items)| items.iter().map(move |t| (*category, t)))

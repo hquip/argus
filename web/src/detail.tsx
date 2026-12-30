@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { WorkspaceExport, WorkspaceMerge } from "./workspace";
+import { ReportExport } from "./report";
 import { AiCard } from "./ai";
-import { api, ticketLabel, CATEGORY_LABEL, SEVERITIES, SEVERITY_LABEL, STATUSES, STATUS_LABEL, type Category, type Dependency, type Evidence, type Finding, type Incremental, type Scan, type Severity, type Status, type Tracker } from "./api";
+import { api, formatTime, ticketLabel, CATEGORY_LABEL, SEVERITIES, SEVERITY_LABEL, STATUSES, STATUS_LABEL, type Category, type RetestState, RETEST_LABEL, RETEST_STATES, type Dependency, type Evidence, type Finding, type Incremental, type Scan, type Severity, type Status, type Tracker } from "./api";
 import { CodeView, type Mark } from "./code";
 import { DapPanel, Debugger, ProofBadge, type DebugStart } from "./debug";
 import { useLoad } from "./pages";
@@ -57,6 +58,36 @@ function CallChain({ steps, onOpen }: { steps: Evidence[]; onOpen: (e: Evidence)
 }
 
 type Runtime = { dap: boolean; onDebug: (fingerprint: string) => void };
+
+function RetestBar({ scan, finding, readOnly, onSaved }: { scan: Scan; finding: Finding; readOnly: boolean; onSaved: () => void }) {
+  const [note, setNote] = useState(finding.retest?.note ?? "");
+  const [error, setError] = useState("");
+  const current = finding.retest?.status ?? "pending";
+  const save = async (status: RetestState) => {
+    try {
+      await api.retest(scan.id, finding.fingerprint, status, note);
+      setError("");
+      onSaved();
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+  return (
+    <div className="triage retest">
+      <span className="retest-title">复测闭环</span>
+      <fieldset className="segmented" disabled={readOnly} aria-label="复测状态">
+        {RETEST_STATES.map((s) => (
+          <button key={s} className={current === s ? `on rt-${s}` : ""} aria-pressed={current === s} onClick={() => save(s)}>
+            {RETEST_LABEL[s]}
+          </button>
+        ))}
+      </fieldset>
+      <input value={note} maxLength={600} disabled={readOnly} placeholder="复测说明（回车保存）" onChange={(e) => setNote(e.target.value)} onKeyDown={(e) => e.key === "Enter" && save(current)} />
+      {finding.retest && <small className="muted">{finding.retest.verifier} · {formatTime(finding.retest.at)}</small>}
+      {error && <small className="danger">{error}</small>}
+    </div>
+  );
+}
 
 function Detail({ scan, finding, trackers, onTriage, onAssessed, dap, onDebug }: { scan: Scan; finding: Finding; trackers: Tracker[]; onTriage: (status: Status, note: string) => void; onAssessed: () => void } & Runtime) {
   const code = finding.category === "taint" || finding.category === "pattern";
@@ -129,6 +160,7 @@ function Detail({ scan, finding, trackers, onTriage, onAssessed, dap, onDebug }:
             <Icon name="ai" /> {asking ? "研判中…" : finding.ai ? "重新研判" : "AI 研判"}
           </button>
         </div>
+        <RetestBar scan={scan} finding={finding} readOnly={readOnly} onSaved={onAssessed} />
       </div>
 
       {aiError && (
@@ -351,6 +383,7 @@ function Findings({ scan, trackers, reload, hide, setHide, dap, onDebug }: { sca
                 {f.runtime_proof?.status === "verified_exploitable" && <span className="tag proof-tag">实测命中</span>}
                 {f.waiver && <span className={`waiver-state ws-${f.waiver.status}`}>{f.waiver.status === "approved" ? "已豁免" : "待审批"}</span>}
                 {f.linked_tickets?.map((t) => <span key={t.provider} className="tag ticket-tag">{ticketLabel(t)}</span>)}
+                {f.retest && f.retest.status !== "pending" && <span className={`tag rt-${f.retest.status}`}>{RETEST_LABEL[f.retest.status]}</span>}
                 {f.status !== "open" && <span className={`tag st-${f.status}`}>{STATUS_LABEL[f.status]}</span>}
               </span>
             </button>
@@ -577,11 +610,7 @@ export function ScanDetail({ id }: { id: string }) {
             <Icon name="download" /> 导出 SARIF
           </a>
         )}
-        {scan.state === "done" && (
-          <a className="btn" href={`/api/scans/${scan.id}/report.html`} target="_blank" rel="noreferrer">
-            <Icon name="download" /> 导出报告
-          </a>
-        )}
+        {scan.state === "done" && <ReportExport scan={scan} />}
       </div>
       {baselineError && <div className="alert">{baselineError}</div>}
       {scan.state === "done" && scan.incremental && <IncrementalSummary scan={scan} scope={scan.incremental} />}
