@@ -9,7 +9,7 @@ use std::fmt::Write;
 
 /// Allows the one inline script that opens the print dialog, by its hash.
 pub const CSP: &str =
-    "default-src 'none'; script-src 'sha256-lzODH++CLLjlbG5O38PvF0enxjn85dBHXRx91TKqHvQ='; \
+    "default-src 'none'; img-src data:; script-src 'sha256-lzODH++CLLjlbG5O38PvF0enxjn85dBHXRx91TKqHvQ='; \
      style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const SCRIPT: &str =
     "document.getElementById('print').addEventListener('click',()=>window.print())";
@@ -36,6 +36,8 @@ article{border:1px solid #e5e7eb;border-radius:6px;padding:12px 14px;margin-bott
 pre{background:#f8f9fa;border:1px solid #e5e7eb;border-radius:4px;padding:8px;margin:6px 0;
  white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px}
 ol{margin:6px 0;padding-left:20px}code{font-size:12px}
+figure{margin:8px 0;break-inside:avoid}figure img{max-width:100%;border:1px solid #e5e7eb;border-radius:4px}
+figcaption{font-size:12px;color:#6b7280}
 #print{float:right;padding:6px 14px;border:1px solid #111827;border-radius:6px;background:#111827;color:#fff;cursor:pointer}
 @media print{
  @page{size:A4;margin:14mm}
@@ -52,6 +54,8 @@ pub struct Input<'a> {
     pub triage: &'a HashMap<String, Triage>,
     pub diff: Option<Diff>,
     pub gate: Option<Value>,
+    /// (name, data URI) of the screenshots attached to each fingerprint.
+    pub evidence: HashMap<String, Vec<(String, String)>>,
 }
 
 /// Everything taken from the scanned project goes through here.
@@ -106,6 +110,18 @@ fn location(f: &Finding) -> String {
     format!("{}:{}", esc(&f.file), f.line)
 }
 
+fn screenshots(out: &mut String, images: Option<&Vec<(String, String)>>) {
+    let Some(images) = images else { return };
+    out.push_str("<b>证据截图</b>");
+    for (name, uri) in images {
+        let _ = write!(
+            out,
+            "<figure><img src=\"{uri}\" alt=\"{0}\"><figcaption>{0}</figcaption></figure>",
+            esc(name)
+        );
+    }
+}
+
 pub fn render(input: &Input) -> String {
     let Input {
         scan,
@@ -113,6 +129,7 @@ pub fn render(input: &Input) -> String {
         triage,
         diff,
         gate,
+        evidence,
     } = input;
     let status = |f: &Finding| {
         triage
@@ -231,7 +248,13 @@ pub fn render(input: &Input) -> String {
             )
         })
         .collect();
-    for f in technical.iter().take(DETAILED) {
+    // anything with screenshots is shown in full, however far down the list
+    let mut listed = 0;
+    for (i, f) in technical.iter().enumerate() {
+        if i >= DETAILED && !evidence.contains_key(&f.fingerprint) {
+            continue;
+        }
+        listed += 1;
         let _ = write!(
             out,
             "<article><h3>{} {}</h3><div class=\"muted\"><code>{}</code> · {} {} · {}</div>\
@@ -263,18 +286,38 @@ pub fn render(input: &Input) -> String {
             }
             out.push_str("</ol>");
         }
+        screenshots(&mut out, evidence.get(&f.fingerprint));
         let _ = write!(
             out,
             "<p><b>修复建议：</b>{}</p></article>",
             esc(&f.remediation)
         );
     }
-    if technical.len() > DETAILED {
+    if technical.len() > listed {
         let _ = write!(
             out,
             "<p class=\"muted\">另有 {} 项未在此展开，完整清单见 SARIF 导出。</p>",
-            technical.len() - DETAILED
+            technical.len() - listed
         );
+    }
+    let others: Vec<&&Finding> = open
+        .iter()
+        .filter(|f| !technical.iter().any(|t| t.fingerprint == f.fingerprint))
+        .filter(|f| evidence.contains_key(&f.fingerprint))
+        .collect();
+    if !others.is_empty() {
+        out.push_str("<h2>其他发现项的证据截图</h2>");
+        for f in others {
+            let _ = write!(
+                out,
+                "<article><h3>{} {}</h3><div class=\"muted\"><code>{}</code></div>",
+                tag(f.severity),
+                esc(&f.title),
+                location(f)
+            );
+            screenshots(&mut out, evidence.get(&f.fingerprint));
+            out.push_str("</article>");
+        }
     }
 
     out.push_str("<h2>配置审计（IaC）</h2>");

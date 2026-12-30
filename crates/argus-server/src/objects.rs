@@ -215,6 +215,10 @@ pub fn snapshot_key(tenant: &str, scan: &str) -> String {
     scoped(tenant, format!("snapshots/{scan}.tar.gz"))
 }
 
+pub fn evidence_key(tenant: &str, project: &str, id: &str) -> String {
+    scoped(tenant, format!("evidence/{project}/{id}"))
+}
+
 /// A `.tar.gz` of relative paths and their contents.
 pub fn pack(files: &[(String, String)]) -> io::Result<Vec<u8>> {
     let mut archive = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));

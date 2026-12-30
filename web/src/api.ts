@@ -431,13 +431,56 @@ export interface CodeSymbol {
   line: number;
   container: string;
   snippet: string;
+  match: MatchKind;
 }
 
 export interface Navigation {
   symbol: string;
   definitions: CodeSymbol[];
-  references: { file: string; line: number; call: boolean; caller: string; snippet: string }[];
+  references: { file: string; line: number; call: boolean; caller: string; snippet: string; match: MatchKind }[];
   truncated: boolean;
+}
+
+export type MatchKind = "exact" | "name_match";
+
+export type RouteAuth = "protected" | "unauthenticated" | "unknown";
+
+export interface EntryRoute {
+  method: string;
+  path: string;
+  handler: string;
+  framework: string;
+  file: string;
+  line: number;
+  registered_file: string;
+  registered_line: number;
+  auth: RouteAuth;
+  evidence: string;
+  findings: number;
+}
+
+export interface CallNode {
+  name: string;
+  container: string;
+  file: string;
+  line: number;
+  call_file: string;
+  call_line: number;
+  children: CallNode[];
+}
+
+export interface CallChain {
+  roots: { name: string; container: string; file: string; line: number; callers: CallNode[]; callees: CallNode[] }[];
+  truncated: boolean;
+}
+
+export interface Evidence {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+  author: string;
+  created_at: number;
 }
 
 export interface Bookmark {
@@ -478,6 +521,19 @@ export const api = {
     request<void>(`/api/scans/${scan}/bookmarks?${new URLSearchParams({ bookmark })}`, { method: "DELETE" }),
   addFinding: (scan: string, body: ManualFinding) =>
     request<Finding>(`/api/scans/${scan}/findings/manual`, { method: "POST", body: JSON.stringify(body) }),
+  updateFinding: (scan: string, fingerprint: string, body: ManualFinding) =>
+    request<Finding>(`/api/scans/${scan}/findings/manual/${fingerprint}`, { method: "PUT", body: JSON.stringify(body) }),
+  removeFinding: (scan: string, fingerprint: string) =>
+    request<void>(`/api/scans/${scan}/findings/manual/${fingerprint}`, { method: "DELETE" }),
+  routes: (scan: string) => request<EntryRoute[]>(`/api/scans/${scan}/routes`),
+  callgraph: (scan: string, file: string, line: number, symbol: string, depth: number) =>
+    request<CallChain>(`/api/scans/${scan}/callgraph?${new URLSearchParams({ file, line: String(line), symbol, depth: String(depth) })}`),
+  evidence: (scan: string, fingerprint: string) => request<Evidence[]>(`/api/scans/${scan}/findings/${fingerprint}/evidence`),
+  addEvidence: (scan: string, fingerprint: string, file: File) =>
+    request<Evidence>(`/api/scans/${scan}/findings/${fingerprint}/evidence?${new URLSearchParams({ name: file.name })}`, { method: "POST", body: file }),
+  evidenceUrl: (scan: string, fingerprint: string, id: string) => `/api/scans/${scan}/findings/${fingerprint}/evidence/${id}`,
+  removeEvidence: (scan: string, fingerprint: string, id: string) =>
+    request<void>(`/api/scans/${scan}/findings/${fingerprint}/evidence/${id}`, { method: "DELETE" }),
   meta: () => request<Meta>("/api/meta"),
   debugFiles: (scan: string) => request<string[]>(`/api/scans/${scan}/debug/files`),
   debugStart: (scan: string, start: { fingerprint: string } | { file: string; line: number; variable?: string; run_to?: boolean }) =>

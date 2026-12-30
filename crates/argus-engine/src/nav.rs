@@ -2,12 +2,14 @@
 //! symbol definitions and references from the tree-sitter parse trees. Names are
 //! matched as written; types are not resolved.
 
-use crate::lower;
+use crate::{callgraph, lower};
 use regex::{Regex, RegexBuilder};
 use serde::Serialize;
 use std::io;
 use tree_sitter::{Node, Parser};
 
+const NAME: &str = "name_match";
+const EXACT: &str = "exact";
 const MAX_HITS: usize = 500;
 const MAX_SYMBOLS: usize = 5000;
 
@@ -145,6 +147,9 @@ pub struct Symbol {
     /// The enclosing definition, empty at top level.
     pub container: String,
     pub snippet: String,
+    /// `exact` when the call graph ties it to the code being read, else `name_match`.
+    #[serde(rename = "match")]
+    pub matched: &'static str,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -155,6 +160,8 @@ pub struct Reference {
     /// The function or type the reference sits in.
     pub caller: String,
     pub snippet: String,
+    #[serde(rename = "match")]
+    pub matched: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -331,6 +338,7 @@ fn symbol(path: &str, text: &str, node: Node, scopes: &[&str], snippet: &str) ->
         line: name.start_position().row + 1,
         container: scopes.join("."),
         snippet: excerpt(snippet, 0).0,
+        matched: NAME,
     })
 }
 
@@ -393,12 +401,24 @@ impl Visitor for &mut Lookup<'_> {
             call: is_call(node),
             caller: scopes.join("."),
             snippet: excerpt(snippet, 0).0,
+            matched: NAME,
         });
     }
 }
 
 /// Where `symbol` is defined and used; `from` and `line` are what is being read.
 pub fn navigate(files: &[(String, String)], from: &str, line: usize, symbol: &str) -> Navigation {
+    navigate_with(files, || callgraph::Graph::new(files), from, line, symbol)
+}
+
+/// [`navigate`] with a call graph the caller may already have.
+pub fn navigate_with<G: std::borrow::Borrow<callgraph::Graph>>(
+    files: &[(String, String)],
+    graph: impl FnOnce() -> G,
+    from: &str,
+    line: usize,
+    symbol: &str,
+) -> Navigation {
     let mut lookup = Lookup {
         symbol,
         found: Navigation {
@@ -412,8 +432,52 @@ pub fn navigate(files: &[(String, String)], from: &str, line: usize, symbol: &st
         walk(files, |text| text.contains(symbol), &mut lookup);
     }
     let mut found = lookup.found;
+    if !found.definitions.is_empty() {
+        rank(&mut found, graph().borrow(), from, line);
+    }
     found
         .definitions
-        .sort_by_key(|d| (d.file != from, d.line.abs_diff(line)));
+        .sort_by_key(|d| (d.matched != EXACT, d.file != from, d.line.abs_diff(line)));
+    found.references.sort_by_key(|r| r.matched != EXACT);
     found
+}
+
+/// Marks what the call graph can prove: the definitions the line being read
+/// means, and the calls that resolve to them.
+fn rank(found: &mut Navigation, graph: &callgraph::Graph, from: &str, line: usize) {
+    let mut exact: Vec<usize> = graph
+        .targets(from, line, &found.symbol)
+        .into_iter()
+        .filter_map(|(file, at)| named_at(&found.definitions, file, at))
+        .collect();
+    exact.extend(
+        found
+            .definitions
+            .iter()
+            .position(|d| d.file == from && d.line == line),
+    );
+    for &i in &exact {
+        found.definitions[i].matched = EXACT;
+    }
+    for r in &mut found.references {
+        let resolves = graph
+            .targets(&r.file, r.line, &found.symbol)
+            .into_iter()
+            .filter_map(|(file, at)| named_at(&found.definitions, file, at))
+            .any(|i| exact.is_empty() || exact.contains(&i));
+        if r.call && resolves {
+            r.matched = EXACT;
+        }
+    }
+}
+
+/// The definition named at or just below the line where its function starts,
+/// which may be an annotation.
+fn named_at(definitions: &[Symbol], file: &str, start: usize) -> Option<usize> {
+    definitions
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.file == file && (start..=start + 10).contains(&d.line))
+        .min_by_key(|(_, d)| d.line)
+        .map(|(i, _)| i)
 }

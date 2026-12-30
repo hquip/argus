@@ -139,6 +139,8 @@ type FieldKey = (Lang, String, String);
 pub struct CallGraph {
     /// caller -> (callee, call line)
     pub edges: BTreeMap<FuncId, BTreeSet<(FuncId, usize)>>,
+    /// Edges to callbacks matched by name alone: (caller, callee, line).
+    pub guessed: BTreeSet<(FuncId, FuncId, usize)>,
     /// Calls that leave the project: (caller, imported path, line).
     pub external: BTreeSet<(FuncId, String, usize)>,
 }
@@ -875,7 +877,9 @@ impl<'a> Engine<'a> {
                 };
                 if fits {
                     let edges = self.graph.edges.entry(frame.id).or_default();
-                    edges.insert((id, call.line));
+                    if edges.insert((id, call.line)) && owner.is_none() {
+                        self.graph.guessed.insert((frame.id, id, call.line));
+                    }
                 }
             }
         }

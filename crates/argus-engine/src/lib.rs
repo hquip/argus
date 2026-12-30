@@ -2,6 +2,7 @@
 
 pub mod airgap;
 pub mod bench;
+pub mod callgraph;
 pub mod debug;
 mod diff;
 mod iac;
@@ -11,6 +12,7 @@ pub mod nav;
 pub mod osvdb;
 mod patterns;
 mod reach;
+pub mod routes;
 mod rules;
 pub mod sarif;
 pub mod sbom;

@@ -143,6 +143,27 @@ fn brief(f: &Finding) -> Brief {
     }
 }
 
+/// Worst first, after those already as severe.
+fn insert(findings: &mut Vec<Finding>, finding: Finding) {
+    let at = findings
+        .iter()
+        .position(|f| f.severity > finding.severity)
+        .unwrap_or(findings.len());
+    findings.insert(at, finding);
+}
+
+/// A screenshot attached to a finding; the image itself is in object storage.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Evidence {
+    pub id: String,
+    pub fingerprint: String,
+    pub name: String,
+    pub mime: String,
+    pub size: usize,
+    pub author: String,
+    pub created_at: u64,
+}
+
 /// A line an auditor pinned, shared by every scan of the project.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Bookmark {
@@ -371,19 +392,77 @@ impl Store {
         if !result.files.contains_key(&finding.file) {
             result.files.insert(finding.file.clone(), source.into());
         }
-        let at = result
-            .findings
-            .iter()
-            .position(|f| f.severity > finding.severity)
-            .unwrap_or(result.findings.len());
-        result.findings.insert(at, finding);
+        insert(&mut result.findings, finding);
         let Some(scan) = inner.scans.get_mut(id) else {
             return Ok(false);
         };
-        self.db.save(Kind::Results, id, &result)?;
+        self.save_findings(id, scan, &result)
+    }
+
+    /// Rewrites (`Some`) or removes a hand-recorded finding, keeping its
+    /// fingerprint; `false` if the scan has no such manual finding.
+    pub fn change_manual_finding(
+        &self,
+        id: &str,
+        fingerprint: &str,
+        replacement: Option<(Finding, &str)>,
+    ) -> io::Result<bool> {
+        let mut inner = self.lock();
+        let mut result = self.result(id)?;
+        let Some(at) = result
+            .findings
+            .iter()
+            .position(|f| f.fingerprint == fingerprint && f.category == Category::Manual)
+        else {
+            return Ok(false);
+        };
+        result.findings.remove(at);
+        if let Some((finding, source)) = replacement {
+            if !result.files.contains_key(&finding.file) {
+                result.files.insert(finding.file.clone(), source.into());
+            }
+            insert(&mut result.findings, finding);
+        }
+        let Some(scan) = inner.scans.get_mut(id) else {
+            return Ok(false);
+        };
+        self.save_findings(id, scan, &result)
+    }
+
+    fn save_findings(&self, id: &str, scan: &mut Scan, result: &ScanResult) -> io::Result<bool> {
+        self.db.save(Kind::Results, id, result)?;
         scan.briefs = result.findings.iter().map(brief).collect();
         self.db.save(Kind::Scans, id, scan)?;
         Ok(true)
+    }
+
+    /// Whether a scan of `project` other than `but` has this finding.
+    pub fn seen_elsewhere(&self, project: &str, but: &str, fingerprint: &str) -> bool {
+        self.lock().scans.values().any(|s| {
+            s.id != but
+                && s.project == project
+                && s.briefs.iter().any(|b| b.fingerprint == fingerprint)
+        })
+    }
+
+    pub fn evidence(&self, project: &str) -> io::Result<Vec<Evidence>> {
+        Ok(self
+            .db
+            .load(Kind::Evidence, &projects::id_of(project))?
+            .unwrap_or_default())
+    }
+
+    pub fn change_evidence<T>(
+        &self,
+        project: &str,
+        change: impl FnOnce(&mut Vec<Evidence>) -> T,
+    ) -> io::Result<T> {
+        let _held = self.lock();
+        let mut all = self.evidence(project)?;
+        let out = change(&mut all);
+        self.db
+            .save(Kind::Evidence, &projects::id_of(project), &all)?;
+        Ok(out)
     }
 
     pub fn bookmarks(&self, project: &str) -> io::Result<Vec<Bookmark>> {

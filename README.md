@@ -179,6 +179,14 @@ Docker Compose 中 `ARGUS_OSV_DB` 是容器内路径（如挂载目录下的 `/w
 
 这是应用层限制，不能替代网络隔离：`git` 走 SSH 时仍受本机 `~/.ssh/config` 影响。
 
+### 深度手工审计
+
+- **路由入口**：静态提取 Spring、ASP.NET、Flask/FastAPI/Django、Express/Fastify/Koa、Gin/net/http、Laravel/ThinkPHP、Axum/Actix 的 HTTP 路由，标记已鉴权 / 未鉴权 / 待确认及相关发现数（`GET /api/scans/{id}/routes`）。结果来自源码模式匹配，网关等处的鉴权无法识别。
+- **调用链**：`GET /api/scans/{id}/callgraph?file=&line=&symbol=&depth=` 返回上游调用者与下游被调用者；代码导航中“精确”表示经调用图解析，“同名”仅名称相同。
+- **快捷键**：`Ctrl/⌘+P` 打开文件，`Ctrl/⌘+Shift+F` 全库搜索，`F12` 转到定义，`Alt+←/→` 后退/前进（部分浏览器会优先处理 `F12`）。“分屏”可并排查看两个文件。
+- **手工发现维护**：`PUT`/`DELETE /api/scans/{id}/findings/manual/{fp}`。启用登录时删除需要管理员。
+- **证据截图**：发现详情与工作台中可上传 PNG/JPEG/GIF/WebP（单张 5 MB，每个发现 10 张），存于本地或 S3，并以 data URI 内嵌到 HTML 报告。
+
 ## 增量扫描
 
 CLI 用 `--incremental --base <ref>`，API 在 `POST /api/scans` 里传 `base_ref`（别名 `base_commit`）、`head_ref`（仅 Git 仓库）、

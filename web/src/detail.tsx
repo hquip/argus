@@ -9,7 +9,8 @@ import { Card, Empty, Icon, ReachBadge, SeverityBadge, StateBadge } from "./ui";
 import { useRole } from "./session";
 import { Compliance, WaiverPanel } from "./governance";
 import { PrReviewBar, TicketBatch, TicketPanel, useIntegrations } from "./integrations";
-import { Workbench } from "./workbench";
+import { EvidencePanel } from "./evidence";
+import { FindingForm, Workbench } from "./workbench";
 
 const KIND_LABEL = { source: "污点源", propagate: "传播", call: "跨函数", sink: "危险点", manual: "取证" };
 
@@ -57,7 +58,9 @@ type Runtime = { dap: boolean; onDebug: (fingerprint: string) => void };
 
 function Detail({ scan, finding, trackers, onTriage, onAssessed, dap, onDebug }: { scan: Scan; finding: Finding; trackers: Tracker[]; onTriage: (status: Status, note: string) => void; onAssessed: () => void } & Runtime) {
   const code = finding.category === "taint" || finding.category === "pattern";
-  const readOnly = useRole() === "viewer";
+  const role = useRole();
+  const readOnly = role === "viewer";
+  const [editing, setEditing] = useState(false);
   const [asking, setAsking] = useState(false);
   const [aiError, setAiError] = useState("");
   const assess = async () => {
@@ -93,8 +96,8 @@ function Detail({ scan, finding, trackers, onTriage, onAssessed, dap, onDebug }:
         <div className="badges">
           <SeverityBadge severity={finding.severity} />
           <span className="chip">{CATEGORY_LABEL[finding.category]}</span>
-          <span className="chip">{finding.cwe}</span>
-          <span className="chip">OWASP {finding.owasp}</span>
+          {finding.cwe && <span className="chip">{finding.cwe}</span>}
+          {finding.owasp && <span className="chip">OWASP {finding.owasp}</span>}
           {finding.incremental && <span className="chip inc">增量</span>}
           {finding.runtime_proof && <ProofBadge proof={finding.runtime_proof} />}
         </div>
@@ -132,6 +135,33 @@ function Detail({ scan, finding, trackers, onTriage, onAssessed, dap, onDebug }:
         </div>
       )}
       {finding.ai && <AiCard ai={finding.ai} />}
+      {finding.category === "manual" && !readOnly && (
+        <div className="manual-actions">
+          <button className="btn" onClick={() => setEditing(true)}>编辑手工发现</button>
+          {role === "admin" && (
+            <button
+              className="btn"
+              onClick={() => confirm(`删除手工发现「${finding.title}」及其证据截图？`) && api.removeFinding(scan.id, finding.fingerprint).then(onAssessed, (e: Error) => setAiError(e.message))}
+            >
+              删除
+            </button>
+          )}
+        </div>
+      )}
+      {editing && (
+        <FindingForm
+          scan={scan.id}
+          file={finding.file}
+          range={[finding.line, finding.line + finding.snippet.split("\n").length - 1]}
+          existing={finding}
+          onClose={() => setEditing(false)}
+          onDone={() => {
+            setEditing(false);
+            onAssessed();
+          }}
+        />
+      )}
+      <EvidencePanel scan={scan.id} fingerprint={finding.fingerprint} />
       <TicketPanel scan={scan} finding={finding} trackers={trackers} onChange={onAssessed} />
       <WaiverPanel scan={scan} finding={finding} onChange={onAssessed} />
 

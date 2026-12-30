@@ -4,24 +4,51 @@
 
 use crate::auth::Actor;
 use crate::debugger::sources;
+use crate::evidence;
 use crate::store::{self, Bookmark, ScanState};
 use crate::tenant::Tenant;
 use crate::{bad, find, ApiError, ApiResult, AuditDetail, Shared};
-use argus_engine::nav;
+use argus_engine::callgraph::{Chain, Graph};
+use argus_engine::routes::Route;
+use argus_engine::{nav, routes as entrypoints};
 use argus_engine::{Category, Finding, Severity, TraceStep};
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const MAX_BOOKMARKS: usize = 2000;
 const MAX_TEXT: usize = 4000;
+const CACHED_GRAPHS: usize = 4;
+
+/// Recently built call graphs, by a digest of the sources.
+static GRAPHS: Mutex<Vec<([u8; 32], Arc<Graph>)>> = Mutex::new(Vec::new());
+
+fn call_graph(files: &[(String, String)]) -> Arc<Graph> {
+    let mut hash = Sha256::new();
+    for (path, text) in files {
+        hash.update((path.len() as u64).to_le_bytes());
+        hash.update(path);
+        hash.update((text.len() as u64).to_le_bytes());
+        hash.update(text);
+    }
+    let key: [u8; 32] = hash.finalize().into();
+    let lock = || GRAPHS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(found) = lock().iter().find(|g| g.0 == key) {
+        return found.1.clone();
+    }
+    let graph = Arc::new(Graph::new(files));
+    let mut cached = lock();
+    cached.insert(0, (key, graph.clone()));
+    cached.truncate(CACHED_GRAPHS);
+    graph
+}
 
 pub(crate) fn routes() -> Router<Shared> {
     Router::new()
@@ -34,7 +61,13 @@ pub(crate) fn routes() -> Router<Shared> {
             "/api/scans/{id}/bookmarks",
             get(bookmarks).post(add_bookmark).delete(delete_bookmark),
         )
+        .route("/api/scans/{id}/callgraph", get(callgraph))
+        .route("/api/scans/{id}/routes", get(entry_routes))
         .route("/api/scans/{id}/findings/manual", post(add_finding))
+        .route(
+            "/api/scans/{id}/findings/manual/{fp}",
+            put(update_finding).delete(delete_finding),
+        )
 }
 
 /// Reads the scan's sources off the async threads and hands them to `use_them`.
@@ -154,9 +187,73 @@ async fn navigate(
         return Err(bad("请指定要跳转的标识符"));
     }
     let found = with_sources(app, t, id, move |files| {
-        Ok(nav::navigate(&files, &q.file, q.line, &q.symbol))
+        Ok(nav::navigate_with(
+            &files,
+            || call_graph(&files),
+            &q.file,
+            q.line,
+            &q.symbol,
+        ))
     });
     Ok(Json(found.await?))
+}
+
+#[derive(Deserialize)]
+struct CallGraphQuery {
+    file: String,
+    #[serde(default)]
+    line: usize,
+    #[serde(default)]
+    symbol: String,
+    depth: Option<usize>,
+}
+
+async fn callgraph(
+    State(app): State<Shared>,
+    Extension(t): Extension<Arc<Tenant>>,
+    UrlPath(id): UrlPath<String>,
+    Query(q): Query<CallGraphQuery>,
+) -> ApiResult<Json<Chain>> {
+    if q.symbol.len() > 200 {
+        return Err(bad("标识符过长"));
+    }
+    let depth = q.depth.unwrap_or(3).clamp(1, 6);
+    let found = with_sources(app, t, id, move |files| {
+        Ok(call_graph(&files).chain(&q.file, q.line, &q.symbol, depth))
+    });
+    Ok(Json(found.await?))
+}
+
+#[derive(Serialize)]
+struct Entry {
+    #[serde(flatten)]
+    route: Route,
+    /// Findings located in the handler or whose trace passes through it.
+    findings: usize,
+}
+
+async fn entry_routes(
+    State(app): State<Shared>,
+    Extension(t): Extension<Arc<Tenant>>,
+    UrlPath(id): UrlPath<String>,
+) -> ApiResult<Json<Vec<Entry>>> {
+    let found = with_sources(app, t.clone(), id.clone(), |files| {
+        Ok(entrypoints::routes(&files))
+    });
+    let found = found.await?;
+    let result = t.store.result(&id)?;
+    let entries = found.into_iter().map(|route| {
+        let inside = |file: &str, line: usize| {
+            file == route.file && (route.line..=route.end_line).contains(&line)
+        };
+        let findings = result
+            .findings
+            .iter()
+            .filter(|f| inside(&f.file, f.line) || f.trace.iter().any(|s| inside(&s.file, s.line)))
+            .count();
+        Entry { route, findings }
+    });
+    Ok(Json(entries.collect()))
 }
 
 async fn bookmarks(
@@ -292,16 +389,16 @@ fn check(f: &ManualFinding) -> ApiResult<()> {
     Ok(())
 }
 
-async fn add_finding(
-    State(app): State<Shared>,
-    Extension(t): Extension<Arc<Tenant>>,
-    Extension(actor): Extension<Actor>,
-    UrlPath(id): UrlPath<String>,
-    Json(body): Json<ManualFinding>,
-) -> ApiResult<Response> {
+/// The finding `body` describes, and the text of the file it is in.
+async fn build(
+    app: Shared,
+    t: Arc<Tenant>,
+    id: String,
+    body: ManualFinding,
+) -> ApiResult<(Finding, String)> {
     check(&body)?;
     let path = body.file.clone();
-    let found = with_sources(app, t.clone(), id.clone(), move |files| {
+    let found = with_sources(app, t, id, move |files| {
         Ok(files.into_iter().find(|f| f.0 == path))
     });
     let (file, source) = found.await?.ok_or_else(|| missing("文件"))?;
@@ -347,15 +444,74 @@ async fn add_finding(
         call_chain: Vec::new(),
         incremental: false,
     };
+    Ok((finding, source))
+}
+
+fn recorded(id: &str, finding: &Finding, actor: &Actor) -> AuditDetail {
+    AuditDetail(format!(
+        "{id} {} {}:{} {}（记录人 {}）",
+        finding.fingerprint, finding.file, finding.line, finding.title, actor.name
+    ))
+}
+
+async fn add_finding(
+    State(app): State<Shared>,
+    Extension(t): Extension<Arc<Tenant>>,
+    Extension(actor): Extension<Actor>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<ManualFinding>,
+) -> ApiResult<Response> {
+    let (finding, source) = build(app, t.clone(), id.clone(), body).await?;
     if !t.store.add_finding(&id, finding.clone(), &source)? {
         return Err(ApiError(
             StatusCode::CONFLICT,
             "相同位置与标题的发现项已存在".into(),
         ));
     }
-    let detail = AuditDetail(format!(
-        "{id} {} {}:{} {}（记录人 {}）",
-        finding.fingerprint, finding.file, finding.line, finding.title, actor.name
-    ));
+    let detail = recorded(&id, &finding, &actor);
     Ok((StatusCode::CREATED, Extension(detail), Json(finding)).into_response())
+}
+
+/// Replaces a manual finding. It keeps its fingerprint, so review decisions,
+/// tickets and evidence stay attached.
+async fn update_finding(
+    State(app): State<Shared>,
+    Extension(t): Extension<Arc<Tenant>>,
+    Extension(actor): Extension<Actor>,
+    UrlPath((id, fp)): UrlPath<(String, String)>,
+    Json(body): Json<ManualFinding>,
+) -> ApiResult<Response> {
+    let (mut finding, source) = build(app, t.clone(), id.clone(), body).await?;
+    finding.fingerprint = fp.clone();
+    if !t
+        .store
+        .change_manual_finding(&id, &fp, Some((finding.clone(), &source)))?
+    {
+        return Err(missing("手工发现项"));
+    }
+    let detail = recorded(&id, &finding, &actor);
+    Ok((Extension(detail), Json(finding)).into_response())
+}
+
+async fn delete_finding(
+    State(app): State<Shared>,
+    Extension(t): Extension<Arc<Tenant>>,
+    Extension(actor): Extension<Actor>,
+    UrlPath((id, fp)): UrlPath<(String, String)>,
+) -> ApiResult<Response> {
+    let project = find(&t, &id)?.project;
+    let result = t.store.result(&id)?;
+    let finding = result
+        .findings
+        .into_iter()
+        .find(|f| f.fingerprint == fp && f.category == Category::Manual);
+    let finding = finding.ok_or_else(|| missing("手工发现项"))?;
+    if !t.store.change_manual_finding(&id, &fp, None)? {
+        return Err(missing("手工发现项"));
+    }
+    if !t.store.seen_elsewhere(&project, &id, &fp) {
+        evidence::discard(app, t, project, fp).await?;
+    }
+    let detail = recorded(&id, &finding, &actor);
+    Ok((Extension(detail), Json(json!({ "ok": true }))).into_response())
 }

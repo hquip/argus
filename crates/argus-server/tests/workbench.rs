@@ -196,3 +196,164 @@ async fn manual_audit() {
     let (_, after) = call(&app, "GET", &base, None).await;
     assert!(after.to_string().contains("越权读取令牌"));
 }
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\nnot really a picture";
+
+async fn send(app: &Router, method: &str, uri: &str, body: &[u8]) -> (StatusCode, Vec<u8>) {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", "127.0.0.1:7878")
+        .header("x-argus", "1")
+        .body(Body::from(body.to_vec()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (status, bytes.to_vec())
+}
+
+#[tokio::test]
+async fn routes_call_graph_edits_and_evidence() {
+    let root = temp("deep");
+    std::fs::write(
+        root.join("src/web.py"),
+        "from flask import Flask, request\nfrom pkg.store import query; import os\napp = Flask(__name__)\n\n@app.route(\"/q\")\ndef search():\n    return query(os.system(request.args.get(\"q\")))\n\n@app.route(\"/me\")\n@login_required\ndef me():\n    return 1\n",
+    )
+    .unwrap();
+    let app = server(&root);
+    let id = scan(&app, &root).await;
+    let base = format!("/api/scans/{id}");
+    let get = |path: String| {
+        let app = app.clone();
+        async move { call(&app, "GET", &path, None).await }
+    };
+
+    let (status, routes) = get(format!("{base}/routes")).await;
+    assert_eq!(status, StatusCode::OK, "{routes}");
+    assert_eq!(routes[0]["path"], "/me");
+    assert_eq!(routes[0]["auth"], "protected");
+    assert_eq!(routes[0]["findings"], 0);
+    assert_eq!(routes[1]["path"], "/q");
+    assert_eq!(routes[1]["auth"], "unauthenticated");
+    assert_eq!(routes[1]["line"], 6);
+    assert!(routes[1]["findings"].as_u64().unwrap() > 0, "{routes}");
+
+    let (_, found) = get(format!("{base}/navigate?file=web.py&line=7&symbol=query")).await;
+    assert_eq!(found["definitions"][0]["match"], "exact", "{found}");
+    let (_, chain) = get(format!(
+        "{base}/callgraph?file=pkg/store.py&line=1&symbol=query"
+    ))
+    .await;
+    let callers = chain["roots"][0]["callers"].to_string();
+    assert!(
+        callers.contains("search") && callers.contains("web.py"),
+        "{chain}"
+    );
+    let (_, chain) = get(format!("{base}/callgraph?file=web.py&line=7&depth=2")).await;
+    assert_eq!(chain["roots"][0]["name"], "search", "{chain}");
+    assert_eq!(chain["roots"][0]["callees"][0]["name"], "query");
+
+    let manual = |title: &str, severity: &str| {
+        json!({ "file": "web.py", "line": 11, "title": title, "severity": severity,
+                "description": "接口缺少角色校验" })
+    };
+    let url = format!("{base}/findings/manual");
+    let (status, finding) = call(&app, "POST", &url, Some(manual("越权", "low"))).await;
+    assert_eq!(status, StatusCode::CREATED, "{finding}");
+    let fp = finding["fingerprint"].as_str().unwrap().to_string();
+    let (_, before) = get(base.clone()).await;
+
+    let one = format!("{url}/{fp}");
+    let (status, edited) = call(&app, "PUT", &one, Some(manual("水平越权", "critical"))).await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert_eq!(edited["fingerprint"], fp.as_str());
+    let (_, after) = get(base.clone()).await;
+    assert!(after.to_string().contains("水平越权"));
+    assert_eq!(after["gate"]["passed"], false);
+    assert_ne!(before["findings"], after["findings"]);
+
+    // only hand-recorded findings can be rewritten or removed
+    let automatic = after["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["rule_id"] != "manual/audit")
+        .unwrap()["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let other = format!("{url}/{automatic}");
+    let (status, _) = call(&app, "DELETE", &other, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(&app, "PUT", &other, Some(manual("x", "low"))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let evidence = format!("{base}/findings/{fp}/evidence");
+    let (status, _) = send(&app, "POST", &evidence, b"<svg onload=alert(1)>").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = send(&app, "POST", &evidence, &vec![0; 6 << 20]).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let upload = format!("{evidence}?name=%3Cburp%3E.png");
+    let (status, body) = send(&app, "POST", &upload, PNG).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let item: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(item["mime"], "image/png");
+    let shot = format!("{evidence}/{}", item["id"].as_str().unwrap());
+    let (_, listed) = get(evidence.clone()).await;
+    assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+    let (status, data) = send(&app, "GET", &shot, b"").await;
+    assert_eq!((status, data.as_slice()), (StatusCode::OK, PNG));
+    let stored = root.join("data/objects/evidence");
+    assert!(stored.is_dir());
+
+    let (_, report) = get(format!("{base}/report.html")).await;
+    let report = report.as_str().unwrap();
+    assert!(report.contains("data:image/png;base64,iVBOR"), "{report}");
+    assert!(report.contains("&lt;burp&gt;.png") && !report.contains("<burp>"));
+    assert!(report.contains("证据截图"));
+
+    let (status, _) = call(&app, "DELETE", &shot, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send(&app, "GET", &shot, b"").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    send(&app, "POST", &evidence, PNG).await;
+    let (status, _) = call(&app, "DELETE", &one, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(&app, "DELETE", &one, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = get(evidence).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let left: Vec<_> = walk(&stored);
+    assert!(left.is_empty(), "{left:?}");
+    let (_, gone) = get(base.clone()).await;
+    assert!(!gone.to_string().contains("水平越权"));
+
+    let (_, audit) = get("/api/audit".into()).await;
+    let audit = audit.to_string();
+    for action in [
+        "finding.manual.update",
+        "finding.manual.delete",
+        "evidence.add",
+        "evidence.delete",
+    ] {
+        assert!(audit.contains(action), "{action}: {audit}");
+    }
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .flat_map(|e| {
+            if e.path().is_dir() {
+                walk(&e.path())
+            } else {
+                vec![e.path()]
+            }
+        })
+        .collect()
+}

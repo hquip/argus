@@ -6,6 +6,7 @@ mod compliance;
 pub mod dap;
 mod db;
 mod debugger;
+mod evidence;
 mod hooks;
 mod intake;
 mod integrations;
@@ -762,6 +763,7 @@ async fn triage(
 }
 
 async fn export_report(
+    State(app): State<Shared>,
     Extension(t): Extension<Arc<Tenant>>,
     UrlPath(id): UrlPath<String>,
 ) -> ApiResult<Response> {
@@ -777,6 +779,7 @@ async fn export_report(
         triage: &triage,
         diff: projects::diff(&t, &scan)?,
         gate: hooks::evaluate(&t, &scan)?,
+        evidence: evidence::embedded(app, t.clone(), scan.project.clone()).await?,
     });
     Ok((
         [
@@ -964,6 +967,15 @@ fn action_of(method: &Method, path: &str) -> Option<&'static str> {
         // waivers record each state change themselves
         p if p.starts_with("/api/waivers") || p.ends_with("/waivers") => return None,
         p if p.ends_with("/findings/manual") => "finding.manual",
+        p if p.contains("/findings/manual/") => {
+            if delete {
+                "finding.manual.delete"
+            } else {
+                "finding.manual.update"
+            }
+        }
+        p if p.ends_with("/evidence") => "evidence.add",
+        p if p.contains("/evidence/") => "evidence.delete",
         p if p.ends_with("/bookmarks") => {
             if delete {
                 "bookmark.delete"
@@ -1135,6 +1147,7 @@ fn assemble(config: Config, queue: Option<Queue>) -> io::Result<(Router, Shared)
         .merge(integrations::routes())
         .merge(debugger::routes())
         .merge(workbench::routes())
+        .merge(evidence::routes())
         .merge(runtime::routes())
         .fallback(assets)
         .layer(middleware::from_fn_with_state(app.clone(), guard))

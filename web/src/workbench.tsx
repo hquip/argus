@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
-import { api, CATEGORY_LABEL, SEVERITIES, SEVERITY_LABEL, type Bookmark, type CodeSymbol, type Finding, type Navigation, type Scan, type SearchHits, type Severity } from "./api";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { api, CATEGORY_LABEL, SEVERITIES, SEVERITY_LABEL, type Bookmark, type CallChain, type CodeSymbol, type Finding, type MatchKind, type Navigation, type Scan, type SearchHits, type Severity } from "./api";
 import { CodeView, type Reader } from "./code";
 import type { DebugStart } from "./debug";
+import { EvidencePanel } from "./evidence";
 import { useRole } from "./session";
+import { ChainView, FilePicker, matchTag, RouteTable } from "./panorama";
 import { Icon, SeverityBadge } from "./ui";
 
 const OWASP = [
@@ -11,8 +13,31 @@ const OWASP = [
   "A09:2021 安全日志和监控故障", "A10:2021 服务端请求伪造",
 ];
 
-type Place = { file: string; line: number };
-type View = { tabs: string[]; active: string; focus: number; selected: [number, number] };
+export type Place = { file: string; line: number };
+type View = { tabs: string[]; active: string; focus: number; selected: [number, number]; history: Place[]; at: number; split?: Place };
+
+const EMPTY: View = { tabs: [], active: "", focus: 1, selected: [1, 1], history: [], at: -1 };
+
+const show = (v: View, { file, line }: Place): View => ({ ...v, tabs: v.tabs.includes(file) ? v.tabs : [...v.tabs, file], active: file, focus: line, selected: [line, line] });
+
+/** Moves to a place, remembering where from. */
+function visit(v: View, to: Place): View {
+  const history = v.history.slice(0, v.at + 1);
+  if (v.active) history[history.length - 1] = { file: v.active, line: v.selected[0] };
+  const last = history[history.length - 1];
+  if (last?.file !== to.file || last.line !== to.line) history.push(to);
+  const trimmed = history.slice(-100);
+  return { ...show(v, to), history: trimmed, at: trimmed.length - 1 };
+}
+
+/** Back (-1) or forward (+1) through the places visited. */
+function travel(v: View, step: number): View {
+  const at = v.at + step;
+  if (!v.history[at]) return v;
+  const history = [...v.history];
+  if (v.active) history[v.at] = { file: v.active, line: v.selected[0] };
+  return { ...show(v, history[at]), history, at };
+}
 
 /** Open files per scan, kept while the other tabs of the scan are shown. */
 const views = new Map<string, View>();
@@ -161,19 +186,20 @@ function Symbols({ scan, onJump }: { scan: string; onJump: (to: Place) => void }
       <input className="file-filter" value={q} onChange={(e) => setQ(e.target.value)} placeholder="按名称查找函数与类型" aria-label="查找符号" />
       {error && <div className="alert">{error}</div>}
       {!all && !error && <p className="muted wb-note">解析中…</p>}
-      {all && <Places title="符号" items={found.slice(0, 200).map((s) => ({ ...s, tag: s.container }))} onJump={onJump} />}
+      {all && <Places title="符号" items={found.slice(0, 200).map((s) => ({ ...s, tag: s.container, match: undefined }))} onJump={onJump} />}
       {found.length > 200 && <p className="muted wb-note">共 {found.length} 个，仅显示前 200 个，请继续输入。</p>}
     </>
   );
 }
 
-function Places({ title, items, onJump }: { title: string; items: { file: string; line: number; tag: string; snippet: string }[]; onJump: (to: Place) => void }) {
+function Places({ title, items, onJump }: { title: string; items: { file: string; line: number; tag: string; snippet: string; match?: MatchKind }[]; onJump: (to: Place) => void }) {
   return (
     <>
       <h3>{title} · {items.length}</h3>
       {items.map((i, n) => (
         <button key={n} className="wb-place" onClick={() => onJump(i)}>
           <span>{i.file}:{i.line}</span>
+          {i.match && matchTag(i.match)}
           {i.tag && <em>{i.tag}</em>}
           <code>{i.snippet}</code>
         </button>
@@ -182,8 +208,18 @@ function Places({ title, items, onJump }: { title: string; items: { file: string
   );
 }
 
-function FindingForm({ scan, file, range, onDone, onClose }: { scan: string; file: string; range: [number, number]; onDone: (f: Finding) => void; onClose: () => void }) {
-  const [form, setForm] = useState({ line: String(range[0]), end_line: String(range[1]), title: "", severity: "high" as Severity, cwe: "", owasp: "", description: "", remediation: "", evidence: "" });
+export function FindingForm({ scan, file, range, existing, onDone, onClose }: { scan: string; file: string; range: [number, number]; existing?: Finding; onDone: (f: Finding) => void; onClose: () => void }) {
+  const [form, setForm] = useState({
+    line: String(range[0]),
+    end_line: String(range[1]),
+    title: existing?.title ?? "",
+    severity: (existing?.severity ?? "high") as Severity,
+    cwe: existing?.cwe ?? "",
+    owasp: existing?.owasp ?? "",
+    description: existing?.message ?? "",
+    remediation: existing?.remediation ?? "",
+    evidence: existing?.trace.map((s) => s.note).join("\n") ?? "",
+  });
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const field = (name: keyof typeof form) => ({ name, value: form[name], onChange: (e: { target: { value: string } }) => setForm((f) => ({ ...f, [name]: e.target.value })) });
@@ -192,7 +228,8 @@ function FindingForm({ scan, file, range, onDone, onClose }: { scan: string; fil
     setBusy(true);
     setError("");
     try {
-      onDone(await api.addFinding(scan, { ...form, file, line: Number(form.line), end_line: Number(form.end_line), evidence: form.evidence.split("\n").filter((s) => s.trim()) }));
+      const body = { ...form, file, line: Number(form.line), end_line: Number(form.end_line), evidence: form.evidence.split("\n").filter((s) => s.trim()) };
+      onDone(await (existing ? api.updateFinding(scan, existing.fingerprint, body) : api.addFinding(scan, body)));
     } catch (e) {
       setError((e as Error).message);
       setBusy(false);
@@ -200,9 +237,9 @@ function FindingForm({ scan, file, range, onDone, onClose }: { scan: string; fil
   };
   return (
     <div className="overlay" onClick={(e) => e.target === e.currentTarget && onClose()}>
-      <form className="modal wb-form" onSubmit={submit} role="dialog" aria-label="记录手工发现">
+      <form className="modal wb-form" onSubmit={submit} role="dialog" aria-label={existing ? "编辑手工发现" : "记录手工发现"}>
         <header>
-          <h2>记录手工发现</h2>
+          <h2>{existing ? "编辑手工发现" : "记录手工发现"}</h2>
           <button type="button" className="icon-btn" aria-label="关闭" onClick={onClose}><Icon name="close" /></button>
         </header>
         <p className="mono muted">{file}</p>
@@ -233,7 +270,7 @@ function FindingForm({ scan, file, range, onDone, onClose }: { scan: string; fil
         {error && <div className="alert">{error}</div>}
         <div className="wb-actions">
           <button type="button" className="btn" onClick={onClose}>取消</button>
-          <button className="btn primary" disabled={busy}>保存发现</button>
+          <button className="btn primary" disabled={busy}>{existing ? "保存修改" : "保存发现"}</button>
         </div>
       </form>
     </div>
@@ -241,12 +278,13 @@ function FindingForm({ scan, file, range, onDone, onClose }: { scan: string; fil
 }
 
 export function Workbench({ scan, reload, onDebug }: { scan: Scan; reload: () => void; onDebug: (start: DebugStart) => void }) {
-  const readOnly = useRole() === "viewer";
+  const role = useRole();
+  const readOnly = role === "viewer";
   const [files, setFiles] = useState<string[]>([]);
   const [sources, setSources] = useState<Record<string, string>>({});
-  const [view, setView] = useState<View>(() => views.get(scan.id) ?? { tabs: [], active: "", focus: 1, selected: [1, 1] });
+  const [view, setView] = useState<View>(() => views.get(scan.id) ?? EMPTY);
   const [left, setLeft] = useState<"files" | "search" | "symbols">("files");
-  const [right, setRight] = useState<"marks" | "nav">("marks");
+  const [right, setRight] = useState<"marks" | "nav" | "chain">("marks");
   const [filter, setFilter] = useState("");
   const [closed, setClosed] = useState(new Set<string>());
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
@@ -258,7 +296,14 @@ export function Workbench({ scan, reload, onDebug }: { scan: Scan; reload: () =>
   const [recording, setRecording] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
-  const { tabs, active, focus, selected } = view;
+  const [routing, setRouting] = useState(false);
+  const [routed, setRouted] = useState(false);
+  const [picking, setPicking] = useState(false);
+  const [editing, setEditing] = useState<Finding>();
+  const [chain, setChain] = useState<CallChain>();
+  const [depth, setDepth] = useState(3);
+  const searchBox = useRef<HTMLDivElement>(null);
+  const { tabs, active, focus, selected, split } = view;
   const findings = scan.findings ?? [];
   const source = sources[active];
   const fail = useCallback((e: Error) => setError(e.message), []);
@@ -268,7 +313,8 @@ export function Workbench({ scan, reload, onDebug }: { scan: Scan; reload: () =>
   }, [scan.id, view]);
 
   const jump = useCallback(({ file, line }: Place) => {
-    setView((v) => ({ tabs: v.tabs.includes(file) ? v.tabs : [...v.tabs, file], active: file, focus: line, selected: [line, line] }));
+    setView((v) => visit(v, { file, line }));
+    setRouting(false);
     setOutline(undefined);
     setError("");
   }, []);
@@ -283,15 +329,17 @@ export function Workbench({ scan, reload, onDebug }: { scan: Scan; reload: () =>
   }, [scan.id, jump, fail]);
 
   useEffect(() => {
-    if (!active || sources[active] !== undefined) return;
-    api.file(scan.id, active).then((r) => setSources((s) => ({ ...s, [active]: r.content }))).catch(fail);
-  }, [scan.id, active, sources, fail]);
+    for (const path of [active, split?.file]) {
+      if (!path || sources[path] !== undefined) continue;
+      api.file(scan.id, path).then((r) => setSources((s) => ({ ...s, [path]: r.content }))).catch(fail);
+    }
+  }, [scan.id, active, split?.file, sources, fail]);
 
   const close = (file: string) =>
     setView((v) => {
       const at = v.tabs.indexOf(file);
       const rest = v.tabs.filter((t) => t !== file);
-      return v.active === file ? { tabs: rest, active: rest[Math.min(at, rest.length - 1)] ?? "", focus: 1, selected: [1, 1] } : { ...v, tabs: rest };
+      return v.active === file ? { ...v, tabs: rest, active: rest[Math.min(at, rest.length - 1)] ?? "", focus: 1, selected: [1, 1] } : { ...v, tabs: rest };
     });
 
   const navigate = (symbol: string, line: number, goto: boolean) => {
@@ -304,6 +352,36 @@ export function Workbench({ scan, reload, onDebug }: { scan: Scan; reload: () =>
       if (goto && to) jump(to);
     }).catch(fail);
   };
+
+  const trace = (symbol: string, line: number, levels: number) => {
+    setRight("chain");
+    setError("");
+    api.callgraph(scan.id, active, line, symbol, levels).then(setChain).catch(fail);
+  };
+
+  const keys = useRef<(e: KeyboardEvent) => void>(() => {});
+  keys.current = (e) => {
+    if (recording || editing) return;
+    const command = e.ctrlKey || e.metaKey;
+    const key = e.key.toLowerCase();
+    let run: (() => void) | undefined;
+    if (command && !e.shiftKey && key === "p") run = () => setPicking(true);
+    else if (command && e.shiftKey && key === "f")
+      run = () => {
+        setLeft("search");
+        requestAnimationFrame(() => searchBox.current?.querySelector<HTMLInputElement>('input[name="q"]')?.select());
+      };
+    else if (e.key === "F12" && word) run = () => navigate(word, selected[0], true);
+    else if (e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) run = () => setView((v) => travel(v, e.key === "ArrowLeft" ? -1 : 1));
+    if (!run) return;
+    e.preventDefault();
+    run();
+  };
+  useEffect(() => {
+    const listen = (e: KeyboardEvent) => keys.current(e);
+    window.addEventListener("keydown", listen);
+    return () => window.removeEventListener("keydown", listen);
+  }, []);
 
   const findingCounts = useMemo(() => count(scan.findings ?? []), [scan.findings]);
   const bookmarkCounts = useMemo(() => count(bookmarks), [bookmarks]);
@@ -353,6 +431,11 @@ export function Workbench({ scan, reload, onDebug }: { scan: Scan; reload: () =>
   };
   const unpin = (id: string) => api.removeBookmark(scan.id, id).then(() => setBookmarks((all) => all.filter((b) => b.id !== id))).catch(fail);
 
+  const removeFinding = (f: Finding) => {
+    if (!confirm(`删除手工发现「${f.title}」及其证据截图？`)) return;
+    api.removeFinding(scan.id, f.fingerprint).then(() => { setNotice(`已删除手工发现「${f.title}」`); reload(); }).catch(fail);
+  };
+
   const range = selected[0] === selected[1] ? `第 ${selected[0]} 行` : `第 ${selected[0]}–${selected[1]} 行`;
 
   return (
@@ -380,7 +463,7 @@ export function Workbench({ scan, reload, onDebug }: { scan: Scan; reload: () =>
             bookmarks={bookmarkCounts}
           />
         </div>
-        <div hidden={left !== "search"}>
+        <div hidden={left !== "search"} ref={searchBox}>
           <Search scan={scan.id} onJump={jump} />
         </div>
         {left === "symbols" && <Symbols scan={scan.id} onJump={jump} />}
@@ -396,28 +479,53 @@ export function Workbench({ scan, reload, onDebug }: { scan: Scan; reload: () =>
           ))}
         </div>
         <div className="wb-toolbar">
+          <button className="btn" aria-label="后退" title="后退 (Alt+←)" disabled={view.at <= 0} onClick={() => setView((v) => travel(v, -1))}>←</button>
+          <button className="btn" aria-label="前进" title="前进 (Alt+→)" disabled={view.at >= view.history.length - 1} onClick={() => setView((v) => travel(v, 1))}>→</button>
           <span className="mono muted" title={active}>{active || "未打开文件"}{active && ` · ${range}`}</span>
-          <button className="btn" disabled={!word} title="先在代码中点击一个标识符" onClick={() => navigate(word, selected[0], true)}>转到定义</button>
+          <button className="btn" disabled={!word} title="先在代码中点击一个标识符 (F12)" onClick={() => navigate(word, selected[0], true)}>转到定义</button>
           <button className="btn" disabled={!word} title="先在代码中点击一个标识符" onClick={() => navigate(word, selected[0], false)}>查找引用</button>
           <button className="btn" disabled={!active} onClick={() => { setRight("nav"); api.symbols(scan.id, active).then(setOutline).catch(fail); }}>文件大纲</button>
+          <button className="btn" disabled={!active} title="所点标识符或所在函数的调用链" onClick={() => trace(word, selected[0], depth)}>调用链</button>
+          <button className={`btn ${split ? "on" : ""}`} aria-pressed={!!split} disabled={!active} onClick={() => setView((v) => ({ ...v, split: v.split ? undefined : { file: v.active, line: v.selected[0] } }))}>分屏</button>
+          <button className={`btn ${routing ? "on" : ""}`} aria-pressed={routing} onClick={() => { setRouted(true); setRouting((r) => !r); }}>路由入口</button>
+          <button className="btn" title="快速打开文件 (Ctrl/⌘+P)" onClick={() => setPicking(true)}>打开文件</button>
           <button className="btn" disabled={!active || readOnly} onClick={() => { setNotice(""); setRecording(true); }}>记录发现</button>
           <button className="btn primary" disabled={!active || readOnly} onClick={() => onDebug({ file: active, line: selected[0] })}><Icon name="bug" /> 从此行启动污点断点</button>
         </div>
         {error && <div className="alert">{error}</div>}
         {notice && <div className="alert warn" role="status">{notice}</div>}
-        {source === undefined ? (
-          <p className="muted wb-note">{active ? "加载中…" : "从左侧选择文件"}</p>
-        ) : (
-          <div className="viewer">
-            <CodeView key={active} source={source} marks={[]} focus={focus} reader={reader} />
-          </div>
-        )}
+        <div hidden={!routing}>{routed && <RouteTable scan={scan.id} version={scan.findings} onJump={jump} />}</div>
+        {!routing && <div className={`wb-panes ${split ? "split" : ""}`}>
+          {source === undefined ? (
+            <p className="muted wb-note">{active ? "加载中…" : "从左侧选择文件"}</p>
+          ) : (
+            <div className="viewer">
+              <CodeView key={active} source={source} marks={[]} focus={focus} reader={reader} />
+            </div>
+          )}
+          {split && (
+            <div className="wb-split">
+              <div>
+                <select aria-label="分屏文件" value={split.file} onChange={(e) => setView((v) => ({ ...v, split: { file: e.target.value, line: 1 } }))}>
+                  {files.map((f) => <option key={f}>{f}</option>)}
+                </select>
+                <button className="btn" onClick={() => setView((v) => ({ ...v, split: { file: v.active, line: v.selected[0] } }))}>载入左侧当前位置</button>
+              </div>
+              {sources[split.file] !== undefined && (
+                <div className="viewer">
+                  <CodeView key={split.file} source={sources[split.file]} marks={[]} focus={split.line} />
+                </div>
+              )}
+            </div>
+          )}
+        </div>}
       </div>
 
       <div className="pane wb-right">
         <div className="wb-switch">
           <button className={right === "marks" ? "on" : ""} onClick={() => setRight("marks")}>书签与笔记 · {bookmarks.length}</button>
           <button className={right === "nav" ? "on" : ""} onClick={() => setRight("nav")}>代码导航</button>
+          <button className={right === "chain" ? "on" : ""} onClick={() => setRight("chain")}>调用链</button>
         </div>
         {right === "marks" ? (
           <>
@@ -436,6 +544,13 @@ export function Workbench({ scan, reload, onDebug }: { scan: Scan; reload: () =>
                   <div key={f.fingerprint} className="wb-finding">
                     <SeverityBadge severity={f.severity} /> <span className="chip">{CATEGORY_LABEL[f.category]}</span>
                     <p>{f.title}</p>
+                    {f.category === "manual" && !readOnly && (
+                      <div className="wb-actions">
+                        <button className="btn" onClick={() => setEditing(f)}>编辑</button>
+                        {role === "admin" && <button className="btn" onClick={() => removeFinding(f)}>删除</button>}
+                      </div>
+                    )}
+                    <EvidencePanel scan={scan.id} fingerprint={f.fingerprint} />
                   </div>
                 ))}
               </>
@@ -452,14 +567,21 @@ export function Workbench({ scan, reload, onDebug }: { scan: Scan; reload: () =>
               </div>
             ))}
           </>
+        ) : right === "chain" ? (
+          <ChainView
+            chain={chain}
+            depth={depth}
+            onDepth={(d) => { setDepth(d); if (active) trace(word, selected[0], d); }}
+            onJump={jump}
+          />
         ) : outline ? (
           <>
-            <Places title="文件大纲" items={outline.map((s) => ({ ...s, tag: s.container }))} onJump={(p) => setView((v) => ({ ...v, focus: p.line, selected: [p.line, p.line] }))} />
+            <Places title="文件大纲" items={outline.map((s) => ({ ...s, tag: s.container, match: undefined }))} onJump={(p) => setView((v) => visit(v, { file: v.active, line: p.line }))} />
             <button className="btn" onClick={() => setOutline(undefined)}>返回引用结果</button>
           </>
         ) : found ? (
           <>
-            <p className="wb-note">标识符 <b className="mono">{found.symbol}</b>（按名称匹配，不做类型解析）</p>
+            <p className="wb-note">标识符 <b className="mono">{found.symbol}</b>（“精确”经调用图解析，其余仅名称相同）</p>
             <Places title="定义" items={found.definitions.map((d) => ({ ...d, tag: d.container }))} onJump={jump} />
             <Places title="引用与调用者" items={found.references.map((r) => ({ ...r, tag: [r.call ? "调用" : "引用", r.caller].filter(Boolean).join(" · ") }))} onJump={jump} />
             {found.truncated && <p className="muted wb-note">仅显示前 500 处引用。</p>}
@@ -469,6 +591,21 @@ export function Workbench({ scan, reload, onDebug }: { scan: Scan; reload: () =>
         )}
       </div>
 
+      {picking && <FilePicker files={files} onPick={(file) => jump({ file, line: 1 })} onClose={() => setPicking(false)} />}
+      {editing && (
+        <FindingForm
+          scan={scan.id}
+          file={editing.file}
+          range={[editing.line, editing.line + editing.snippet.split("\n").length - 1]}
+          existing={editing}
+          onClose={() => setEditing(undefined)}
+          onDone={(f) => {
+            setEditing(undefined);
+            setNotice(`已更新手工发现「${f.title}」`);
+            reload();
+          }}
+        />
+      )}
       {recording && (
         <FindingForm
           scan={scan.id}
