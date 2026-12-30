@@ -443,6 +443,7 @@ async fn build(
         evidence: Vec::new(),
         call_chain: Vec::new(),
         incremental: false,
+        infeasible: None,
     };
     Ok((finding, source))
 }

@@ -14,7 +14,16 @@ export interface TraceStep {
   function?: string;
 }
 
+export interface SymbolicReport {
+  feasibility: "sat" | "unsat" | "unknown";
+  constraints: { file: string; line: number; text: string; kind: string; modeled: boolean }[];
+  contradiction?: string;
+  witness: Record<string, string>;
+  notes: string[];
+}
+
 export interface Finding {
+  infeasible?: string;
   incremental?: boolean;
   fingerprint: string;
   rule_id: string;
@@ -759,6 +768,8 @@ export const api = {
     request<AiSettings>("/api/settings/ai", { method: "PUT", body: JSON.stringify(body) }),
   testAiSettings: (body: AiSettingsUpdate) =>
     request<{ model: string; reply: string }>("/api/settings/ai/test", { method: "POST", body: JSON.stringify(body) }),
+  symbolic: (scan: string, fingerprint: string) =>
+    request<SymbolicReport>(`/api/scans/${scan}/findings/${fingerprint}/symbolic`, { method: "POST" }),
   aiTriage: (scan: string, fingerprint: string) =>
     request<AiOpinion>(`/api/scans/${scan}/findings/${fingerprint}/ai-triage`, { method: "POST" }),
   aiTriageBatch: (scan: string) =>

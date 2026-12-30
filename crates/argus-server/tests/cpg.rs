@@ -85,6 +85,27 @@ async fn graph_queries_and_ai_audit() {
     let (status, _) = call(&app, "POST", &query, Some(json!({"query": "rm -rf"}))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
+    let (_, detail) = call(&app, "GET", &base, None).await;
+    let traced = detail["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["rule_id"].as_str().unwrap().starts_with("taint/"))
+        .unwrap();
+    let symbolic = format!(
+        "{base}/findings/{}/symbolic",
+        traced["fingerprint"].as_str().unwrap()
+    );
+    for method in ["GET", "POST"] {
+        let (status, report) = call(&app, method, &symbolic, None).await;
+        assert_eq!(status, StatusCode::OK, "{report}");
+        assert_eq!(report["feasibility"], "sat", "{report}");
+        assert!(report["constraints"].is_array() && report["witness"].is_object());
+    }
+    let unknown = format!("{base}/findings/nope/symbolic");
+    let (status, _) = call(&app, "GET", &unknown, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
     let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
     let log = seen.clone();
     let model = Router::new().route(

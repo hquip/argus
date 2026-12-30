@@ -21,6 +21,7 @@ pub mod sbom;
 mod sca;
 mod secrets;
 pub mod semgrep;
+pub mod symbolic;
 mod taint;
 
 use serde::{Deserialize, Serialize};
@@ -119,6 +120,9 @@ pub struct Finding {
     /// Incremental scans only: the diff introduced or affects this finding.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub incremental: bool,
+    /// Why the recorded path cannot run, when symbolic analysis proves it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub infeasible: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -164,6 +168,8 @@ pub struct Options {
     pub diff_only: bool,
     /// Return redacted copies of all files in [`ScanResult::snapshot`].
     pub snapshot: bool,
+    /// Drop taint findings whose sink symbolic analysis proves unreachable.
+    pub prune_infeasible: bool,
 }
 
 /// The files a scan of `root` would read.
@@ -385,6 +391,7 @@ fn taint_findings(files: &[(String, String)], rules: &RuleSet) -> (Vec<Finding>,
                 evidence: vec![],
                 call_chain: vec![],
                 incremental: false,
+                infeasible: None,
             };
             if let Some(spec) = spec {
                 finding.rule_id = spec.id.clone();
@@ -442,6 +449,7 @@ fn constant_findings(
                 evidence: vec![],
                 call_chain: vec![],
                 incremental: false,
+                infeasible: None,
             });
         }
     }
@@ -545,9 +553,14 @@ pub fn scan(root: &Path, options: Options) -> std::io::Result<ScanResult> {
         ) || !config_credentials.contains(&(f.file.clone(), f.line))
     });
 
+    symbolic::annotate(&files, &mut findings, options.prune_infeasible);
+
     // Secrets must not leak through snippets of other findings.
     for f in &mut findings {
         redacted.apply(&mut f.snippet);
+        if let Some(why) = &mut f.infeasible {
+            redacted.apply(why);
+        }
         for step in &mut f.trace {
             redacted.apply(&mut step.code);
         }

@@ -64,6 +64,10 @@ pub struct Report {
 
 /// `suite` is a BenchmarkJava checkout: `expectedresults-*.csv` next to `src/`.
 pub fn run(suite: &Path, split: Split) -> std::io::Result<Report> {
+    run_with(suite, split, Options::default())
+}
+
+pub fn run_with(suite: &Path, split: Split, options: Options) -> std::io::Result<Report> {
     let invalid = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, m.to_string());
     let expected = std::fs::read_dir(suite)?
         .filter_map(Result::ok)
@@ -75,7 +79,7 @@ pub fn run(suite: &Path, split: Split) -> std::io::Result<Report> {
         })
         .ok_or_else(|| invalid("未找到 expectedresults-*.csv"))?;
     let expected = std::fs::read_to_string(expected)?;
-    let result = scan(&suite.join("src"), Options::default())?;
+    let result = scan(&suite.join("src"), options)?;
     let mut found: HashMap<&str, HashSet<&str>> = HashMap::new();
     for f in &result.findings {
         let name = f.file.rsplit('/').next().unwrap_or(&f.file);

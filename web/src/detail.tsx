@@ -4,6 +4,7 @@ import { ReportExport } from "./report";
 import { AiCard } from "./ai";
 import { api, formatTime, ticketLabel, CATEGORY_LABEL, SEVERITIES, SEVERITY_LABEL, STATUSES, STATUS_LABEL, type Category, type RetestState, RETEST_LABEL, RETEST_STATES, type Dependency, type Evidence, type Finding, type Incremental, type Scan, type Severity, type Status, type Tracker } from "./api";
 import { CodeView, type Mark } from "./code";
+import { SymbolicPanel } from "./symbolic";
 import { DapPanel, Debugger, ProofBadge, type DebugStart } from "./debug";
 import { useLoad } from "./pages";
 import { useTheme } from "./theme";
@@ -110,7 +111,7 @@ function Detail({ scan, finding, trackers, onTriage, onAssessed, dap, onDebug }:
   const [step, setStep] = useState(finding.trace.length - 1);
   const [note, setNote] = useState(finding.note);
   const light = useTheme() === "light";
-  const [opened, setOpened] = useState<Evidence>();
+  const [opened, setOpened] = useState<Pick<Evidence, "file" | "line">>();
   const current = finding.trace[step];
   const file = opened?.file ?? current?.file ?? finding.file;
   const focus = opened?.line ?? current?.line ?? finding.line;
@@ -169,6 +170,10 @@ function Detail({ scan, finding, trackers, onTriage, onAssessed, dap, onDebug }:
         </div>
       )}
       {finding.ai && <AiCard ai={finding.ai} />}
+      {finding.infeasible && <p className="contradiction">符号执行：记录的传播路径不可达（{finding.infeasible}）</p>}
+      {finding.category !== "dependency" && (
+        <SymbolicPanel scan={scan.id} fingerprint={finding.fingerprint} onJump={(to) => setOpened(to)} />
+      )}
       {finding.category === "manual" && !readOnly && (
         <div className="manual-actions">
           <button className="btn" onClick={() => setEditing(true)}>编辑手工发现</button>
@@ -383,6 +388,7 @@ function Findings({ scan, trackers, reload, hide, setHide, dap, onDebug }: { sca
                 {f.runtime_proof?.status === "verified_exploitable" && <span className="tag proof-tag">实测命中</span>}
                 {f.waiver && <span className={`waiver-state ws-${f.waiver.status}`}>{f.waiver.status === "approved" ? "已豁免" : "待审批"}</span>}
                 {f.linked_tickets?.map((t) => <span key={t.provider} className="tag ticket-tag">{ticketLabel(t)}</span>)}
+                {f.infeasible && <span className="tag infeasible" title={f.infeasible}>路径不可达</span>}
                 {f.retest && f.retest.status !== "pending" && <span className={`tag rt-${f.retest.status}`}>{RETEST_LABEL[f.retest.status]}</span>}
                 {f.status !== "open" && <span className={`tag st-${f.status}`}>{STATUS_LABEL[f.status]}</span>}
               </span>

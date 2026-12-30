@@ -63,6 +63,9 @@ enum Command {
         output: Option<PathBuf>,
         #[arg(long)]
         offline: bool,
+        /// 丢弃符号执行证明汇聚点不可达的污点发现
+        #[arg(long)]
+        prune_infeasible: bool,
         /// 离线 OSV 漏洞库；设置后依赖比对不访问网络
         #[arg(long, env = "ARGUS_OSV_DB")]
         osv_db: Option<PathBuf>,
@@ -121,6 +124,9 @@ enum Command {
         /// 把完整结果写入 JSON 文件
         #[arg(long)]
         json: Option<PathBuf>,
+        /// 丢弃符号执行证明汇聚点不可达的污点发现
+        #[arg(long)]
+        prune_infeasible: bool,
     },
 }
 
@@ -395,6 +401,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
             format,
             output,
             offline,
+            prune_infeasible,
             osv_db,
             fail_on,
             sbom_cdx,
@@ -419,6 +426,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     osv_db,
                     changes,
                     diff_only,
+                    prune_infeasible,
                     ..Default::default()
                 },
             )?;
@@ -530,13 +538,22 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
             println!("已导出报告: {}", output.display());
             Ok(ExitCode::SUCCESS)
         }
-        Command::Benchmark { suite, split, json } => {
+        Command::Benchmark {
+            suite,
+            split,
+            json,
+            prune_infeasible,
+        } => {
             let split = match split {
                 Split::All => bench::Split::All,
                 Split::Odd => bench::Split::Odd,
                 Split::Even => bench::Split::Even,
             };
-            let report = bench::run(&suite, split)?;
+            let options = Options {
+                prune_infeasible,
+                ..Default::default()
+            };
+            let report = bench::run_with(&suite, split, options)?;
             println!(
                 "{:<14}{:>6}{:>6}{:>6}{:>6}{:>6}{:>8}{:>8}{:>8}{:>8}",
                 "category", "cases", "TP", "FP", "TN", "FN", "TPR", "FPR", "Prec", "Youden"

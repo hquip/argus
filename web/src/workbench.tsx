@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import { api, CATEGORY_LABEL, SEVERITIES, SEVERITY_LABEL, type Bookmark, type CallChain, type CodeSymbol, type Finding, type MatchKind, type Navigation, type Scan, type SearchHits, type Severity } from "./api";
 import { CodeView, type Reader } from "./code";
 import { AiAuditPanel, CpgPanel } from "./cpg";
+import { SymbolicPanel } from "./symbolic";
 import type { DebugStart } from "./debug";
 import { EvidencePanel } from "./evidence";
 import { FileIcon, FileTree } from "./filetree";
@@ -245,6 +246,7 @@ export function Workbench({ scan, reload, onDebug }: { scan: Scan; reload: () =>
   const [depth, setDepth] = useState(3);
   const searchBox = useRef<HTMLDivElement>(null);
   const { tabs, active, focus, selected, split } = view;
+  const [traced, setTraced] = useState("");
   const findings = scan.findings ?? [];
   const source = sources[active];
   const fail = useCallback((e: Error) => setError(e.message), []);
@@ -342,15 +344,20 @@ export function Workbench({ scan, reload, onDebug }: { scan: Scan; reload: () =>
     badges,
     selected,
     word,
-    onLine: (line, extend) =>
-      setView((v) => ({ ...v, selected: extend ? [Math.min(v.selected[0], line), Math.max(v.selected[0], line)] : [line, line] })),
+    onLine: (line, extend) => {
+      setTraced("");
+      setView((v) => ({ ...v, selected: extend ? [Math.min(v.selected[0], line), Math.max(v.selected[0], line)] : [line, line] }));
+    },
     onWord: (w, line) => {
       setView((v) => ({ ...v, selected: [line, line] }));
       navigate(w, line, false);
     },
   };
 
-  const here = findings.filter((f) => f.file === active && f.line >= selected[0] && f.line <= selected[1]);
+  const onLines = findings.filter((f) => f.file === active && f.line >= selected[0] && f.line <= selected[1]);
+  // following a path constraint keeps its finding on screen
+  const followed = findings.find((f) => f.fingerprint === traced);
+  const here = followed ? [followed, ...onLines.filter((f) => f !== followed)] : onLines;
   const pinned = bookmarks.find((b) => b.file === active && b.line === selected[0]);
   useEffect(() => {
     setLabel(pinned?.label ?? "");
@@ -472,7 +479,7 @@ export function Workbench({ scan, reload, onDebug }: { scan: Scan; reload: () =>
             )}
             {here.length > 0 && (
               <>
-                <h3>所选行的发现 · {here.length}</h3>
+                <h3>{followed ? "追踪中与所选行的发现" : "所选行的发现"} · {here.length}</h3>
                 {here.map((f) => (
                   <div key={f.fingerprint} className="wb-finding">
                     <SeverityBadge severity={f.severity} /> <span className="chip">{CATEGORY_LABEL[f.category]}</span>
@@ -483,6 +490,7 @@ export function Workbench({ scan, reload, onDebug }: { scan: Scan; reload: () =>
                         {role === "admin" && <button className="btn" onClick={() => removeFinding(f)}>删除</button>}
                       </div>
                     )}
+                    {f.category !== "dependency" && <SymbolicPanel scan={scan.id} fingerprint={f.fingerprint} onJump={(to) => { setTraced(f.fingerprint); jump(to); }} />}
                     <EvidencePanel scan={scan.id} fingerprint={f.fingerprint} />
                   </div>
                 ))}

@@ -3,9 +3,11 @@
 
 use crate::tenant::Tenant;
 use crate::workbench::with_sources;
-use crate::{ai, bad, ApiResult, AuditDetail, Shared};
+use crate::{ai, bad, find, ApiError, ApiResult, AuditDetail, Shared};
 use argus_engine::cpg::{Context, Cpg, Neighbor, Preset, QueryResult, Stats, PRESETS};
+use argus_engine::symbolic::{Project, Report};
 use axum::extract::{Path as UrlPath, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
@@ -49,6 +51,10 @@ pub(crate) fn routes() -> Router<Shared> {
     Router::new()
         .route("/api/scans/{id}/cpg/stats", get(stats))
         .route("/api/scans/{id}/cpg/query", post(query))
+        .route(
+            "/api/scans/{id}/findings/{fp}/symbolic",
+            get(symbolic).post(symbolic),
+        )
         .route("/api/scans/{id}/workbench/ai-audit", post(audit))
 }
 
@@ -89,6 +95,26 @@ async fn query(
         move |files| Ok(build(&files).query(&body.query)),
     );
     Ok(Json(found.await?.map_err(|e| bad(&e))?))
+}
+
+/// Whether a finding's path can run, decided from the archived sources.
+async fn symbolic(
+    State(app): State<Shared>,
+    Extension(t): Extension<Arc<Tenant>>,
+    UrlPath((id, fp)): UrlPath<(String, String)>,
+) -> ApiResult<Json<Report>> {
+    find(&t, &id)?;
+    let finding = t
+        .store
+        .result(&id)?
+        .findings
+        .into_iter()
+        .find(|f| f.fingerprint == fp)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "发现项不存在".into()))?;
+    let report = with_sources(app, t, id, move |files| {
+        Ok(Project::new(&files).finding(&finding))
+    });
+    Ok(Json(report.await?))
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]

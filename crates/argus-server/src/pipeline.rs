@@ -83,6 +83,8 @@ pub fn run(
         changes: incremental.changes,
         diff_only: incremental.diff_only,
         snapshot: true,
+        prune_infeasible: std::env::var("ARGUS_PRUNE_INFEASIBLE")
+            .is_ok_and(|v| v == "1" || v == "true"),
     };
     let mut result = argus_engine::scan(&root, options)?;
     stage("保存结果");

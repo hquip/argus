@@ -302,6 +302,7 @@ pub fn scan(files: &[(String, String)]) -> (Vec<Finding>, Redactions) {
                         evidence: vec![],
                         call_chain: vec![],
                         incremental: false,
+                        infeasible: None,
                     });
                 }
             }

@@ -682,6 +682,7 @@ pub fn scan(
                 evidence: d.evidence.clone(),
                 call_chain: d.call_chain.clone(),
                 incremental: false,
+                infeasible: None,
             });
         }
     }

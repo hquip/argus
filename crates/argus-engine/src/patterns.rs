@@ -69,6 +69,7 @@ fn finding(rule: &RuleSpec, path: &str, line: usize, text: &str) -> Finding {
         evidence: vec![],
         call_chain: vec![],
         incremental: false,
+        infeasible: None,
     }
 }
 

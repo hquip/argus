@@ -950,7 +950,7 @@ fn action_of(method: &Method, path: &str) -> Option<&'static str> {
         p if p.starts_with("/api/debug/") || p.ends_with("/debug/sessions") => return None,
         // runtime verification records its outcome
         p if p.ends_with("/dap-verify") => return None,
-        p if p.ends_with("/cpg/query") => return None,
+        p if p.ends_with("/cpg/query") || p.ends_with("/symbolic") => return None,
         p if p.ends_with("/workbench/ai-audit") => "ai.audit",
         // waivers record each state change themselves
         p if p.starts_with("/api/waivers") || p.ends_with("/waivers") => return None,

@@ -198,6 +198,18 @@ cpg.literal.regex("(?i)select .* from")
 
 右侧栏的 **AI 审计**（`POST /api/scans/{id}/workbench/ai-audit`）把所选代码、路由鉴权状态和调用上下游发给「设置 / AI 配置」中的模型（OpenAI 兼容接口，如内网 Ollama、vLLM），支持解释逻辑、鉴权/越权排查、验证 PoC 三种模式，可一键转为手工发现。发送前按密钥规则脱敏；`--airgap` 下只允许本机和内网地址。
 
+## 符号执行 / 路径可达性
+
+在发现详情或 `代码工作台` 中点击「分析」，沿该发现记录的传播路径提取分支、守卫与赋值条件，用内置的纯 Rust 求解器（整数区间与线性运算、布尔、字符串相等 / 前缀 / 后缀 / 包含 / 长度）判定：
+
+- **可达 SAT**：给出能走到该行的普通示例取值（不生成任何攻击载荷）。
+- **不可达 UNSAT**：列出互相矛盾的条件。
+- **未知**：存在无法建模的条件。
+
+接口：`GET` 或 `POST /api/scans/{id}/findings/{fp}/symbolic`。扫描时会标注不可达的污点发现；默认保留它们，`argus scan --prune-infeasible`（服务端用 `ARGUS_PRUNE_INFEASIBLE=1`）仅丢弃汇聚点本身被证明不可达的发现。
+
+这是启发式静态分析，不是完备证明：忽略整数溢出，经别名或指针的写入可能被漏掉，Rust `match` 与 Kotlin `when` 分支条件未提取，不支持正则约束。
+
 ## 严格离线模式
 
 `argus --airgap serve`（`scan`、`argus-worker` 同样支持），或设置 `ARGUS_AIRGAP=true`：
