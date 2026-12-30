@@ -134,7 +134,12 @@ fn params(ctx: &mut Ctx, n: Node) -> Vec<Param> {
                         .any(|k| d.starts_with(k))
                 })
                 .map(|d| format!("{d} {name}"));
-            Param { name, ty, source }
+            Param {
+                name,
+                ty,
+                source,
+                line: line(p),
+            }
         })
         .collect()
 }
@@ -156,6 +161,7 @@ fn func(ctx: &mut Ctx, n: Node, name: String, class: Option<String>) -> Func {
         body,
         line: line(n),
         ret_type: None,
+        entry: false,
     }
 }
 
@@ -164,6 +170,48 @@ fn is_function(n: Node) -> bool {
         n.kind(),
         "arrow_function" | "function_expression" | "generator_function"
     )
+}
+
+/// `exports.f = …` and `module.exports = { f, g() {} }` define functions other files call.
+fn exported(ctx: &mut Ctx, n: Node) -> bool {
+    let (Some(left), Some(right)) = (
+        n.child_by_field_name("left"),
+        n.child_by_field_name("right"),
+    ) else {
+        return false;
+    };
+    let target = ctx.text(left);
+    let named_export = target
+        .strip_prefix("module.exports.")
+        .or_else(|| target.strip_prefix("exports."));
+    if let Some(name) = named_export {
+        if is_function(right) {
+            let f = func(ctx, right, name.to_string(), None);
+            ctx.module.funcs.push(f);
+            return true;
+        }
+    }
+    if target != "module.exports" || right.kind() != "object" {
+        return false;
+    }
+    for member in named(right) {
+        let f = match member.kind() {
+            "method_definition" => {
+                let name = ctx.field_text(member, "name").unwrap_or_default();
+                func(ctx, member, name, None)
+            }
+            "pair" => match member.child_by_field_name("value") {
+                Some(v) if is_function(v) => {
+                    let name = ctx.field_text(member, "key").unwrap_or_default();
+                    func(ctx, v, name, None)
+                }
+                _ => continue,
+            },
+            _ => continue,
+        };
+        ctx.module.funcs.push(f);
+    }
+    true
 }
 
 fn block(ctx: &mut Ctx, n: Option<Node>) -> Vec<Stmt> {
@@ -231,6 +279,10 @@ fn stmts(ctx: &mut Ctx, n: Node, out: &mut Vec<Stmt>) {
             }
         }
         "assignment_expression" | "augmented_assignment_expression" => {
+            if exported(ctx, n) {
+                ctx.leave();
+                return;
+            }
             if let (Some(l), Some(r)) = (
                 n.child_by_field_name("left"),
                 n.child_by_field_name("right"),
@@ -262,6 +314,12 @@ fn stmts(ctx: &mut Ctx, n: Node, out: &mut Vec<Stmt>) {
                 branches.push(block(ctx, alt));
             }
             out.push(branch(branches, exhaustive));
+            if let (Some(c), Some(t)) = (
+                n.child_by_field_name("condition"),
+                n.child_by_field_name("consequence"),
+            ) {
+                out.extend(super::guard::guard(ctx.text(c), ctx.text(t)));
+            }
         }
         "switch_statement" => {
             if let Some(v) = n.child_by_field_name("value") {

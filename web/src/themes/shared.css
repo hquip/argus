@@ -36,3 +36,13 @@
   .diff-new { color: #60a5fa; }
   .item-meta > span.diff-new { display: inline-block; }
 }
+
+:root[data-theme] {
+  .call-chain { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; list-style: none; }
+  .call-chain li { display: flex; align-items: center; gap: 4px; }
+  .call-chain li + li::before { content: "→"; opacity: 0.5; }
+  .call-chain button { display: inline-flex; gap: 6px; }
+  .flow-func { display: block; font-family: var(--mono, ui-monospace, monospace); font-size: 11px; opacity: 0.65; overflow-wrap: anywhere; }
+  .sbom-actions { display: inline-flex; gap: 8px; margin-left: auto; }
+  .flow-code { font: 11px var(--mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}

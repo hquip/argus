@@ -86,6 +86,7 @@ pub fn scan(files: &[(String, String)], custom: &[RuleSpec]) -> Vec<Finding> {
                     trace: vec![],
                     reachability: None,
                     evidence: vec![],
+                    call_chain: vec![],
                 });
             }
         }

@@ -38,3 +38,20 @@ fn fail_on_sets_the_exit_code() {
     assert_eq!(exit_code(&clean, &["--fail-on", "low"]), 0);
     assert_eq!(exit_code(&clean.join("missing"), &["--fail-on", "low"]), 2);
 }
+
+#[test]
+fn scan_writes_both_sbom_formats() {
+    let dir = temp("sbom", "requirements.txt", "flask==2.0.1\n");
+    let (cdx, spdx) = (dir.join("bom.cdx.json"), dir.join("bom.spdx.json"));
+    let flags = [
+        "--sbom-cdx",
+        cdx.to_str().unwrap(),
+        "--sbom-spdx",
+        spdx.to_str().unwrap(),
+    ];
+    assert_eq!(exit_code(&dir, &flags), 0);
+    for (file, marker) in [(cdx, "CycloneDX"), (spdx, "SPDX-2.3")] {
+        let text = std::fs::read_to_string(file).unwrap();
+        assert!(text.contains(marker) && text.contains("pkg:pypi/flask@2.0.1"));
+    }
+}

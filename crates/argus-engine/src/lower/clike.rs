@@ -281,6 +281,7 @@ fn function(ctx: &mut Ctx, n: Node, class: Option<&str>) {
         body,
         line: line(n),
         ret_type,
+        entry: false,
     });
 }
 
@@ -371,7 +372,12 @@ fn params(ctx: &mut Ctx, n: Node, func: &str) -> Vec<Param> {
             source = Some(format!("命令行参数 {name}"));
         }
         annotation.clear();
-        out.push(Param { name, ty, source });
+        out.push(Param {
+            name,
+            ty,
+            source,
+            line: line(p),
+        });
     }
     out
 }

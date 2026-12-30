@@ -2,7 +2,7 @@
 
 use crate::projects::Diff;
 use crate::store::{Scan, Status, Triage};
-use argus_engine::{Category, Finding, Reachability, ScanResult, Severity};
+use argus_engine::{sbom, Category, Finding, Reachability, ScanResult, Severity};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -97,21 +97,8 @@ fn category(c: Category) -> &'static str {
 
 /// UTC date and time of a Unix timestamp.
 fn utc(seconds: u64) -> String {
-    let (days, rest) = (seconds / 86_400, seconds % 86_400);
-    // Howard Hinnant's civil-from-days, for dates after 1970
-    let z = days + 719_468;
-    let (era, doe) = (z / 146_097, z % 146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + u64::from(month <= 2);
-    format!(
-        "{year}-{month:02}-{day:02} {:02}:{:02} UTC",
-        rest / 3600,
-        rest % 3600 / 60
-    )
+    let t = sbom::rfc3339(seconds);
+    format!("{} {} UTC", &t[..10], &t[11..16])
 }
 
 fn location(f: &Finding) -> String {
@@ -318,7 +305,7 @@ pub fn render(input: &Input) -> String {
     let count = |r: Reachability| vulnerable.iter().filter(|d| d.reachability == r).count();
     let _ = write!(
         out,
-        "<p>共 {} 个依赖，其中 {} 个存在已知漏洞：可达 {}，不可达 {}，未知 {}。可达性依据代码中的引用判断，不代表漏洞函数一定被调用。</p>",
+        "<p>共 {} 个依赖，其中 {} 个存在已知漏洞：可达 {}，不可达 {}，未知 {}。可达性依据静态调用图判断，只说明依赖包是否被调用，不代表漏洞函数一定被执行。</p>",
         result.dependencies.len(),
         vulnerable.len(),
         count(Reachability::Reachable),

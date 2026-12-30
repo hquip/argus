@@ -24,17 +24,23 @@ Docker Compose 下本地目录扫描读取 `/workspace`（默认挂载 `./exampl
 ```bash
 argus scan path/to/project
 argus scan path/to/project --format sarif -o argus.sarif --fail-on high   # CI 门禁
+argus scan path/to/project --sbom-cdx bom.cdx.json --sbom-spdx bom.spdx.json
+argus benchmark path/to/BenchmarkJava --split even                        # 引擎打分
 ```
 
 ## 能力
 
-- 污点分析（Go、Java、Python、JavaScript/TypeScript、PHP、C、C++、C#、Rust、Kotlin）：tree-sitter 解析，跨函数、跨文件追踪 source → sanitizer → sink
+- 污点分析（Go、Java、Python、JavaScript/TypeScript、PHP、C、C++、C#、Rust、Kotlin）：tree-sitter 解析，跨函数、跨文件追踪 source → sanitizer → sink，每一步带文件、函数、行号与代码
+- Web 框架建模：Spring Boot（含 MyBatis 注解）、Gin / net/http、Express / Fastify / Koa、Django / Flask / FastAPI；样例见 `examples/frameworks`
 - 模式规则、密钥检测（正则 + 熵，结果脱敏）、依赖清单解析与 OSV 漏洞查询
 - 研判状态：待确认 / 确认 / 误报 / 已修复，重新扫描后保留
 - SARIF 2.1.0 导出（误报以 suppressions 表示）
 - 配置审计（`iac`）：Dockerfile、Kubernetes 清单、Terraform（`.tf`）的 16 项检查
-- 依赖可达性：按源码中的导入/引用把依赖标记为 可达（附文件与行号）、不可达、未知，可隐藏不可达项。
-  只有清单里的直接依赖、导入名已知且同一项目下有对应源码时才判为“不可达”；判断基于导入，不分析是否调用了有漏洞的函数
+- 依赖可达性（Go、Java、Python、JavaScript/TypeScript 按调用图判断）：
+  **可达**：从入口（main、模块顶层、请求处理函数、被当作值传递的函数）到某个调用该包的位置存在调用链，页面展示整条链；
+  **不可达**：清单里的直接依赖从未被导入，或只导入未使用；**未知**：有调用但找不到入口路径、有引用但无调用、间接依赖或无法检索。
+  调用图是静态近似（反射、依赖注入、动态分派会漏），只到“调用了该包”，不判断是否调用了有漏洞的那个函数；其余语言不会判为可达
+- SBOM 导出：CycloneDX 1.5（`/api/scans/{id}/sbom.cdx.json`）与 SPDX 2.3（`/api/scans/{id}/sbom.spdx.json`）；许可证仅来自 npm / Composer 锁文件
 - 规则中心：浏览、启停内置规则，编写自定义 YAML 规则并在线测试
 - AI 研判：调用 OpenAI 兼容模型对发现项给出结论、置信度、说明和建议补丁（单条或批量）
 
@@ -97,9 +103,9 @@ PostgreSQL 连接暂不支持 TLS；同一数据库只支持一个 Argus 实例�
 
 ## 局限（第一版）
 
-污点分析基于语法树和函数摘要，没有完整类型解析与框架建模，会有漏报和误报；依赖漏洞的离线数据很有限；
+污点分析基于语法树和函数摘要，类型推断与框架建模都是有限的，会有漏报和误报；依赖漏洞的离线数据很有限；
 PHP、C/C++、C#、Rust、Kotlin 共用一套简化的语法降级：不展开 C 宏，不跟踪指针别名、C++ 模板和运算符重载；
-暂无用户、权限、增量扫描和 CI 集成插件。
+暂无增量扫描和 CI 集成插件。
 
 ## 开发
 

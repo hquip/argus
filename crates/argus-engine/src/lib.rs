@@ -1,5 +1,6 @@
 //! Argus analysis engine: taint tracking, pattern rules, secret detection and SCA.
 
+pub mod bench;
 mod iac;
 mod ir;
 mod lower;
@@ -7,6 +8,7 @@ mod patterns;
 mod reach;
 mod rules;
 pub mod sarif;
+pub mod sbom;
 mod sca;
 mod secrets;
 mod taint;
@@ -71,6 +73,9 @@ pub struct TraceStep {
     /// `source`, `propagate`, `call` or `sink`.
     pub kind: String,
     pub note: String,
+    /// `Class.method` containing the step.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub function: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -96,6 +101,8 @@ pub struct Finding {
     /// Where it is imported or referenced.
     #[serde(default)]
     pub evidence: Vec<Evidence>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub call_chain: Vec<Evidence>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -186,15 +193,54 @@ fn code_line(lines: &[&str], line: usize) -> String {
     text.chars().take(300).collect()
 }
 
-fn taint_findings(files: &[(String, String)], rules: &RuleSet) -> Vec<Finding> {
+/// `key=value` lines from every `.properties` file.
+fn properties(files: &[(String, String)]) -> HashMap<String, String> {
+    files
+        .iter()
+        .filter(|(path, _)| path.ends_with(".properties"))
+        .flat_map(|(_, text)| text.lines())
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect()
+}
+
+/// Rewrites imports of a Go module's own packages to their directories in the repository.
+fn local_go_imports(modules: &mut [crate::ir::Module], files: &[(String, String)]) {
+    for (path, text) in files {
+        let Some(dir) = path.strip_suffix("go.mod") else {
+            continue;
+        };
+        if !dir.ends_with('/') {
+            continue;
+        }
+        let Some(name) = text.lines().find_map(|l| l.trim().strip_prefix("module ")) else {
+            continue;
+        };
+        let prefix = format!("{}/", name.trim());
+        for module in modules.iter_mut().filter(|m| m.path.starts_with(dir)) {
+            for target in module.imports.values_mut() {
+                if let Some(rest) = target.strip_prefix(&prefix) {
+                    *target = format!("{dir}{rest}");
+                }
+            }
+        }
+    }
+}
+
+fn taint_findings(files: &[(String, String)], rules: &RuleSet) -> (Vec<Finding>, reach::Program) {
+    let props = properties(files);
     let modules: Vec<_> = files
         .iter()
-        .filter_map(|(path, text)| lower::lower(path, text).map(|m| (m, text)))
+        .filter_map(|(path, text)| lower::lower(path, text, &props).map(|m| (m, text)))
         .collect();
     let lines: Vec<Vec<&str>> = modules.iter().map(|(_, t)| t.lines().collect()).collect();
-    let modules: Vec<_> = modules.into_iter().map(|(m, _)| m).collect();
+    let mut modules: Vec<_> = modules.into_iter().map(|(m, _)| m).collect();
+    local_go_imports(&mut modules, files);
     let (extra, custom) = rules::taint_extra(rules);
-    taint::analyze(&modules, extra)
+    let analysis = taint::analyze(&modules, extra);
+    let findings = analysis
+        .flows
         .into_iter()
         .filter_map(|flow| {
             let info = flow.vuln.info();
@@ -211,6 +257,7 @@ fn taint_findings(files: &[(String, String)], rules: &RuleSet) -> Vec<Finding> {
                     code: code_line(&lines[s.loc.module], s.loc.line),
                     kind: format!("{:?}", s.kind).to_lowercase(),
                     note: s.note.clone(),
+                    function: s.func.clone(),
                 })
                 .collect();
             let sink = trace.last()?.clone();
@@ -234,6 +281,7 @@ fn taint_findings(files: &[(String, String)], rules: &RuleSet) -> Vec<Finding> {
                 trace,
                 reachability: None,
                 evidence: vec![],
+                call_chain: vec![],
             };
             if let Some(spec) = spec {
                 finding.rule_id = spec.id.clone();
@@ -248,7 +296,52 @@ fn taint_findings(files: &[(String, String)], rules: &RuleSet) -> Vec<Finding> {
             }
             Some(finding)
         })
-        .collect()
+        .collect();
+    let program = reach::Program {
+        modules,
+        graph: analysis.graph,
+    };
+    (findings, program)
+}
+
+/// Weak algorithms named through a constant, which the line patterns cannot see.
+fn constant_findings(
+    program: &reach::Program,
+    files: &[(String, String)],
+    found: &[Finding],
+) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for module in &program.modules {
+        let text = files.iter().find(|f| f.0 == module.path);
+        let lines: Vec<&str> = text.map(|f| f.1.lines().collect()).unwrap_or_default();
+        for &(line, id) in &module.weak {
+            let known = found
+                .iter()
+                .any(|f| f.rule_id == id && f.line == line && f.file == module.path);
+            let Some(rule) = patterns::builtin().iter().find(|r| r.id == id && !known) else {
+                continue;
+            };
+            out.push(Finding {
+                fingerprint: String::new(),
+                rule_id: rule.id.clone(),
+                category: Category::Pattern,
+                title: rule.title.clone(),
+                severity: rule.severity,
+                cwe: rule.cwe.clone(),
+                owasp: rule.owasp.clone(),
+                file: module.path.clone(),
+                line,
+                message: format!("匹配规则：{}（算法名由常量或配置解析得出）", rule.title),
+                remediation: rule.remediation.clone(),
+                snippet: code_line(&lines, line),
+                trace: vec![],
+                reachability: None,
+                evidence: vec![],
+                call_chain: vec![],
+            });
+        }
+    }
+    out
 }
 
 fn fingerprint(findings: &mut [Finding]) {
@@ -298,15 +391,16 @@ pub fn scan(root: &Path, options: Options) -> std::io::Result<ScanResult> {
     }
 
     let rules = &options.rules;
-    let mut findings = taint_findings(&files, rules);
+    let (mut findings, program) = taint_findings(&files, rules);
     findings.extend(patterns::scan(&files, &rules.custom));
+    findings.extend(constant_findings(&program, &files, &findings));
     let (secret_findings, mut redacted) = secrets::scan(&files);
     let (iac_findings, literals) = iac::scan(&files);
     literals.into_iter().for_each(|v| redacted.insert(v));
     findings.extend(iac_findings);
     findings.extend(secret_findings);
     let (dependencies, dependency_findings) =
-        sca::scan(&files, options.online, &mut result.warnings);
+        sca::scan(&files, options.online, &mut result.warnings, &program);
     result.dependencies = dependencies;
     findings.extend(dependency_findings);
     findings.retain(|f| !rules.disabled.contains(&f.rule_id));
@@ -329,7 +423,7 @@ pub fn scan(root: &Path, options: Options) -> std::io::Result<ScanResult> {
         for step in &mut f.trace {
             redacted.apply(&mut step.code);
         }
-        for e in &mut f.evidence {
+        for e in f.evidence.iter_mut().chain(&mut f.call_chain) {
             redacted.apply(&mut e.code);
         }
     }
@@ -341,13 +435,19 @@ pub fn scan(root: &Path, options: Options) -> std::io::Result<ScanResult> {
         .flat_map(|f| {
             std::iter::once(f.file.as_str())
                 .chain(f.trace.iter().map(|s| s.file.as_str()))
-                .chain(f.evidence.iter().map(|e| e.file.as_str()))
+                .chain(
+                    f.evidence
+                        .iter()
+                        .chain(&f.call_chain)
+                        .map(|e| e.file.as_str()),
+                )
         })
         .chain(
             result
                 .dependencies
                 .iter()
-                .flat_map(|d| d.evidence.iter().map(|e| e.file.as_str())),
+                .flat_map(|d| d.evidence.iter().chain(&d.call_chain))
+                .map(|e| e.file.as_str()),
         )
         .collect();
     for (path, text) in &files {
@@ -358,7 +458,7 @@ pub fn scan(root: &Path, options: Options) -> std::io::Result<ScanResult> {
         }
     }
     for d in &mut result.dependencies {
-        for e in &mut d.evidence {
+        for e in d.evidence.iter_mut().chain(&mut d.call_chain) {
             redacted.apply(&mut e.code);
         }
     }

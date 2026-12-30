@@ -42,7 +42,23 @@ fn import(ctx: &mut Ctx, n: Node) {
     }
 }
 
+/// FastAPI injects these; everything else in a route signature is bound from the request.
+const INJECTED: &[&str] = &[
+    "Request",
+    "Response",
+    "Session",
+    "AsyncSession",
+    "BackgroundTasks",
+    "WebSocket",
+];
+
 fn func(ctx: &mut Ctx, n: Node, class: Option<String>, route: Option<String>) -> Func {
+    let entry = route.is_some();
+    let fastapi = ctx
+        .module
+        .imports
+        .values()
+        .any(|v| v == "fastapi" || v.starts_with("fastapi."));
     let mut params = Vec::new();
     if let Some(list) = n.child_by_field_name("parameters") {
         for p in named(list) {
@@ -74,9 +90,23 @@ fn func(ctx: &mut Ctx, n: Node, class: Option<String>, route: Option<String>) ->
                 {
                     Some(format!("路由参数 {name}"))
                 }
+                Some(_)
+                    if fastapi
+                        && !scalar
+                        && name != "request"
+                        && !ty.as_deref().is_some_and(|t| INJECTED.contains(&t))
+                        && !ctx.text(p).contains("Depends(") =>
+                {
+                    Some(format!("FastAPI 请求参数 {name}"))
+                }
                 _ => None,
             };
-            params.push(Param { name, ty, source });
+            params.push(Param {
+                name,
+                ty,
+                source,
+                line: line(p),
+            });
         }
     }
     let mut body = Vec::new();
@@ -90,6 +120,7 @@ fn func(ctx: &mut Ctx, n: Node, class: Option<String>, route: Option<String>) ->
         body,
         line: line(n),
         ret_type: ctx.field_text(n, "return_type"),
+        entry,
     }
 }
 
@@ -199,6 +230,12 @@ fn stmts(ctx: &mut Ctx, n: Node, out: &mut Vec<Stmt>) {
                 }
             }
             out.push(branch(branches, exhaustive));
+            if let (Some(c), Some(t)) = (
+                n.child_by_field_name("condition"),
+                n.child_by_field_name("consequence"),
+            ) {
+                out.extend(super::guard::guard(ctx.text(c), ctx.text(t)));
+            }
         }
         "for_statement" => {
             let mut body = Vec::new();

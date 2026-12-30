@@ -1,7 +1,7 @@
 - id: pattern/weak-hash
   title: '使用弱哈希算法 (MD5/SHA-1)'
   severity: medium
-  cwe: CWE-327
+  cwe: CWE-328
   owasp: 'A02:2021'
   languages: [go, java, python, javascript, php, c, cpp, csharp, rust, kotlin]
   pattern: '\b(md5|sha1)\.(New|Sum)\b|MessageDigest\.getInstance\(\s*"(MD5|SHA-?1)"|hashlib\.(md5|sha1)\(|createHash\(\s*[''"](md5|sha1)[''"]|\bmd5\(|\bsha1\(|\b(MD5|SHA1)(_Init)?\s*\(|\b(MD5|SHA1)\.(Create|HashData)\b|\b(Md5|Sha1)::(new|digest)'
@@ -123,3 +123,21 @@
   languages: [kotlin, java]
   pattern: 'javaScriptEnabled\s*=\s*true|addJavascriptInterface\s*\('
   remediation: '仅加载可信内容，避免向网页暴露原生接口。'
+
+- id: pattern/java-weak-random
+  title: '使用可预测的随机数生成器'
+  severity: low
+  cwe: CWE-330
+  owasp: 'A02:2021'
+  languages: [java, kotlin]
+  pattern: '\bnew\s+(java\.util\.)?Random\s*\(|\bMath\.random\s*\('
+  remediation: '安全用途请使用 SecureRandom。'
+
+- id: pattern/insecure-cookie
+  title: 'Cookie 未启用 Secure 属性'
+  severity: medium
+  cwe: CWE-614
+  owasp: 'A05:2021'
+  languages: [java, kotlin]
+  pattern: '\.setSecure\(\s*false\s*\)'
+  remediation: '对会话与敏感 Cookie 调用 setSecure(true) 与 setHttpOnly(true)。'

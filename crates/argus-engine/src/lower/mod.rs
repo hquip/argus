@@ -2,11 +2,14 @@
 
 mod clike;
 mod go;
+mod guard;
 mod java;
+mod java_const;
 mod js;
 mod python;
 
 use crate::ir::{Expr, Lang, Module, Stmt};
+use std::collections::HashMap;
 use tree_sitter::{Node, Parser};
 
 /// Nesting beyond this is not lowered, which bounds recursion on hostile input.
@@ -19,7 +22,8 @@ pub fn language_of(path: &str) -> Option<Lang> {
         .find(|l| l.extensions().contains(&ext))
 }
 
-pub fn lower(path: &str, source: &str) -> Option<Module> {
+/// `props` are the project's `.properties` entries.
+pub fn lower(path: &str, source: &str, props: &HashMap<String, String>) -> Option<Module> {
     let lang = language_of(path)?;
     let grammar: tree_sitter::Language = match lang {
         Lang::Go => tree_sitter_go::LANGUAGE.into(),
@@ -43,6 +47,8 @@ pub fn lower(path: &str, source: &str) -> Option<Module> {
     let mut ctx = Ctx {
         src: source,
         depth: 0,
+        props,
+        consts: Default::default(),
         module: Module {
             path: path.to_string(),
             lang,
@@ -50,6 +56,7 @@ pub fn lower(path: &str, source: &str) -> Option<Module> {
             funcs: Vec::new(),
             fields: Default::default(),
             supertypes: Default::default(),
+            weak: Vec::new(),
         },
     };
     let root = tree.root_node();
@@ -67,6 +74,9 @@ pub(crate) struct Ctx<'s> {
     pub src: &'s str,
     pub depth: usize,
     pub module: Module,
+    pub props: &'s HashMap<String, String>,
+    /// Constant locals of the Java method being lowered.
+    pub consts: HashMap<String, java_const::Const>,
 }
 
 impl<'s> Ctx<'s> {

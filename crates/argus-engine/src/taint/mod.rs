@@ -7,7 +7,7 @@ pub mod catalog;
 
 use crate::ir::{Call, Expr, Func, Lang, Module, Stmt};
 use catalog::{Args, Matcher, Sink, Vuln};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const MAX_ROUNDS: usize = 6;
 const MAX_TRACE: usize = 24;
@@ -32,6 +32,8 @@ pub struct Step {
     pub loc: Loc,
     pub kind: StepKind,
     pub note: String,
+    /// `Class.method` enclosing the step; empty at file level.
+    pub func: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -67,10 +69,27 @@ fn merge(into: &mut Val, other: Val) {
     }
 }
 
-fn step(mut t: Taint, loc: Loc, kind: StepKind, note: String) -> Taint {
+/// Set on a path that has been canonicalized, so that a prefix check holds.
+const NORMALIZED: u64 = 1 << 15;
+
+fn qualified(func: &Func) -> String {
+    match &func.class {
+        _ if func.name == "<module>" => String::new(),
+        Some(class) => format!("{class}.{}", func.name),
+        None => func.name.clone(),
+    }
+}
+
+fn step(mut t: Taint, loc: Loc, func: &Func, kind: StepKind, note: String) -> Taint {
     let repeat = t.trace.last().is_some_and(|s| s.loc == loc);
     if !repeat && t.trace.len() < MAX_TRACE {
-        t.trace.push(Step { loc, kind, note });
+        let func = qualified(func);
+        t.trace.push(Step {
+            loc,
+            kind,
+            note,
+            func,
+        });
     }
     t
 }
@@ -87,6 +106,8 @@ struct SinkHit {
 struct Summary {
     ret: Val,
     sinks: Vec<SinkHit>,
+    /// Parameters this function stores into object fields.
+    writes: Vec<(usize, FieldKey, Taint)>,
 }
 
 impl Summary {
@@ -102,12 +123,28 @@ impl Summary {
                 (o, t.cleared)
             })
             .collect();
-        (ret, self.sinks.len())
+        (ret, self.sinks.len() + (self.writes.len() << 16))
     }
 }
 
 type Origin2 = (u8, usize, usize);
-type FuncId = (usize, usize);
+pub type FuncId = (usize, usize);
+/// (language, class, field)
+type FieldKey = (Lang, String, String);
+
+/// Who calls whom, for reachability analysis.
+#[derive(Default)]
+pub struct CallGraph {
+    /// caller -> (callee, call line)
+    pub edges: BTreeMap<FuncId, BTreeSet<(FuncId, usize)>>,
+    /// Calls that leave the project: (caller, imported path, line).
+    pub external: BTreeSet<(FuncId, String, usize)>,
+}
+
+pub struct Analysis {
+    pub flows: Vec<Flow>,
+    pub graph: CallGraph,
+}
 
 pub struct Flow {
     pub vuln: Vuln,
@@ -118,6 +155,10 @@ pub struct Flow {
 struct State {
     vars: HashMap<String, Val>,
     types: HashMap<String, String>,
+    /// Variables holding an object that came from an imported package.
+    packages: HashMap<String, String>,
+    /// Lists built in this function, element by element.
+    lists: HashMap<String, Vec<Val>>,
 }
 
 impl State {
@@ -127,6 +168,28 @@ impl State {
         }
         for (k, v) in other.types {
             self.types.entry(k).or_insert(v);
+        }
+        for (k, v) in other.packages {
+            self.packages.entry(k).or_insert(v);
+        }
+        // a list that differs between paths has no knowable order
+        let names: Vec<String> = self.lists.keys().cloned().collect();
+        for name in names {
+            let same = other.lists.get(&name).is_some_and(|o| {
+                let mine = &self.lists[&name];
+                o.len() == mine.len()
+                    && o.iter()
+                        .zip(mine)
+                        .all(|(a, b)| a.is_empty() == b.is_empty())
+            });
+            if !same {
+                for item in self.lists.remove(&name).into_iter().flatten() {
+                    merge(self.vars.entry(name.clone()).or_default(), item);
+                }
+                for item in other.lists.get(&name).cloned().into_iter().flatten() {
+                    merge(self.vars.entry(name.clone()).or_default(), item);
+                }
+            }
         }
     }
 }
@@ -138,9 +201,14 @@ struct Engine<'a> {
     by_name: HashMap<(Lang, &'a str), Vec<FuncId>>,
     summaries: HashMap<FuncId, Summary>,
     findings: BTreeMap<(Vuln, usize, usize), Flow>,
+    /// Externally-controlled values stored in object fields, by class.
+    heap: HashMap<FieldKey, Val>,
+    graph: CallGraph,
+    classes: HashSet<(Lang, &'a str)>,
 }
 
 struct Frame<'a> {
+    id: FuncId,
     module: usize,
     func: &'a Func,
     line: usize,
@@ -154,7 +222,7 @@ pub struct Extra {
     pub sanitizers: Vec<(Lang, String, u64)>,
 }
 
-pub fn analyze(modules: &[Module], extra: Extra) -> Vec<Flow> {
+pub fn analyze(modules: &[Module], extra: Extra) -> Analysis {
     let mut by_name: HashMap<(Lang, &str), Vec<FuncId>> = HashMap::new();
     for (m, module) in modules.iter().enumerate() {
         for (f, func) in module.funcs.iter().enumerate() {
@@ -171,22 +239,37 @@ pub fn analyze(modules: &[Module], extra: Extra) -> Vec<Flow> {
         by_name,
         summaries: HashMap::new(),
         findings: BTreeMap::new(),
+        heap: HashMap::new(),
+        graph: CallGraph::default(),
+        classes: modules
+            .iter()
+            .flat_map(|m| {
+                m.funcs
+                    .iter()
+                    .filter_map(move |f| Some((m.lang, f.class.as_deref()?)))
+            })
+            .collect(),
     };
     for _ in 0..MAX_ROUNDS {
         let mut changed = false;
+        let stored: usize = engine.heap.values().map(Vec::len).sum();
         for (m, module) in modules.iter().enumerate() {
             for (f, func) in module.funcs.iter().enumerate() {
-                let summary = engine.run(m, func);
+                let summary = engine.run((m, f), func);
                 let old = engine.summaries.entry((m, f)).or_default();
                 changed |= old.shape() != summary.shape();
                 *old = summary;
             }
         }
+        changed |= stored != engine.heap.values().map(Vec::len).sum::<usize>();
         if !changed {
             break;
         }
     }
-    engine.findings.into_values().collect()
+    Analysis {
+        flows: engine.findings.into_values().collect(),
+        graph: engine.graph,
+    }
 }
 
 /// Last path segment of a type, without pointer or slice markers.
@@ -210,8 +293,10 @@ fn stem_of(path: &str) -> &str {
 }
 
 impl<'a> Engine<'a> {
-    fn run(&mut self, module: usize, func: &'a Func) -> Summary {
+    fn run(&mut self, id: FuncId, func: &'a Func) -> Summary {
+        let module = id.0;
         let mut frame = Frame {
+            id,
             module,
             func,
             line: func.line,
@@ -224,16 +309,17 @@ impl<'a> Engine<'a> {
             }
             let loc = Loc {
                 module,
-                line: func.line,
+                line: p.line,
             };
             let taint = match &p.source {
                 Some(desc) => Taint {
-                    origin: Origin::Source(module, func.line),
+                    origin: Origin::Source(module, p.line),
                     cleared: 0,
                     trace: vec![Step {
                         loc,
                         kind: StepKind::Source,
                         note: format!("外部输入：{desc}"),
+                        func: qualified(func),
                     }],
                 },
                 None => Taint {
@@ -256,6 +342,19 @@ impl<'a> Engine<'a> {
 
     fn stmt(&mut self, frame: &mut Frame<'a>, state: &mut State, stmt: &Stmt) {
         match stmt {
+            Stmt::Guard {
+                var,
+                mask,
+                needs_normalized,
+            } => {
+                if let Some(val) = state.vars.get_mut(var) {
+                    for t in val {
+                        if !needs_normalized || t.cleared & NORMALIZED != 0 {
+                            t.cleared |= mask;
+                        }
+                    }
+                }
+            }
             Stmt::Expr(e) => {
                 self.eval(frame, state, e);
             }
@@ -305,11 +404,39 @@ impl<'a> Engine<'a> {
                             } else {
                                 format!("污点传递到变量 {name}")
                             };
-                            step(t, loc.clone(), StepKind::Propagate, note)
+                            step(t, loc.clone(), frame.func, StepKind::Propagate, note)
                         })
                         .collect();
+                    let package = values
+                        .first()
+                        .and_then(|v| self.package_of(frame, state, v));
                     match target {
                         Expr::Ident(name) if name != "_" => {
+                            state.lists.remove(name);
+                            if i == 0 {
+                                match package.or_else(|| {
+                                    let ty = decl_type.as_ref()?;
+                                    self.modules[frame.module].imports.get(ty).cloned()
+                                }) {
+                                    Some(p) => state.packages.insert(name.clone(), p),
+                                    None => state.packages.remove(name),
+                                };
+                                if matches!(
+                                    values.first(),
+                                    Some(Expr::Call(c)) if c.is_new && c.args.is_empty()
+                                        && matches!(c.name.as_str(), "ArrayList" | "LinkedList")
+                                ) {
+                                    state.lists.insert(name.clone(), Vec::new());
+                                }
+                                let prefix = format!("{name}\0");
+                                state.vars.retain(|k, _| !k.starts_with(&prefix));
+                            }
+                            // a bare name can be a field of the enclosing class
+                            if decl_type.is_none() {
+                                if let Some(key) = self.own_field(frame, state, name) {
+                                    self.write_field(frame, key, &val);
+                                }
+                            }
                             if let Some(ty) = decl_type.clone().or_else(|| inferred.clone()) {
                                 if i == 0 || decl_type.is_some() {
                                     state.types.insert(name.clone(), ty);
@@ -329,6 +456,22 @@ impl<'a> Engine<'a> {
                                 {
                                     let what = format!("赋值给 {field}");
                                     self.report(frame, Vuln::Xss, &val, &what);
+                                }
+                            }
+                            if let Expr::Field(base, field) = other {
+                                if self.modules[frame.module].lang == Lang::JavaScript
+                                    && field == "body"
+                                    && matches!(&**base, Expr::Ident(n) if n == "ctx")
+                                {
+                                    self.report(frame, Vuln::Xss, &val, "赋值给 ctx.body");
+                                }
+                                if let Some(class) = self.type_of(frame, state, base) {
+                                    let lang = self.modules[frame.module].lang;
+                                    let class = base_name(&class).to_string();
+                                    if self.classes.contains(&(lang, class.as_str())) {
+                                        self.write_field(frame, (lang, class, field.clone()), &val);
+                                        continue;
+                                    }
                                 }
                             }
                             if let Some(root) = root_ident(other) {
@@ -407,6 +550,16 @@ impl<'a> Engine<'a> {
             }
             Expr::Addr(inner) => self.type_of(frame, state, inner),
             Expr::Call(c) if c.is_new => Some(c.name.clone()),
+            // `UserRepo()` constructs where there is no `new`
+            Expr::Call(c)
+                if c.recv.is_none()
+                    && self
+                        .classes
+                        .contains(&(self.modules[frame.module].lang, c.name.as_str()))
+                    && matches!(self.modules[frame.module].lang, Lang::Python | Lang::Kotlin) =>
+            {
+                Some(c.name.clone())
+            }
             Expr::Call(c) => {
                 let ids = self.resolve(frame, state, c);
                 let (m, f) = *ids.first()?;
@@ -419,10 +572,29 @@ impl<'a> Engine<'a> {
     fn resolve(&self, frame: &Frame<'a>, state: &State, call: &Call) -> Vec<FuncId> {
         let module = &self.modules[frame.module];
         let lang = module.lang;
+        let func = |id: FuncId| &self.modules[id.0].funcs[id.1];
+        // a constructor is named after its class only in some languages
+        let constructs = match lang {
+            Lang::Python if call.recv.is_none() => Some("__init__"),
+            Lang::JavaScript if call.is_new => Some("constructor"),
+            _ => None,
+        };
+        if let Some(ctor) = constructs {
+            if self.classes.contains(&(lang, call.name.as_str())) {
+                return self
+                    .by_name
+                    .get(&(lang, ctor))
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&id| func(id).class.as_deref() == Some(call.name.as_str()))
+                    .take(4)
+                    .collect();
+            }
+        }
         let Some(cands) = self.by_name.get(&(lang, call.name.as_str())) else {
             return vec![];
         };
-        let func = |id: FuncId| &self.modules[id.0].funcs[id.1];
         let filter = |pred: &dyn Fn(FuncId) -> bool| -> Vec<FuncId> {
             cands
                 .iter()
@@ -514,6 +686,197 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// `name` used bare inside a method, when it is a field of that class.
+    fn own_field(&self, frame: &Frame<'a>, state: &State, name: &str) -> Option<FieldKey> {
+        let module = &self.modules[frame.module];
+        if !matches!(module.lang, Lang::Java | Lang::CSharp | Lang::Kotlin)
+            || state.types.contains_key(name)
+            || frame.func.params.iter().any(|p| p.name == name)
+        {
+            return None;
+        }
+        let class = frame.func.class.clone()?;
+        module
+            .fields
+            .contains_key(&(class.clone(), name.to_string()))
+            .then(|| (module.lang, class, name.to_string()))
+    }
+
+    fn write_field(&mut self, frame: &mut Frame<'a>, key: FieldKey, val: &Val) {
+        for t in val {
+            match t.origin {
+                Origin::Source(..) => {
+                    merge(self.heap.entry(key.clone()).or_default(), vec![t.clone()])
+                }
+                Origin::Param(i) => {
+                    let writes = &mut frame.summary.writes;
+                    if !writes.iter().any(|w| w.0 == i && w.1 == key) {
+                        writes.push((i, key.clone(), t.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    /// A variable's own taint plus whatever it holds under individual keys.
+    fn whole(&self, state: &State, name: &str, mut val: Val) -> Val {
+        let prefix = format!("{name}\0");
+        for (k, v) in &state.vars {
+            if k.starts_with(&prefix) {
+                merge(&mut val, v.clone());
+            }
+        }
+        for item in state.lists.get(name).into_iter().flatten() {
+            merge(&mut val, item.clone());
+        }
+        val
+    }
+
+    /// Element-precise `put`/`get` on maps and `add`/`get`/`remove` on local lists.
+    fn container(&mut self, frame: &mut Frame<'a>, state: &mut State, call: &Call) -> Option<Val> {
+        let Some(Expr::Ident(name)) = &call.recv else {
+            return None;
+        };
+        let index = |e: &Expr| match e {
+            Expr::Lit(l) => l.parse::<usize>().ok(),
+            _ => None,
+        };
+        if let Some(len) = state.lists.get(name).map(Vec::len) {
+            match (call.name.as_str(), call.args.as_slice()) {
+                ("add", [value]) => {
+                    let val = self.eval(frame, state, value);
+                    state.lists.get_mut(name)?.push(val);
+                    return Some(vec![]);
+                }
+                ("get", [i]) if index(i).is_some_and(|i| i < len) => {
+                    return Some(state.lists[name][index(i)?].clone());
+                }
+                ("remove", [i]) if index(i).is_some_and(|i| i < len) => {
+                    return Some(state.lists.get_mut(name)?.remove(index(i)?));
+                }
+                ("size" | "isEmpty", _) => return Some(vec![]),
+                _ => {
+                    for item in state.lists.remove(name).into_iter().flatten() {
+                        merge(state.vars.entry(name.clone()).or_default(), item);
+                    }
+                    return None;
+                }
+            }
+        }
+        let map = state.types.get(name).is_some_and(|t| {
+            let t = base_name(t);
+            t.ends_with("Map") || t == "Properties"
+        });
+        if !map {
+            return None;
+        }
+        let Some(Expr::Lit(key)) = call.args.first() else {
+            return None;
+        };
+        let slot = format!("{name}\0{key}");
+        match (call.name.as_str(), call.args.len()) {
+            ("put", 2) => {
+                let val = self.eval(frame, state, &call.args[1]);
+                state.vars.insert(slot, val);
+                Some(vec![])
+            }
+            ("get", 1) => {
+                let mut val = state.vars.get(name).cloned().unwrap_or_default();
+                if let Some(v) = state.vars.get(&slot) {
+                    merge(&mut val, v.clone());
+                }
+                Some(val)
+            }
+            _ => None,
+        }
+    }
+
+    /// The imported path an expression's value comes from, if any.
+    fn package_of(&self, frame: &Frame<'a>, state: &State, e: &Expr) -> Option<String> {
+        let module = &self.modules[frame.module];
+        match e {
+            Expr::Ident(n) => state
+                .packages
+                .get(n)
+                .or_else(|| module.imports.get(n))
+                .cloned()
+                .or_else(|| {
+                    let ty = self.type_of(frame, state, e)?;
+                    module.imports.get(base_name(&ty)).cloned()
+                }),
+            Expr::Field(b, f) => self
+                .package_of(frame, state, b)
+                .map(|p| format!("{p}.{f}"))
+                .or_else(|| {
+                    let ty = self.type_of(frame, state, e)?;
+                    module.imports.get(base_name(&ty)).cloned()
+                }),
+            Expr::Addr(inner) => self.package_of(frame, state, inner),
+            Expr::Call(c) => match &c.recv {
+                Some(r) => self
+                    .package_of(frame, state, r)
+                    .map(|p| format!("{p}.{}", c.name)),
+                None => module.imports.get(&c.name).cloned(),
+            },
+            _ => None,
+        }
+    }
+
+    /// Records the call, and functions handed over as callbacks, in the call graph.
+    fn link(&mut self, frame: &Frame<'a>, state: &State, call: &Call, targets: &[FuncId]) {
+        for &id in targets {
+            let edges = self.graph.edges.entry(frame.id).or_default();
+            edges.insert((id, call.line));
+        }
+        for arg in &call.args {
+            let (recv, name) = match arg {
+                Expr::Ident(n) if !state.vars.contains_key(n) => (None, n.clone()),
+                Expr::Field(b, f) => (Some(&**b), f.clone()),
+                _ => continue,
+            };
+            let lang = self.modules[frame.module].lang;
+            let Some(cands) = self.by_name.get(&(lang, name.as_str())) else {
+                continue;
+            };
+            let owner = recv.and_then(|r| self.type_of(frame, state, r));
+            for &id in cands.iter().take(4) {
+                let class = self.modules[id.0].funcs[id.1].class.as_deref();
+                let fits = match &owner {
+                    Some(ty) => class == Some(base_name(ty)),
+                    None => true,
+                };
+                if fits {
+                    let edges = self.graph.edges.entry(frame.id).or_default();
+                    edges.insert((id, call.line));
+                }
+            }
+        }
+        if targets.is_empty() {
+            let package = match &call.recv {
+                Some(r) => self
+                    .package_of(frame, state, r)
+                    .map(|p| format!("{p}.{}", call.name)),
+                None => self.modules[frame.module].imports.get(&call.name).cloned(),
+            };
+            // report the imported path itself, not the members reached through it
+            let imported = package.and_then(|p| {
+                self.modules[frame.module]
+                    .imports
+                    .values()
+                    .filter(|v| {
+                        p == **v
+                            || p.strip_prefix(v.as_str())
+                                .is_some_and(|r| r.starts_with('.'))
+                    })
+                    .max_by_key(|v| v.len())
+                    .cloned()
+            });
+            if let Some(target) = imported {
+                self.graph.external.insert((frame.id, target, call.line));
+            }
+        }
+    }
+
     fn source(&self, frame: &Frame<'a>, desc: &str) -> Val {
         vec![Taint {
             origin: Origin::Source(frame.module, frame.line),
@@ -525,6 +888,7 @@ impl<'a> Engine<'a> {
                 },
                 kind: StepKind::Source,
                 note: format!("外部输入：{desc}"),
+                func: qualified(frame.func),
             }],
         }]
     }
@@ -578,7 +942,8 @@ impl<'a> Engine<'a> {
     fn eval(&mut self, frame: &mut Frame<'a>, state: &mut State, e: &Expr) -> Val {
         match e {
             Expr::Ident(n) => match state.vars.get(n) {
-                Some(v) => v.clone(),
+                Some(v) => self.whole(state, n, v.clone()),
+                None if state.lists.contains_key(n) => self.whole(state, n, Val::new()),
                 None if self.modules[frame.module].lang == Lang::Php
                     && matches!(
                         n.as_str(),
@@ -587,14 +952,25 @@ impl<'a> Engine<'a> {
                 {
                     self.source(frame, &format!("${n}"))
                 }
-                None => vec![],
+                None => match self.own_field(frame, state, n) {
+                    Some(key) => self.heap.get(&key).cloned().unwrap_or_default(),
+                    None => self.whole(state, n, Val::new()),
+                },
             },
             Expr::Field(base, name) => {
                 if self.request_member(frame, state, base, name) {
                     let desc = format!("{}.{name}", self.path_of(frame.module, base));
                     return self.source(frame, &desc);
                 }
-                self.eval(frame, state, base)
+                let mut out = self.eval(frame, state, base);
+                if let Some(class) = self.type_of(frame, state, base) {
+                    let lang = self.modules[frame.module].lang;
+                    let key = (lang, base_name(&class).to_string(), name.clone());
+                    if let Some(stored) = self.heap.get(&key) {
+                        merge(&mut out, stored.clone());
+                    }
+                }
+                out
             }
             Expr::Lit(_) => vec![],
             Expr::Kw(_, v) => self.eval(frame, state, v),
@@ -627,6 +1003,9 @@ impl<'a> Engine<'a> {
 
     fn call(&mut self, frame: &mut Frame<'a>, state: &mut State, call: &Call) -> Val {
         let lang = self.modules[frame.module].lang;
+        if let Some(out) = self.container(frame, state, call) {
+            return out;
+        }
         let recv_val = match &call.recv {
             Some(r) => self.eval(frame, state, r),
             None => vec![],
@@ -649,11 +1028,14 @@ impl<'a> Engine<'a> {
         };
         let io_sink = self.check_sinks(frame, state, call, &path, &args);
 
-        let cleared = self
+        let mut cleared = self
             .sanitizers
             .iter()
             .filter(|(l, name, _)| *l == lang && names(&path, &call.name, name))
             .fold(catalog::sanitizer(lang, &path), |mask, s| mask | s.2);
+        if catalog::normalizes_path(lang, &path, &call.name) {
+            cleared |= NORMALIZED;
+        }
         if let Some(input) = catalog::input_function(lang, &path) {
             let source = self.source(frame, &format!("{path}()"));
             match input {
@@ -676,12 +1058,19 @@ impl<'a> Engine<'a> {
                 };
                 for t in args.iter().skip(1).flatten() {
                     let note = format!("污点写入缓冲区 {root}");
-                    let t = step(t.clone(), loc.clone(), StepKind::Propagate, note);
+                    let t = step(
+                        t.clone(),
+                        loc.clone(),
+                        frame.func,
+                        StepKind::Propagate,
+                        note,
+                    );
                     merge(state.vars.entry(root.to_string()).or_default(), vec![t]);
                 }
             }
         }
         let targets = self.resolve(frame, state, call);
+        self.link(frame, state, call, &targets);
         let mut out = Val::new();
 
         // Methods of a request object yield client data.
@@ -736,6 +1125,21 @@ impl<'a> Engine<'a> {
                 let Some(summary) = self.summaries.get(&id).cloned() else {
                     continue;
                 };
+                for (param, key, stored) in summary.writes {
+                    for t in args.get(param).into_iter().flatten() {
+                        let mut t = step(
+                            t.clone(),
+                            loc.clone(),
+                            frame.func,
+                            StepKind::Call,
+                            note.clone(),
+                        );
+                        t.trace.extend(stored.trace.iter().cloned());
+                        t.trace.truncate(MAX_TRACE);
+                        t.cleared |= stored.cleared;
+                        self.write_field(frame, key.clone(), &vec![t]);
+                    }
+                }
                 for hit in summary.sinks {
                     let Some(arg) = args.get(hit.param) else {
                         continue;
@@ -744,7 +1148,13 @@ impl<'a> Engine<'a> {
                         if (t.cleared | hit.cleared) & hit.vuln.bit() != 0 {
                             continue;
                         }
-                        let mut t = step(t.clone(), loc.clone(), StepKind::Call, note.clone());
+                        let mut t = step(
+                            t.clone(),
+                            loc.clone(),
+                            frame.func,
+                            StepKind::Call,
+                            note.clone(),
+                        );
                         t.trace.extend(hit.trace.iter().cloned());
                         t.trace.truncate(MAX_TRACE);
                         self.record(frame, hit.vuln, t);
@@ -754,13 +1164,18 @@ impl<'a> Engine<'a> {
                     match r.origin {
                         Origin::Source(..) => {
                             let note = format!("{}() 返回外部数据", call.name);
-                            let t = step(r, loc.clone(), StepKind::Call, note);
+                            let t = step(r, loc.clone(), frame.func, StepKind::Call, note);
                             merge(&mut out, vec![t]);
                         }
                         Origin::Param(i) => {
                             for t in args.get(i).into_iter().flatten() {
-                                let mut t =
-                                    step(t.clone(), loc.clone(), StepKind::Call, note.clone());
+                                let mut t = step(
+                                    t.clone(),
+                                    loc.clone(),
+                                    frame.func,
+                                    StepKind::Call,
+                                    note.clone(),
+                                );
                                 t.trace.extend(r.trace.iter().cloned());
                                 t.trace.truncate(MAX_TRACE);
                                 t.cleared |= r.cleared;
@@ -922,6 +1337,7 @@ impl<'a> Engine<'a> {
                     loc: loc.clone(),
                     kind: StepKind::Sink,
                     note,
+                    func: qualified(frame.func),
                 }),
             }
             self.record(frame, vuln, t);

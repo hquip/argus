@@ -34,6 +34,21 @@ function EvidenceLinks({ items, onOpen }: { items: Evidence[]; onOpen: (e: Evide
   );
 }
 
+function CallChain({ steps, onOpen }: { steps: Evidence[]; onOpen: (e: Evidence) => void }) {
+  return (
+    <ol className="call-chain" aria-label="调用链">
+      {steps.map((s, i) => (
+        <li key={i}>
+          <button className="proof-link" title={s.code} onClick={() => onOpen(s)}>
+            {s.function && <b>{s.function}</b>}
+            <span>{s.file}:{s.line}</span>
+          </button>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
 function Detail({ scan, finding, onTriage, onAssessed }: { scan: Scan; finding: Finding; onTriage: (status: Status, note: string) => void; onAssessed: () => void }) {
   const readOnly = useRole() === "viewer";
   const [asking, setAsking] = useState(false);
@@ -114,8 +129,9 @@ function Detail({ scan, finding, onTriage, onAssessed }: { scan: Scan; finding: 
               {opened && <button className="proof-link" onClick={() => setOpened(undefined)}>返回清单</button>}
             </>
           ) : (
-            <span className="muted">{finding.reachability === "unreachable" ? "直接依赖，但项目代码中未发现引用" : "无法判断项目代码是否用到该依赖"}</span>
+            <span className="muted">{finding.reachability === "unreachable" ? "直接依赖，项目代码中未发现对它的调用" : "无法判断项目代码是否用到该依赖"}</span>
           )}
+          {!!finding.call_chain?.length && <CallChain steps={finding.call_chain} onOpen={setOpened} />}
         </div>
       )}
 
@@ -135,6 +151,7 @@ function Detail({ scan, finding, onTriage, onAssessed }: { scan: Scan; finding: 
                           <span className="loc">{t.file}:{t.line}</span>
                         </span>
                         <span className="flow-note">{t.note}</span>
+                        {t.function && <span className="flow-func">{t.function}</span>}
                         <code>{t.code}</code>
                       </span>
                     </button>
@@ -145,7 +162,9 @@ function Detail({ scan, finding, onTriage, onAssessed }: { scan: Scan; finding: 
                         <span className="flow-kind">{KIND_LABEL[t.kind]}</span>
                       </span>
                       <span className="flow-note">{t.note}</span>
+                      {t.function && <span className="flow-func">{t.function}</span>}
                       <span className="loc">{t.file}:{t.line}</span>
+                      <code className="flow-code">{t.code}</code>
                     </button>
                   )}
                 </li>
@@ -295,11 +314,21 @@ function Dependencies({ scan, hide, setHide }: { scan: Scan } & ReachFilter) {
     <>
       <div className="filters">
         <HideUnreachable hide={hide} setHide={setHide} count={all.filter((d) => reach(d) === "unreachable").length} />
+        {scan.state === "done" && (
+          <span className="sbom-actions">
+            <a className="btn" href={`/api/scans/${scan.id}/sbom.cdx.json`} download>
+              <Icon name="download" /> SBOM · CycloneDX
+            </a>
+            <a className="btn" href={`/api/scans/${scan.id}/sbom.spdx.json`} download>
+              <Icon name="download" /> SBOM · SPDX
+            </a>
+          </span>
+        )}
       </div>
       <Card>
         <table className="table static">
           <thead>
-            <tr><th>依赖</th><th>版本</th><th>生态</th><th>清单</th><th>可达性</th><th>引用位置</th><th>已知漏洞</th></tr>
+            <tr><th>依赖</th><th>版本</th><th>生态</th><th>清单</th><th>可达性</th><th>调用链 / 引用位置</th><th>已知漏洞</th></tr>
           </thead>
           <tbody>
             {deps.map((d) => (
@@ -309,7 +338,9 @@ function Dependencies({ scan, hide, setHide }: { scan: Scan } & ReachFilter) {
                 <td>{d.ecosystem}</td>
                 <td className="muted mono">{d.manifest}:{d.line}</td>
                 <td><ReachBadge value={reach(d)} /></td>
-                <td>{d.evidence?.length ? <EvidenceLinks items={d.evidence} onOpen={setOpened} /> : <span className="muted">—</span>}</td>
+                <td>
+                  {d.call_chain?.length ? <CallChain steps={d.call_chain} onOpen={setOpened} /> : d.evidence?.length ? <EvidenceLinks items={d.evidence} onOpen={setOpened} /> : <span className="muted">—</span>}
+                </td>
                 <td>
                   {d.advisories.length ? d.advisories.map((a) => <span key={a} className="chip danger">{a}</span>) : <span className="muted">无</span>}
                 </td>

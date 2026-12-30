@@ -82,6 +82,7 @@ fn params(ctx: &mut Ctx, n: Node, field: &str) -> Vec<Param> {
                 name: "_".into(),
                 ty: ty.clone(),
                 source: None,
+                line: line(decl),
             });
         }
         for name in names {
@@ -89,6 +90,7 @@ fn params(ctx: &mut Ctx, n: Node, field: &str) -> Vec<Param> {
                 name: ctx.text(name).to_string(),
                 ty: ty.clone(),
                 source: None,
+                line: line(decl),
             });
         }
     }
@@ -131,6 +133,7 @@ fn func(ctx: &mut Ctx, n: Node) -> Func {
         body,
         line: line(n),
         ret_type,
+        entry: false,
     }
 }
 
@@ -209,6 +212,12 @@ fn stmts(ctx: &mut Ctx, n: Node, out: &mut Vec<Stmt>) {
                 branches.push(block(ctx, alt));
             }
             out.push(branch(branches, exhaustive));
+            if let (Some(c), Some(t)) = (
+                n.child_by_field_name("condition"),
+                n.child_by_field_name("consequence"),
+            ) {
+                out.extend(super::guard::guard(ctx.text(c), ctx.text(t)));
+            }
         }
         "expression_switch_statement" | "type_switch_statement" | "select_statement" => {
             if let Some(init) = n.child_by_field_name("initializer") {

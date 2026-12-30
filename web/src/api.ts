@@ -10,6 +10,8 @@ export interface TraceStep {
   code: string;
   kind: "source" | "propagate" | "call" | "sink";
   note: string;
+  /** `Class.method` containing the step. */
+  function?: string;
 }
 
 export interface Finding {
@@ -28,6 +30,7 @@ export interface Finding {
   trace: TraceStep[];
   reachability?: Reachability | null;
   evidence?: Evidence[];
+  call_chain?: Evidence[];
   ai?: AiOpinion | null;
   /** Against the project baseline, when there is one. */
   diff?: "new" | "existing";
@@ -41,6 +44,7 @@ export interface Evidence {
   file: string;
   line: number;
   code: string;
+  function?: string;
 }
 
 export interface Dependency {
@@ -51,6 +55,8 @@ export interface Dependency {
   line: number;
   reachability?: Reachability;
   evidence?: Evidence[];
+  call_chain?: Evidence[];
+  license?: string;
   advisories: string[];
 }
 

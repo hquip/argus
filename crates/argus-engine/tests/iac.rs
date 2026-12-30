@@ -150,14 +150,14 @@ fn reachability_needs_evidence_or_a_reliable_absence() {
         "reach",
         &[
             ("go.mod", "module m\nrequire (\n\tgithub.com/a/used v1.0.0\n\tgithub.com/a/unused v1.0.0\n\tgithub.com/a/deep v1.0.0 // indirect\n)\n"),
-            ("main.go", "package main\nimport (\n\tu \"github.com/a/used/pkg\"\n)\n// \"github.com/a/unused\"\n"),
+            ("main.go", "package main\nimport (\n\tu \"github.com/a/used/pkg\"\n)\n// \"github.com/a/unused\"\nfunc main() { u.Do() }\nfunc orphan() {}\n"),
             ("web/package.json", r#"{"dependencies":{"left":"1","right":"1","@s/p":"1"}}"#),
             ("web/package-lock.json", r#"{"packages":{"node_modules/left":{"version":"1.0.0"},"node_modules/right":{"version":"1.0.0"},"node_modules/@s/p":{"version":"1.0.0"},"node_modules/nested":{"version":"1.0.0"}}}"#),
-            ("web/app.ts", "import x from \"@s/p/sub\";\nconst l = require('left');\n"),
+            ("web/app.ts", "import x from \"@s/p/sub\";\nconst l = require('left');\nx.run();\nfunction never() { l(); }\n"),
             // same names outside the npm project do not count
             ("other/app.js", "require('right')\n"),
             ("py/requirements.txt", "PyYAML==5.3\nflask==2.0.1\nmystery-lib==1.0\n"),
-            ("py/app.py", "import os, yaml\n"),
+            ("py/app.py", "import os, yaml\nyaml.load(os.sep)\n"),
             ("rs/Cargo.toml", "[dependencies]\nserde-json = \"1\"\nidle = \"1\"\n"),
             ("rs/Cargo.lock", "[[package]]\nname = \"serde-json\"\nversion = \"1.0.0\"\nsource = \"registry+x\"\n\n[[package]]\nname = \"idle\"\nversion = \"1.0.0\"\nsource = \"registry+x\"\n\n[[package]]\nname = \"transitive\"\nversion = \"1.0.0\"\nsource = \"registry+x\"\n"),
             ("rs/src/main.rs", "fn main() { serde_json::json!({}); }\n"),
@@ -173,19 +173,20 @@ fn reachability_needs_evidence_or_a_reliable_absence() {
         ("github.com/a/used", Reachable),
         ("github.com/a/unused", Unreachable),
         ("github.com/a/deep", Unknown),
-        ("left", Reachable),
+        // called, but nothing leads to the calling function
+        ("left", Unknown),
         ("@s/p", Reachable),
         ("right", Unreachable),
         ("nested", Unknown),
         ("pyyaml", Reachable),
         ("flask", Unreachable),
         ("mystery-lib", Unknown),
-        ("serde-json", Reachable),
+        ("serde-json", Unknown),
         ("idle", Unreachable),
         ("transitive", Unknown),
-        ("guzzlehttp/guzzle", Reachable),
+        ("guzzlehttp/guzzle", Unknown),
         ("monolog/monolog", Unreachable),
-        ("Newtonsoft.Json", Reachable),
+        ("Newtonsoft.Json", Unknown),
         ("Serilog", Unknown),
         // no source in that project to search
         ("requests", Unknown),
@@ -197,6 +198,7 @@ fn reachability_needs_evidence_or_a_reliable_absence() {
         (used.evidence[0].file.as_str(), used.evidence[0].line),
         ("py/app.py", 1)
     );
+    assert_eq!(used.call_chain.last().unwrap().line, 2);
     assert!(r.files.contains_key("py/app.py"));
 }
 

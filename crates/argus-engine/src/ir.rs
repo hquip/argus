@@ -122,6 +122,13 @@ pub enum Stmt {
         exhaustive: bool,
     },
     Loop(Vec<Stmt>),
+    /// Control only continues when `var` passed a check that neutralizes `mask`.
+    Guard {
+        var: String,
+        mask: u64,
+        /// The check only holds for a canonicalized path.
+        needs_normalized: bool,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -130,6 +137,7 @@ pub struct Param {
     pub ty: Option<String>,
     /// Set when the framework binds this parameter from the request.
     pub source: Option<String>,
+    pub line: usize,
 }
 
 #[derive(Debug, Default)]
@@ -140,6 +148,8 @@ pub struct Func {
     pub body: Vec<Stmt>,
     pub line: usize,
     pub ret_type: Option<String>,
+    /// Invoked by a framework (route handler, message listener).
+    pub entry: bool,
 }
 
 #[derive(Debug)]
@@ -153,4 +163,6 @@ pub struct Module {
     pub fields: HashMap<(String, String), String>,
     /// class -> implemented interfaces / base classes.
     pub supertypes: HashMap<String, Vec<String>>,
+    /// Weak algorithms chosen through a constant: (line, pattern rule id).
+    pub weak: Vec<(usize, &'static str)>,
 }

@@ -95,6 +95,25 @@ async fn scan_triage_export_and_persistence() {
         .filter(|r| r.get("suppressions").is_some())
         .count();
     assert_eq!(suppressed, 1);
+    let (code, cdx) = call(
+        &router1,
+        "GET",
+        &format!("/api/scans/{id}/sbom.cdx.json"),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(cdx["bomFormat"], "CycloneDX");
+    assert!(!cdx["components"].as_array().unwrap().is_empty());
+    let (code, spdx) = call(
+        &router1,
+        "GET",
+        &format!("/api/scans/{id}/sbom.spdx.json"),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(spdx["spdxVersion"], "SPDX-2.3");
 
     let file = findings[0]["file"].as_str().unwrap();
     let (code, source) = call(

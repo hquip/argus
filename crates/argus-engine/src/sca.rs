@@ -27,6 +27,9 @@ pub struct Evidence {
     pub file: String,
     pub line: usize,
     pub code: String,
+    /// Enclosing function, for call-chain steps.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub function: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -40,6 +43,12 @@ pub struct Dependency {
     pub reachability: Reachability,
     #[serde(default)]
     pub evidence: Vec<Evidence>,
+    /// Entry point to library call, for reachable dependencies.
+    #[serde(default)]
+    pub call_chain: Vec<Evidence>,
+    /// SPDX expression declared by the lock file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
     #[serde(default)]
     pub advisories: Vec<String>,
 }
@@ -53,6 +62,8 @@ fn dep(ecosystem: &str, name: &str, version: &str, manifest: &str, line: usize) 
         line,
         reachability: Reachability::Unknown,
         evidence: vec![],
+        call_chain: vec![],
+        license: None,
         advisories: vec![],
     }
 }
@@ -505,10 +516,52 @@ fn osv(deps: &[Dependency]) -> Result<Vec<Vec<Advisory>>, String> {
         .collect())
 }
 
+/// Licences as recorded by npm and Composer lock files.
+fn licenses(deps: &mut [Dependency], files: &[(String, String)]) {
+    let mut found: HashMap<(&str, String, String), String> = HashMap::new();
+    for (path, text) in files {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        if !matches!(name, "package-lock.json" | "composer.lock") {
+            continue;
+        }
+        let Ok(lock) = serde_json::from_str::<serde_json::Value>(text) else {
+            continue;
+        };
+        for (key, p) in lock["packages"].as_object().into_iter().flatten() {
+            let name = key.rsplit("node_modules/").next().unwrap_or(key);
+            if let (Some(v), Some(l)) = (p["version"].as_str(), p["license"].as_str()) {
+                found.insert(("npm", name.into(), v.into()), l.into());
+            }
+        }
+        for key in ["packages", "packages-dev"] {
+            for p in lock[key].as_array().into_iter().flatten() {
+                let (Some(n), Some(v)) = (p["name"].as_str(), p["version"].as_str()) else {
+                    continue;
+                };
+                let all: Vec<&str> = p["license"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|l| l.as_str())
+                    .collect();
+                if !all.is_empty() {
+                    let v = v.trim_start_matches('v').to_string();
+                    found.insert(("Packagist", n.into(), v), all.join(" OR "));
+                }
+            }
+        }
+    }
+    for d in deps {
+        let key = (d.ecosystem.as_str(), d.name.clone(), d.version.clone());
+        d.license = found.get(&key).cloned();
+    }
+}
+
 pub fn scan(
     files: &[(String, String)],
     online: bool,
     warnings: &mut Vec<String>,
+    program: &reach::Program,
 ) -> (Vec<Dependency>, Vec<Finding>) {
     let mut deps = parse(files);
     if deps.len() > MAX_DEPENDENCIES {
@@ -517,7 +570,8 @@ pub fn scan(
         ));
         deps.truncate(MAX_DEPENDENCIES);
     }
-    reach::analyze(&mut deps, files);
+    reach::analyze(&mut deps, files, program);
+    licenses(&mut deps, files);
     if deps.is_empty() {
         return (deps, vec![]);
     }
@@ -554,8 +608,8 @@ pub fn scan(
                 .unwrap_or(&a.id);
             d.advisories.push(cve.clone());
             let reach = match d.reachability {
-                Reachability::Reachable => "项目代码中引用了该依赖",
-                Reachability::Unreachable => "直接依赖，但项目代码中未发现引用",
+                Reachability::Reachable => "存在从项目入口到该依赖的调用链",
+                Reachability::Unreachable => "直接依赖，项目代码中未发现对它的调用",
                 Reachability::Unknown => "无法判断项目代码是否用到该依赖",
             };
             let fix = a
@@ -579,6 +633,7 @@ pub fn scan(
                 trace: vec![],
                 reachability: Some(d.reachability),
                 evidence: d.evidence.clone(),
+                call_chain: d.call_chain.clone(),
             });
         }
     }

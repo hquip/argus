@@ -1,4 +1,4 @@
-use argus_engine::{sarif, Options, Severity};
+use argus_engine::{bench, sarif, sbom, Options, Severity};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -48,7 +48,31 @@ enum Command {
         /// 存在该级别及以上问题时以退出码 1 结束（用于 CI 门禁）
         #[arg(long, value_enum)]
         fail_on: Option<Level>,
+        /// 同时写出 CycloneDX 1.5 SBOM
+        #[arg(long)]
+        sbom_cdx: Option<PathBuf>,
+        /// 同时写出 SPDX 2.3 SBOM
+        #[arg(long)]
+        sbom_spdx: Option<PathBuf>,
     },
+    /// 用 OWASP Benchmark 测试集给引擎打分
+    Benchmark {
+        /// BenchmarkJava 仓库目录
+        suite: PathBuf,
+        /// 只统计奇数或偶数编号的用例
+        #[arg(long, value_enum, default_value = "all")]
+        split: Split,
+        /// 把完整结果写入 JSON 文件
+        #[arg(long)]
+        json: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Split {
+    All,
+    Odd,
+    Even,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -102,6 +126,8 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
             output,
             offline,
             fail_on,
+            sbom_cdx,
+            sbom_spdx,
         } => {
             let result = argus_engine::scan(
                 &path,
@@ -145,6 +171,25 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 Some(file) => std::fs::write(file, text)?,
                 None => println!("{text}"),
             }
+            if sbom_cdx.is_some() || sbom_spdx.is_some() {
+                let name = std::fs::canonicalize(&path)?
+                    .file_name()
+                    .map_or("project".into(), |n| n.to_string_lossy().into_owned());
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+                let timestamp = sbom::rfc3339(now.as_secs());
+                let subject = sbom::Subject {
+                    name: &name,
+                    timestamp: &timestamp,
+                };
+                let exports: [(_, fn(_, _, _) -> _); 2] =
+                    [(sbom_cdx, sbom::cyclonedx), (sbom_spdx, sbom::spdx)];
+                for (file, export) in exports {
+                    if let Some(file) = file {
+                        let value = export(&subject, &result.dependencies, &result.findings);
+                        std::fs::write(file, serde_json::to_string_pretty(&value)?)?;
+                    }
+                }
+            }
             let threshold = fail_on.map(|l| match l {
                 Level::Critical => Severity::Critical,
                 Level::High => Severity::High,
@@ -153,6 +198,44 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
             });
             let failed = threshold.is_some_and(|t| result.findings.iter().any(|f| f.severity <= t));
             Ok(ExitCode::from(failed as u8))
+        }
+        Command::Benchmark { suite, split, json } => {
+            let split = match split {
+                Split::All => bench::Split::All,
+                Split::Odd => bench::Split::Odd,
+                Split::Even => bench::Split::Even,
+            };
+            let report = bench::run(&suite, split)?;
+            println!(
+                "{:<14}{:>6}{:>6}{:>6}{:>6}{:>6}{:>8}{:>8}{:>8}{:>8}",
+                "category", "cases", "TP", "FP", "TN", "FN", "TPR", "FPR", "Prec", "Youden"
+            );
+            let row = |name: &str, s: &bench::Score| {
+                println!(
+                    "{name:<14}{:>6}{:>6}{:>6}{:>6}{:>6}{:>8.3}{:>8.3}{:>8.3}{:>8.3}",
+                    s.total(),
+                    s.tp,
+                    s.fp,
+                    s.tn,
+                    s.missed,
+                    s.tpr,
+                    s.fpr,
+                    s.precision,
+                    s.youden
+                );
+            };
+            for (name, score) in &report.categories {
+                row(name, score);
+            }
+            row("OVERALL", &report.overall);
+            println!(
+                "category average: TPR {:.3}  FPR {:.3}  Youden {:.3}  ({} ms)",
+                report.average_tpr, report.average_fpr, report.average_youden, report.duration_ms
+            );
+            if let Some(file) = json {
+                std::fs::write(file, serde_json::to_string_pretty(&report)?)?;
+            }
+            Ok(ExitCode::SUCCESS)
         }
     }
 }

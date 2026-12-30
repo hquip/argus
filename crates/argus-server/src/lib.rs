@@ -10,7 +10,7 @@ mod registry;
 mod report;
 mod store;
 
-use argus_engine::{sarif, Options};
+use argus_engine::{sarif, sbom, Options};
 use auth::{Actor, AuditDetail};
 use axum::extract::{DefaultBodyLimit, Multipart, Path as UrlPath, Query, Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
@@ -494,6 +494,48 @@ async fn export_sarif(
         .into_response())
 }
 
+fn export_sbom(app: &Shared, id: &str, spdx: bool) -> ApiResult<Response> {
+    let scan = find(app, id)?;
+    if scan.state != ScanState::Done {
+        return Err(bad("扫描尚未完成"));
+    }
+    let result = app.store.result(id)?;
+    let timestamp = sbom::rfc3339(scan.finished_at.unwrap_or(scan.created_at));
+    let subject = sbom::Subject {
+        name: &scan.project,
+        timestamp: &timestamp,
+    };
+    let (export, kind, suffix): (fn(_, _, _) -> Value, _, _) = if spdx {
+        (sbom::spdx, "application/spdx+json", "spdx")
+    } else {
+        (sbom::cyclonedx, "application/vnd.cyclonedx+json", "cdx")
+    };
+    let disposition = format!("attachment; filename=\"argus-{id}.{suffix}.json\"");
+    Ok((
+        [
+            (header::CONTENT_TYPE, kind.to_string()),
+            (header::CONTENT_DISPOSITION, disposition),
+        ],
+        serde_json::to_string_pretty(&export(&subject, &result.dependencies, &result.findings))
+            .map_err(io::Error::from)?,
+    )
+        .into_response())
+}
+
+async fn export_cyclonedx(
+    State(app): State<Shared>,
+    UrlPath(id): UrlPath<String>,
+) -> ApiResult<Response> {
+    export_sbom(&app, &id, false)
+}
+
+async fn export_spdx(
+    State(app): State<Shared>,
+    UrlPath(id): UrlPath<String>,
+) -> ApiResult<Response> {
+    export_sbom(&app, &id, true)
+}
+
 async fn meta(State(app): State<Shared>) -> Json<Value> {
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -676,6 +718,8 @@ pub fn router(config: Config) -> io::Result<Router> {
         .route("/api/scans/{id}/source", get(source))
         .route("/api/scans/{id}/triage", put(triage))
         .route("/api/scans/{id}/sarif", get(export_sarif))
+        .route("/api/scans/{id}/sbom.cdx.json", get(export_cyclonedx))
+        .route("/api/scans/{id}/sbom.spdx.json", get(export_spdx))
         .route("/api/scans/{id}/report.html", get(export_report))
         .merge(auth::routes())
         .merge(projects::routes())

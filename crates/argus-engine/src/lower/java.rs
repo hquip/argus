@@ -1,3 +1,4 @@
+use super::java_const::{self, Const};
 use super::*;
 use crate::ir::{Call, Func, Param};
 
@@ -78,7 +79,11 @@ fn walk(ctx: &mut Ctx, n: Node, class: Option<&str>) {
                 }
             }
             "method_declaration" | "constructor_declaration" => {
+                if c.child_by_field_name("body").is_none() {
+                    mybatis(ctx, c, class);
+                }
                 if let Some(body) = c.child_by_field_name("body") {
+                    ctx.consts = java_const::locals(ctx, c);
                     let mut out = Vec::new();
                     stmts(ctx, body, &mut out);
                     let f = Func {
@@ -88,6 +93,7 @@ fn walk(ctx: &mut Ctx, n: Node, class: Option<&str>) {
                         body: out,
                         line: line(c),
                         ret_type: ctx.field_text(c, "type").map(|t| base_type(&t)),
+                        entry: is_handler(ctx, c),
                     };
                     ctx.module.funcs.push(f);
                 }
@@ -96,6 +102,166 @@ fn walk(ctx: &mut Ctx, n: Node, class: Option<&str>) {
         }
     }
     ctx.leave();
+}
+
+const HANDLERS: &[&str] = &[
+    "RequestMapping",
+    "GetMapping",
+    "PostMapping",
+    "PutMapping",
+    "DeleteMapping",
+    "PatchMapping",
+    "Scheduled",
+    "EventListener",
+    "KafkaListener",
+    "RabbitListener",
+    "PostConstruct",
+    "GET",
+    "POST",
+    "PUT",
+    "DELETE",
+];
+const SERVLET: &[&str] = &[
+    "doGet", "doPost", "doPut", "doDelete", "doFilter", "service", "main", "run",
+];
+
+fn annotations<'t>(n: Node<'t>) -> impl Iterator<Item = Node<'t>> {
+    named(n)
+        .into_iter()
+        .filter(|m| m.kind() == "modifiers")
+        .flat_map(named)
+        .filter(|a| a.kind().ends_with("annotation"))
+}
+
+fn is_handler(ctx: &Ctx, method: Node) -> bool {
+    let name = ctx.field_text(method, "name").unwrap_or_default();
+    SERVLET.contains(&name.as_str())
+        || annotations(method).any(|a| {
+            ctx.field_text(a, "name")
+                .is_some_and(|n| HANDLERS.contains(&n.as_str()))
+        })
+}
+
+/// A MyBatis annotation that splices `${x}` into SQL text acts as a SQL sink for `x`.
+fn mybatis(ctx: &mut Ctx, method: Node, class: Option<&str>) {
+    let mut spliced = Vec::new();
+    for a in annotations(method) {
+        let name = ctx.field_text(a, "name").unwrap_or_default();
+        if !matches!(name.as_str(), "Select" | "Insert" | "Update" | "Delete") {
+            continue;
+        }
+        for part in ctx.text(a).split("${").skip(1) {
+            if let Some((var, _)) = part.split_once('}') {
+                spliced.push(var.split('.').next().unwrap_or(var).to_string());
+            }
+        }
+    }
+    if spliced.is_empty() {
+        return;
+    }
+    let line = line(method);
+    let body = spliced
+        .into_iter()
+        .map(|var| {
+            Stmt::Expr(Expr::Call(Box::new(Call {
+                recv: None,
+                name: "__mybatis_sql".into(),
+                args: vec![Expr::Ident(var)],
+                line,
+                is_new: false,
+            })))
+        })
+        .collect();
+    let params = params(ctx, method);
+    ctx.module.funcs.push(Func {
+        name: ctx.field_text(method, "name").unwrap_or_default(),
+        class: class.map(str::to_string),
+        params,
+        body,
+        line,
+        ret_type: None,
+        entry: false,
+    });
+}
+
+/// Records a weak algorithm that only shows once constants are resolved.
+fn weak_algorithm(ctx: &mut Ctx, n: Node) {
+    let factory = ctx.field_text(n, "object").unwrap_or_default();
+    if ctx.field_text(n, "name").as_deref() != Some("getInstance") {
+        return;
+    }
+    let factory = factory.rsplit('.').next().unwrap_or_default();
+    let Some(first) = n
+        .child_by_field_name("arguments")
+        .and_then(|a| named(a).first().copied())
+    else {
+        return;
+    };
+    let Some(Const::Str(algorithm)) = java_const::eval(ctx, &ctx.consts, first, 0) else {
+        return;
+    };
+    let algorithm = algorithm.to_uppercase();
+    let rule =
+        match factory {
+            "MessageDigest"
+                if matches!(algorithm.as_str(), "MD2" | "MD4" | "MD5" | "SHA1" | "SHA-1") =>
+            {
+                "pattern/weak-hash"
+            }
+            "Cipher" | "KeyGenerator"
+                if algorithm.split('/').next().is_some_and(|a| {
+                    matches!(a, "DES" | "DESEDE" | "RC2" | "RC4" | "BLOWFISH")
+                }) || algorithm.contains("/ECB/")
+                    || algorithm == "AES" && factory == "Cipher" =>
+            {
+                "pattern/weak-cipher"
+            }
+            _ => return,
+        };
+    ctx.module.weak.push((line(n), rule));
+}
+
+fn constant(ctx: &Ctx, n: Option<Node>) -> Option<Const> {
+    java_const::eval(ctx, &ctx.consts, n?, 0)
+}
+
+/// Statements of the cases a switch on a constant actually runs, with fall-through.
+fn taken_cases(ctx: &mut Ctx, body: Node, value: &Const) -> Vec<Stmt> {
+    let groups = named(body);
+    let labelled = |ctx: &Ctx, group: Node, wanted: Option<&Const>| {
+        named(group)
+            .into_iter()
+            .filter(|c| c.kind() == "switch_label")
+            .any(|label| match wanted {
+                Some(v) => named(label)
+                    .into_iter()
+                    .any(|e| constant(ctx, Some(e)).as_ref() == Some(v)),
+                None => named(label).is_empty(),
+            })
+    };
+    let start = groups
+        .iter()
+        .position(|g| labelled(ctx, *g, Some(value)))
+        .or_else(|| groups.iter().position(|g| labelled(ctx, *g, None)));
+    let mut out = Vec::new();
+    for group in start.map(|i| &groups[i..]).unwrap_or_default() {
+        let parts = named(*group);
+        for c in &parts {
+            if c.kind() != "switch_label" {
+                stmts(ctx, *c, &mut out);
+            }
+        }
+        if parts.iter().any(|c| {
+            matches!(
+                c.kind(),
+                "break_statement" | "return_statement" | "throw_statement"
+            )
+        }) || group.kind() == "switch_rule"
+        {
+            break;
+        }
+    }
+    out
 }
 
 /// `java.util.List<String>` -> `List`.
@@ -126,7 +292,12 @@ fn params(ctx: &mut Ctx, n: Node) -> Vec<Param> {
                     }
                 }
             }
-            Param { name, ty, source }
+            Param {
+                name,
+                ty,
+                source,
+                line: line(p),
+            }
         })
         .collect()
 }
@@ -196,6 +367,12 @@ fn stmts(ctx: &mut Ctx, n: Node, out: &mut Vec<Stmt>) {
             out.push(Stmt::Return(values, line(n)));
         }
         "if_statement" => {
+            if let Some(Const::Bool(taken)) = constant(ctx, n.child_by_field_name("condition")) {
+                let side = if taken { "consequence" } else { "alternative" };
+                out.extend(block(ctx, n.child_by_field_name(side)));
+                ctx.leave();
+                return;
+            }
             if let Some(c) = n.child_by_field_name("condition") {
                 out.push(Stmt::Expr(expr(ctx, c)));
             }
@@ -207,18 +384,31 @@ fn stmts(ctx: &mut Ctx, n: Node, out: &mut Vec<Stmt>) {
                 branches.push(block(ctx, alt));
             }
             out.push(branch(branches, exhaustive));
+            if let (Some(c), Some(t)) = (
+                n.child_by_field_name("condition"),
+                n.child_by_field_name("consequence"),
+            ) {
+                out.extend(super::guard::guard(ctx.text(c), ctx.text(t)));
+            }
         }
         "switch_expression" => {
             if let Some(c) = n.child_by_field_name("condition") {
                 out.push(Stmt::Expr(expr(ctx, c)));
             }
             let mut branches = Vec::new();
-            if let Some(body) = n.child_by_field_name("body") {
+            if let (Some(value), Some(body)) = (
+                constant(ctx, n.child_by_field_name("condition")),
+                n.child_by_field_name("body"),
+            ) {
+                out.extend(taken_cases(ctx, body, &value));
+            } else if let Some(body) = n.child_by_field_name("body") {
                 for group in named(body) {
                     branches.push(block(ctx, Some(group)));
                 }
             }
-            out.push(branch(branches, false));
+            if !branches.is_empty() {
+                out.push(branch(branches, false));
+            }
         }
         "for_statement" | "while_statement" | "do_statement" => {
             let mut body = Vec::new();
@@ -276,7 +466,21 @@ fn expr(ctx: &mut Ctx, n: Node) -> Expr {
                 None => Expr::Ident(field),
             }
         }
+        "ternary_expression" => {
+            let side = match constant(ctx, n.child_by_field_name("condition")) {
+                Some(Const::Bool(true)) => vec!["consequence"],
+                Some(Const::Bool(false)) => vec!["alternative"],
+                _ => vec!["consequence", "alternative"],
+            };
+            union(
+                side.into_iter()
+                    .filter_map(|f| n.child_by_field_name(f))
+                    .map(|c| expr(ctx, c))
+                    .collect(),
+            )
+        }
         "method_invocation" => {
+            weak_algorithm(ctx, n);
             let recv = n.child_by_field_name("object").map(|c| expr(ctx, c));
             Expr::Call(Box::new(Call {
                 recv,

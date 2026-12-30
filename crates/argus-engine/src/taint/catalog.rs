@@ -17,6 +17,9 @@ pub enum Vuln {
     Template,
     Overflow,
     Format,
+    Ldap,
+    Xpath,
+    TrustBoundary,
     /// Index into the user-defined taint rules.
     Custom(u16),
 }
@@ -34,7 +37,7 @@ pub struct VulnInfo {
 }
 
 impl Vuln {
-    pub const BUILTIN: [Vuln; 12] = [
+    pub const BUILTIN: [Vuln; 15] = [
         Vuln::Sql,
         Vuln::Command,
         Vuln::Code,
@@ -47,6 +50,9 @@ impl Vuln {
         Vuln::Template,
         Vuln::Overflow,
         Vuln::Format,
+        Vuln::Ldap,
+        Vuln::Xpath,
+        Vuln::TrustBoundary,
     ];
 
     pub fn bit(self) -> u64 {
@@ -160,6 +166,30 @@ impl Vuln {
                 High,
                 "格式串必须是常量，外部数据只能作为参数传入。",
             ),
+            Vuln::Ldap => (
+                "taint/ldap-injection",
+                "LDAP 注入",
+                "CWE-90",
+                "A03:2021",
+                High,
+                "对过滤器中的外部数据做 LDAP 转义，或使用参数化过滤器。",
+            ),
+            Vuln::Xpath => (
+                "taint/xpath-injection",
+                "XPath 注入",
+                "CWE-643",
+                "A03:2021",
+                High,
+                "使用 XPath 变量绑定，不要拼接表达式。",
+            ),
+            Vuln::TrustBoundary => (
+                "taint/trust-boundary",
+                "信任边界违规",
+                "CWE-501",
+                "A04:2021",
+                Low,
+                "写入会话前先校验外部数据。",
+            ),
             // described by the rule that defines it
             Vuln::Custom(_) => ("custom/taint", "自定义污点规则", "", "", Medium, ""),
         };
@@ -218,6 +248,7 @@ const JS_DB_HINTS: &[&str] = &[
     "pg",
 ];
 const JS_RES: &[&str] = &["=res", "=response", "=reply"];
+const JS_REDIRECT: &[&str] = &["=res", "=response", "=reply", "=ctx"];
 
 pub fn sinks() -> Vec<Sink> {
     use Args::{At, From};
@@ -391,6 +422,40 @@ pub fn sinks() -> Vec<Sink> {
         At(0),
     );
     add(Java, Code, Method("parseExpression", &[], &[]), At(0));
+    for f in [
+        "Files.readString",
+        "Files.readAllBytes",
+        "Files.readAllLines",
+        "Files.newInputStream",
+        "Files.newOutputStream",
+        "Files.write",
+        "Files.writeString",
+        "Files.delete",
+    ] {
+        add(Java, Path, Func(f), At(0));
+    }
+    add(Java, Sql, Builtin("__mybatis_sql"), At(0));
+    add(
+        Java,
+        Ldap,
+        Method(
+            "search",
+            &["DirContext", "InitialDirContext", "LdapContext"],
+            &["=ctx", "=idc", "dircontext"],
+        ),
+        From(1),
+    );
+    for m in ["evaluate", "compile"] {
+        add(Java, Xpath, Method(m, &["XPath"], &["=xp", "xpath"]), At(0));
+    }
+    for m in ["setAttribute", "putValue"] {
+        add(
+            Java,
+            TrustBoundary,
+            Method(m, &["HttpSession"], &["getsession", "=session"]),
+            From(0),
+        );
+    }
 
     for m in ["execute", "executemany", "executescript"] {
         add(Py, Sql, Method(m, &[], &[]), At(0));
@@ -426,6 +491,8 @@ pub fn sinks() -> Vec<Sink> {
         add(Py, Ssrf, Func(f), At(0));
     }
     add(Py, Ssrf, Func("requests.request"), At(1));
+    add(Py, Sql, Func("django.db.models.expressions.RawSQL"), At(0));
+    add(Py, Xss, Func("django.utils.safestring.mark_safe"), At(0));
     add(Py, Xss, Func("flask.Markup"), At(0));
     add(Py, Xss, Func("markupsafe.Markup"), At(0));
     add(Py, Template, Func("flask.render_template_string"), At(0));
@@ -487,7 +554,7 @@ pub fn sinks() -> Vec<Sink> {
         add(Js, Xss, Method(m, &[], JS_RES), At(0));
     }
     add(Js, Xss, Func("document.write"), At(0));
-    add(Js, Redirect, Method("redirect", &[], JS_RES), From(0));
+    add(Js, Redirect, Method("redirect", &[], JS_REDIRECT), From(0));
     add(Js, Code, Builtin("eval"), At(0));
     add(Js, Code, New("Function"), From(0));
     add(Js, Code, Func("vm.runInNewContext"), At(0));
@@ -780,7 +847,14 @@ pub fn sanitizer(lang: Lang, path: &str) -> u64 {
                 "Boolean.parseBoolean",
                 "UUID.fromString",
             ],
-            &["escapeHtml", "escapeHtml4", "htmlEscape", "forHtml"],
+            &[
+                "escapeHtml",
+                "escapeHtml4",
+                "htmlEscape",
+                "forHtml",
+                "encodeForHTML",
+                "encodeForHTMLAttribute",
+            ],
             &["FilenameUtils.getName"],
             &[],
         ),
@@ -791,6 +865,8 @@ pub fn sanitizer(lang: Lang, path: &str) -> u64 {
                 "markupsafe.escape",
                 "bleach.clean",
                 "flask.escape",
+                "django.utils.html.escape",
+                "django.utils.html.format_html",
             ],
             &["os.path.basename", "werkzeug.utils.secure_filename"],
             &["shlex.quote"],
@@ -801,6 +877,11 @@ pub fn sanitizer(lang: Lang, path: &str) -> u64 {
                 "encodeURIComponent",
                 "escapeHtml",
                 "DOMPurify.sanitize",
+                "dompurify.sanitize",
+                "isomorphic-dompurify.sanitize",
+                "escape-html",
+                "sanitize-html",
+                "lodash.escape",
                 "he.encode",
                 "validator.escape",
             ],
@@ -848,6 +929,24 @@ pub fn sanitizer(lang: Lang, path: &str) -> u64 {
         Command.bit()
     } else {
         0
+    }
+}
+
+/// Calls after which a prefix check on the path is meaningful.
+pub fn normalizes_path(lang: Lang, path: &str, callee: &str) -> bool {
+    match lang {
+        Lang::Java | Lang::Kotlin => {
+            matches!(callee, "normalize" | "getCanonicalPath" | "toRealPath")
+        }
+        Lang::Go => matches!(path, "path/filepath.Clean" | "path/filepath.Abs"),
+        Lang::Python => {
+            matches!(
+                path,
+                "os.path.realpath" | "os.path.abspath" | "os.path.normpath"
+            ) || callee == "resolve"
+        }
+        Lang::JavaScript => matches!(path, "path.resolve" | "path.normalize" | "path.join"),
+        _ => false,
     }
 }
 

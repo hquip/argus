@@ -50,4 +50,9 @@ public class UserController {
         Statement statement = connection.createStatement();
         statement.executeQuery("SELECT * FROM users WHERE id = " + id);
     }
+
+    @GetMapping("/audit")
+    public void audit(HttpServletRequest request) {
+        LogManager.getLogger(UserController.class).error(request.getHeader("User-Agent"));
+    }
 }
