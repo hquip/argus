@@ -85,6 +85,49 @@ pub struct Scan {
     pub worker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<PrRef>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    Github,
+    Gitlab,
+}
+
+/// How the last delivery of review comments went.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PrReview {
+    pub at: u64,
+    pub ok: bool,
+    pub comments: usize,
+    pub message: String,
+}
+
+/// The pull or merge request a scan belongs to.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PrRef {
+    pub provider: Provider,
+    /// `owner/name`, or a GitLab project id.
+    pub repo: String,
+    pub number: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<PrReview>,
+}
+
+impl PrRef {
+    /// The repository goes into API paths, so only plain names are accepted.
+    pub fn valid(&self) -> bool {
+        self.number > 0
+            && self.repo.len() <= 200
+            && self.repo.split('/').all(|part| {
+                !matches!(part, "" | "." | "..")
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            })
+    }
 }
 
 /// Marks a scan done and copies what lists need out of its result.
@@ -189,6 +232,7 @@ impl Store {
             commit: None,
             worker: None,
             stage: None,
+            pr: None,
         };
         self.db.save(Kind::Scans, &scan.id, &scan)?;
         self.lock().scans.insert(scan.id.clone(), scan.clone());
@@ -215,6 +259,10 @@ impl Store {
 
     pub fn set_commit(&self, id: &str, commit: Option<String>) -> io::Result<()> {
         self.update(id, |s| s.commit = commit)
+    }
+
+    pub fn set_pr(&self, id: &str, pr: PrRef) -> io::Result<()> {
+        self.update(id, |s| s.pr = Some(pr))
     }
 
     pub fn fail(&self, id: &str, error: String) -> io::Result<()> {

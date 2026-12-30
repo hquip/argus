@@ -1,4 +1,4 @@
-use argus_engine::{bench, sarif, sbom, Options, Severity};
+use argus_engine::{bench, osvdb, sarif, sbom, Options, Severity};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -29,6 +29,9 @@ enum Command {
         /// 不访问 api.osv.dev
         #[arg(long)]
         offline: bool,
+        /// 离线 OSV 漏洞库；设置后依赖比对不访问网络
+        #[arg(long, env = "ARGUS_OSV_DB")]
+        osv_db: Option<PathBuf>,
         /// PostgreSQL 连接串；不设置时保存在数据目录
         #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
         database_url: Option<String>,
@@ -42,6 +45,11 @@ enum Command {
         #[arg(long, env = "ARGUS_AUTH_ENABLED", value_parser = clap::builder::FalseyValueParser::new())]
         auth: bool,
     },
+    /// 管理离线 OSV 漏洞库
+    Osv {
+        #[command(subcommand)]
+        command: OsvCommand,
+    },
     /// 在命令行扫描目录
     Scan {
         path: PathBuf,
@@ -51,6 +59,9 @@ enum Command {
         output: Option<PathBuf>,
         #[arg(long)]
         offline: bool,
+        /// 离线 OSV 漏洞库；设置后依赖比对不访问网络
+        #[arg(long, env = "ARGUS_OSV_DB")]
+        osv_db: Option<PathBuf>,
         /// 存在该级别及以上问题时以退出码 1 结束（用于 CI 门禁）
         #[arg(long, value_enum)]
         fail_on: Option<Level>,
@@ -97,6 +108,66 @@ enum Format {
     Sarif,
 }
 
+#[derive(Subcommand)]
+enum OsvCommand {
+    /// 下载 OSV 发布的各生态全量数据并打包
+    Sync {
+        #[arg(long, short)]
+        output: PathBuf,
+        /// 默认全部：npm,PyPI,Go,Maven,crates.io,Packagist,NuGet
+        #[arg(long, value_delimiter = ',')]
+        ecosystems: Vec<String>,
+        /// 镜像地址
+        #[arg(long, default_value = osvdb::DUMP_URL)]
+        base_url: String,
+    },
+    /// 从 OSV 的 zip / JSON 导出目录离线打包
+    Import {
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long, short)]
+        output: PathBuf,
+        #[arg(long, value_delimiter = ',')]
+        ecosystems: Vec<String>,
+    },
+    /// 显示漏洞库版本、公告数、生态与同步时间
+    Status {
+        #[arg(long, env = "ARGUS_OSV_DB")]
+        db: PathBuf,
+    },
+}
+
+fn osv(command: OsvCommand) -> std::io::Result<()> {
+    let (path, meta) = match command {
+        OsvCommand::Sync {
+            output,
+            ecosystems,
+            base_url,
+        } => {
+            let meta = osvdb::sync(&base_url, &output, &ecosystems)?;
+            (output, meta)
+        }
+        OsvCommand::Import {
+            from,
+            output,
+            ecosystems,
+        } => {
+            let meta = osvdb::import(&from, &output, &ecosystems)?;
+            (output, meta)
+        }
+        OsvCommand::Status { db } => {
+            let meta = osvdb::verify(&db)?;
+            (db, meta)
+        }
+    };
+    println!("漏洞库: {}", path.display());
+    println!("格式版本: {}", meta.version);
+    println!("公告数: {}", meta.advisories);
+    println!("生态: {}", meta.ecosystems.join(", "));
+    println!("同步时间: {}", sbom::rfc3339(meta.created_at));
+    Ok(())
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum Level {
     Critical,
@@ -113,6 +184,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
             mut allow_paths,
             allow_hosts,
             offline,
+            osv_db,
             database_url,
             nats_url,
             nats_prefix,
@@ -138,9 +210,14 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     nats_prefix,
                     s3: argus_server::objects::S3Config::from_env(),
                     master_key: std::env::var("ARGUS_MASTER_KEY").ok(),
+                    osv_db: osv_db.filter(|p| !p.as_os_str().is_empty()),
                 },
             };
             tokio::runtime::Runtime::new()?.block_on(argus_server::serve(config))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Osv { command } => {
+            osv(command)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Scan {
@@ -148,6 +225,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
             format,
             output,
             offline,
+            osv_db,
             fail_on,
             sbom_cdx,
             sbom_spdx,
@@ -159,10 +237,16 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 .filter(|_| incremental)
                 .map(|base| argus_engine::git_changes(&path, &base, None))
                 .transpose()?;
+            let osv_db = osv_db.filter(|p| !p.as_os_str().is_empty());
+            // a gate must not pass because the database it was given is unreadable
+            if let Some(db) = &osv_db {
+                osvdb::verify(db)?;
+            }
             let result = argus_engine::scan(
                 &path,
                 Options {
                     online: !offline,
+                    osv_db,
                     changes,
                     diff_only,
                     ..Default::default()

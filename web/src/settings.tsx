@@ -3,6 +3,7 @@ import { api, type AiSettings } from "./api";
 import { AuditLog, GateAndWebhooks, Users } from "./admin";
 import { SsoAdmin, TenantAdmin, WaiverQueue } from "./governance";
 import { RuntimeStatus } from "./runtime";
+import { IntegrationsAdmin, OsvCard } from "./integrations";
 import { Card, Empty } from "./ui";
 
 function AiSettingsCard() {
@@ -113,6 +114,7 @@ function AiSettingsCard() {
 const TABS = [
   { id: "ai", label: "AI 配置" },
   { id: "gate", label: "门禁与 Webhook" },
+  { id: "integrations", label: "集成联动" },
   { id: "waivers", label: "豁免审批" },
   { id: "users", label: "用户与角色" },
   { id: "tenants", label: "租户" },
@@ -132,7 +134,7 @@ export function Settings({ tab }: { tab: string }) {
           </button>
         ))}
       </div>
-      {current === "ai" ? <AiSettingsCard /> : current === "runtime" ? <RuntimeStatus /> : current === "gate" ? <GateAndWebhooks /> : current === "users" ? <Users /> : current === "waivers" ? <WaiverQueue /> : current === "tenants" ? <TenantAdmin /> : current === "sso" ? <SsoAdmin /> : <AuditLog />}
+      {current === "ai" ? <AiSettingsCard /> : current === "runtime" ? <><RuntimeStatus /><OsvCard /></> : current === "integrations" ? <IntegrationsAdmin /> : current === "gate" ? <GateAndWebhooks /> : current === "users" ? <Users /> : current === "waivers" ? <WaiverQueue /> : current === "tenants" ? <TenantAdmin /> : current === "sso" ? <SsoAdmin /> : <AuditLog />}
     </div>
   );
 }

@@ -1,11 +1,13 @@
 //! Dependency manifests and known-vulnerability lookup (OSV, with a small offline list).
 
+use crate::osvdb;
 use crate::reach;
 use crate::{Category, Finding, Severity};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 use std::time::Duration;
 
 const MAX_DEPENDENCIES: usize = 1000;
@@ -516,6 +518,26 @@ fn osv(deps: &[Dependency]) -> Result<Vec<Vec<Advisory>>, String> {
         .collect())
 }
 
+fn local(db: &Path, deps: &[Dependency]) -> std::io::Result<Vec<Vec<Advisory>>> {
+    let packages: Vec<(&str, &str, &str)> = deps
+        .iter()
+        .map(|d| (d.ecosystem.as_str(), d.name.as_str(), d.version.as_str()))
+        .collect();
+    Ok(osvdb::query(db, &packages)?
+        .into_iter()
+        .zip(deps)
+        .map(|(records, d)| {
+            records
+                .into_iter()
+                .map(|(record, fixed)| Advisory {
+                    fixed,
+                    ..advisory(&record, d)
+                })
+                .collect()
+        })
+        .collect())
+}
+
 /// Licences as recorded by npm and Composer lock files.
 fn licenses(deps: &mut [Dependency], files: &[(String, String)]) {
     let mut found: HashMap<(&str, String, String), String> = HashMap::new();
@@ -560,6 +582,7 @@ fn licenses(deps: &mut [Dependency], files: &[(String, String)]) {
 pub fn scan(
     files: &[(String, String)],
     online: bool,
+    osv_db: Option<&Path>,
     warnings: &mut Vec<String>,
     program: &reach::Program,
 ) -> (Vec<Dependency>, Vec<Finding>) {
@@ -575,7 +598,31 @@ pub fn scan(
     if deps.is_empty() {
         return (deps, vec![]);
     }
-    let looked_up = if online {
+    let looked_up = if let Some(db) = osv_db {
+        local(db, &deps)
+            .inspect(|_| {
+                if let Ok(meta) = osvdb::status(db) {
+                    let missing: BTreeSet<&str> = deps
+                        .iter()
+                        .map(|d| d.ecosystem.as_str())
+                        .filter(|e| !meta.ecosystems.iter().any(|m| m == e))
+                        .collect();
+                    if !missing.is_empty() {
+                        let missing: Vec<&str> = missing.into_iter().collect();
+                        warnings.push(format!(
+                            "离线漏洞库不含以下生态，对应依赖未做漏洞比对：{}",
+                            missing.join(", ")
+                        ));
+                    }
+                }
+            })
+            .map_err(|e| {
+                warnings.push(format!(
+                    "本地离线漏洞库读取失败，已回退到内置漏洞库（覆盖有限）：{e}"
+                ))
+            })
+            .ok()
+    } else if online {
         osv(&deps)
             .map_err(|e| {
                 warnings.push(format!(

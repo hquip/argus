@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { AiCard } from "./ai";
-import { api, CATEGORY_LABEL, SEVERITIES, SEVERITY_LABEL, STATUSES, STATUS_LABEL, type Category, type Dependency, type Evidence, type Finding, type Incremental, type Scan, type Severity, type Status } from "./api";
+import { api, ticketLabel, CATEGORY_LABEL, SEVERITIES, SEVERITY_LABEL, STATUSES, STATUS_LABEL, type Category, type Dependency, type Evidence, type Finding, type Incremental, type Scan, type Severity, type Status, type Tracker } from "./api";
 import { CodeView, type Mark } from "./code";
 import { useLoad } from "./pages";
 import { useTheme } from "./theme";
 import { Card, Empty, Icon, ReachBadge, SeverityBadge, StateBadge } from "./ui";
 import { useRole } from "./session";
 import { Compliance, WaiverPanel } from "./governance";
+import { PrReviewBar, TicketBatch, TicketPanel, useIntegrations } from "./integrations";
 
 const KIND_LABEL = { source: "污点源", propagate: "传播", call: "跨函数", sink: "危险点" };
 
@@ -50,7 +51,7 @@ function CallChain({ steps, onOpen }: { steps: Evidence[]; onOpen: (e: Evidence)
   );
 }
 
-function Detail({ scan, finding, onTriage, onAssessed }: { scan: Scan; finding: Finding; onTriage: (status: Status, note: string) => void; onAssessed: () => void }) {
+function Detail({ scan, finding, trackers, onTriage, onAssessed }: { scan: Scan; finding: Finding; trackers: Tracker[]; onTriage: (status: Status, note: string) => void; onAssessed: () => void }) {
   const readOnly = useRole() === "viewer";
   const [asking, setAsking] = useState(false);
   const [aiError, setAiError] = useState("");
@@ -120,6 +121,7 @@ function Detail({ scan, finding, onTriage, onAssessed }: { scan: Scan; finding: 
         </div>
       )}
       {finding.ai && <AiCard ai={finding.ai} />}
+      <TicketPanel scan={scan} finding={finding} trackers={trackers} onChange={onAssessed} />
       <WaiverPanel scan={scan} finding={finding} onChange={onAssessed} />
 
       {finding.reachability && (
@@ -204,7 +206,7 @@ function HideUnreachable({ hide, setHide, count }: ReachFilter & { count: number
   );
 }
 
-function Findings({ scan, reload, hide, setHide }: { scan: Scan; reload: () => void } & ReachFilter) {
+function Findings({ scan, trackers, reload, hide, setHide }: { scan: Scan; trackers: Tracker[]; reload: () => void } & ReachFilter) {
   const all = scan.findings ?? [];
   const [severity, setSeverity] = useState<Severity | "">("");
   const [category, setCategory] = useState<Category | "">("");
@@ -302,13 +304,14 @@ function Findings({ scan, reload, hide, setHide }: { scan: Scan; reload: () => v
                 {f.incremental && <span className="tag inc">增量</span>}
                 {f.reachability && <ReachBadge value={f.reachability} />}
                 {f.waiver && <span className={`waiver-state ws-${f.waiver.status}`}>{f.waiver.status === "approved" ? "已豁免" : "待审批"}</span>}
+                {f.linked_tickets?.map((t) => <span key={t.provider} className="tag ticket-tag">{ticketLabel(t)}</span>)}
                 {f.status !== "open" && <span className={`tag st-${f.status}`}>{STATUS_LABEL[f.status]}</span>}
               </span>
             </button>
           ))}
           {!shown.length && <Empty>{all.length ? "没有符合筛选条件的问题" : "未发现问题"}</Empty>}
         </div>
-        {current ? <Detail key={current.fingerprint} scan={scan} finding={current} onTriage={(s, n) => triage(current, s, n)} onAssessed={reload} /> : <div className="detail" />}
+        {current ? <Detail key={current.fingerprint} scan={scan} finding={current} trackers={trackers} onTriage={(s, n) => triage(current, s, n)} onAssessed={reload} /> : <div className="detail" />}
       </div>
     </>
   );
@@ -449,6 +452,7 @@ function Comparison({ scan }: { scan: Scan }) {
 
 export function ScanDetail({ id }: { id: string }) {
   const role = useRole();
+  const integrations = useIntegrations();
   const [baselineError, setBaselineError] = useState("");
   const load = useCallback(() => api.scan(id), [id]);
   const { data: scan, error, reload } = useLoad(load, (s) => s.state === "queued" || s.state === "running");
@@ -507,6 +511,7 @@ export function ScanDetail({ id }: { id: string }) {
             <Icon name="ai" /> {batching ? "批量研判中…" : "AI 批量研判"}
           </button>
         )}
+        {scan.state === "done" && role !== "viewer" && <TicketBatch scan={scan} trackers={integrations.trackers} onChange={reload} />}
         {scan.state === "done" && (
           <a className="btn" href={`/api/scans/${scan.id}/sarif`} download>
             <Icon name="download" /> 导出 SARIF
@@ -521,6 +526,7 @@ export function ScanDetail({ id }: { id: string }) {
       {baselineError && <div className="alert">{baselineError}</div>}
       {scan.state === "done" && scan.incremental && <IncrementalSummary scan={scan} scope={scan.incremental} />}
       {scan.state === "done" && <Comparison scan={scan} />}
+      {scan.state === "done" && <PrReviewBar scan={scan} enabled={integrations.pr_review} onChange={reload} />}
       {batch && (
         <div className={`alert ${batch.error ? "" : "warn"}`} role="status">
           {batch.text} {batch.error && <a href="#/settings">前往 AI 配置</a>}
@@ -543,7 +549,7 @@ export function ScanDetail({ id }: { id: string }) {
             <button className={tab === "deps" ? "on" : ""} onClick={() => setTab("deps")}>依赖 <b>{scan.dependencies?.length ?? 0}</b></button>
             <button className={tab === "compliance" ? "on" : ""} onClick={() => setTab("compliance")}>合规</button>
           </div>
-          {tab === "compliance" ? <Compliance scanId={scan.id} /> : tab === "findings" ? <Findings scan={scan} reload={reload} hide={hide} setHide={setHide} /> : <Dependencies scan={scan} hide={hide} setHide={setHide} />}
+          {tab === "compliance" ? <Compliance scanId={scan.id} /> : tab === "findings" ? <Findings scan={scan} trackers={integrations.trackers} reload={reload} hide={hide} setHide={setHide} /> : <Dependencies scan={scan} hide={hide} setHide={setHide} />}
         </>
       )}
     </div>

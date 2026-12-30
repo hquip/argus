@@ -11,6 +11,7 @@ x-cluster: &cluster
   S3_ACCESS_KEY: ${S3_ACCESS_KEY:-argus}
   S3_SECRET_KEY: ${S3_SECRET_KEY:-argus-local-secret}
   S3_REGION: ${S3_REGION:-us-east-1}
+  ARGUS_OSV_DB: ${ARGUS_OSV_DB:-}
 
 services:
   argus-server:

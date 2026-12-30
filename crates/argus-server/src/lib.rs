@@ -6,7 +6,9 @@ mod compliance;
 mod db;
 mod hooks;
 mod intake;
+mod integrations;
 pub mod objects;
+mod osv;
 pub mod pgtls;
 mod pipeline;
 mod projects;
@@ -81,6 +83,8 @@ pub struct Cluster {
     pub s3: Option<objects::S3Config>,
     /// Encrypts stored credentials; they are kept in plain text without it.
     pub master_key: Option<String>,
+    /// Offline OSV bundle; dependencies are then matched without network access.
+    pub osv_db: Option<PathBuf>,
 }
 
 impl Default for Cluster {
@@ -90,6 +94,7 @@ impl Default for Cluster {
             nats_prefix: "argus".into(),
             s3: None,
             master_key: None,
+            osv_db: None,
         }
     }
 }
@@ -157,6 +162,8 @@ fn find(t: &Tenant, id: &str) -> ApiResult<Scan> {
 struct Range {
     base: Option<String>,
     diff_only: bool,
+    /// Set for scans of a pull or merge request.
+    pr: Option<store::PrRef>,
 }
 
 fn execute(app: &App, t: &Tenant, id: &str, input: Input, range: Range) -> io::Result<()> {
@@ -167,6 +174,7 @@ fn execute(app: &App, t: &Tenant, id: &str, input: Input, range: Range) -> io::R
         tenant: &t.id,
         rules: t.rules.rule_set(),
         online: app.config.online,
+        osv_db: app.osv_db(),
         incremental: pipeline::Incremental {
             base: range.base,
             diff_only: range.diff_only,
@@ -195,7 +203,11 @@ async fn conclude(t: Arc<Tenant>, id: String, error: Option<String>) {
     if let Err(e) = t.db.audit_append("system", action, &id, &detail) {
         eprintln!("error: cannot audit scan {id}: {e}");
     }
-    let _ = tokio::task::spawn_blocking(move || hooks::notify(&t, &id)).await;
+    let _ = tokio::task::spawn_blocking(move || {
+        integrations::review::automatic(&t, &id);
+        hooks::notify(&t, &id);
+    })
+    .await;
 }
 
 async fn run_here(app: Shared, t: Arc<Tenant>, id: String, input: Input, range: Range) {
@@ -334,7 +346,11 @@ fn submit(
     input: Input,
     range: Range,
 ) -> ApiResult<Response> {
-    let scan = t.store.create(project, source)?;
+    let mut scan = t.store.create(project, source)?;
+    if let Some(pr) = &range.pr {
+        t.store.set_pr(&scan.id, pr.clone())?;
+        scan.pr = Some(pr.clone());
+    }
     let (app, t, id) = (app.clone(), t.clone(), scan.id.clone());
     match app.queue.clone() {
         Some(queue) => tokio::spawn(dispatch(app, t, queue, id, input, range)),
@@ -375,6 +391,7 @@ async fn create_scan(
     let range = Range {
         base: clean(body.base_ref)?,
         diff_only: body.diff_only,
+        pr: None,
     };
     let head = clean(body.head_ref)?;
     if range.diff_only && range.base.is_none() {
@@ -510,7 +527,7 @@ fn summary(scan: &Scan, triage: &HashMap<String, store::Triage>) -> Value {
         "languages": scan.languages, "files": scan.files, "lines": scan.lines,
         "duration_ms": scan.duration_ms, "total": scan.briefs.len(),
         "incremental": scan.incremental, "commit": scan.commit,
-        "worker": scan.worker, "stage": scan.stage,
+        "worker": scan.worker, "stage": scan.stage, "pr": scan.pr,
         "active": severity, "status": status,
     })
 }
@@ -603,6 +620,7 @@ async fn get_scan(
     if scan.state == ScanState::Done {
         let result = t.store.result(&id)?;
         let opinions = t.ai.opinions(&id);
+        let tickets = integrations::linked(&t, &scan.project)?;
         let exemptions = waivers::all(&t)?;
         let findings: Vec<Value> = result
             .findings
@@ -613,6 +631,7 @@ async fn get_scan(
                 v["status"] = json!(t.status);
                 v["note"] = json!(t.note);
                 v["ai"] = json!(opinions.get(&f.fingerprint));
+                v["linked_tickets"] = json!(tickets.get(&f.fingerprint));
                 v["waiver"] =
                     waivers::label(&exemptions, &scan.project, &f.fingerprint, &f.rule_id);
                 v
@@ -833,6 +852,7 @@ async fn meta(State(app): State<Shared>) -> Json<Value> {
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "online": app.config.online,
+        "osv_db": app.osv_db().is_some(),
         "allow_paths": app.config.allow_paths,
     }))
 }
@@ -921,6 +941,11 @@ fn action_of(method: &Method, path: &str) -> Option<&'static str> {
         // waivers record each state change themselves
         p if p.starts_with("/api/waivers") || p.ends_with("/waivers") => return None,
         "/api/settings/sso" => "settings.sso",
+        "/api/settings/osv-db/import" => "osv.import",
+        "/api/settings/integrations" => "settings.integrations",
+        p if p.ends_with("/pr-review") => "pr.review",
+        // each ticket is recorded as it is created
+        p if p.ends_with("/tickets") => return None,
         // sign-ins are recorded by name where they happen
         p if p.starts_with("/api/auth/sso/") => return None,
         p if p.starts_with("/api/tenants") => match *method {
@@ -1073,6 +1098,8 @@ fn assemble(config: Config, queue: Option<Queue>) -> io::Result<(Router, Shared)
         .merge(sso::routes())
         .merge(waivers::routes())
         .merge(compliance::routes())
+        .merge(osv::routes())
+        .merge(integrations::routes())
         .fallback(assets)
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app.clone());

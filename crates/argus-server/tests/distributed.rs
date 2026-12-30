@@ -225,6 +225,7 @@ fn start_worker(data: &Path, cluster: &Cluster) -> Running {
         nats_prefix: cluster.nats_prefix.clone(),
         database_url: None,
         data_dir: data.into(),
+        osv_db: None,
         s3: cluster.s3.clone(),
         concurrency: 2,
         ack_wait: Duration::from_secs(2),

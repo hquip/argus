@@ -33,11 +33,54 @@ export interface Finding {
   evidence?: Evidence[];
   call_chain?: Evidence[];
   ai?: AiOpinion | null;
+  linked_tickets?: Ticket[] | null;
   /** Against the project baseline, when there is one. */
   diff?: "new" | "existing";
   status: Status;
   note: string;
   waiver?: { id: string; status: WaiverState; scope: WaiverScope; expires_at: number } | null;
+}
+
+export type Tracker = "jira" | "zentao";
+export type PrProvider = "github" | "gitlab";
+
+export interface Ticket {
+  provider: Tracker;
+  key: string;
+  url: string;
+  created_at: number;
+  created_by: string;
+}
+
+export interface PrRef {
+  provider: PrProvider;
+  repo: string;
+  number: number;
+  review?: { at: number; ok: boolean; comments: number; message: string };
+}
+
+export interface Integrations {
+  pr_review: boolean;
+  trackers: Tracker[];
+}
+
+interface Forge {
+  api_url: string;
+  token?: string | null;
+  token_set?: boolean;
+}
+
+export interface IntegrationSettings {
+  pr: { enabled: boolean; min_severity: Severity; github: Forge; gitlab: Forge };
+  jira: { enabled: boolean; base_url: string; project_key: string; issue_type: string; api_version: number; user: string; token?: string | null; token_set?: boolean };
+  zentao: { enabled: boolean; base_url: string; product_id: number; account: string; password?: string | null; password_set?: boolean };
+}
+
+export interface OsvStatus {
+  mode: "local" | "online" | "skipped";
+  database?: { version: number; created_at: number; advisories: number; ecosystems: string[] };
+  error?: string;
+  manage: boolean;
 }
 
 export type WaiverScope = "finding" | "rule" | "project";
@@ -204,6 +247,7 @@ export interface WorkerStatus {
 
 export interface Scan {
   incremental?: Incremental | null;
+  pr?: PrRef | null;
   commit?: string | null;
   worker?: string | null;
   stage?: string | null;
@@ -284,6 +328,7 @@ export type AiSettingsUpdate = Partial<Omit<AiSettings, "api_key_set">> & { api_
 export interface Meta {
   version: string;
   online: boolean;
+  osv_db: boolean;
   allow_paths: string[];
 }
 
@@ -303,6 +348,21 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export const api = {
   meta: () => request<Meta>("/api/meta"),
+  integrations: () => request<Integrations>("/api/integrations"),
+  integrationSettings: () => request<IntegrationSettings>("/api/settings/integrations"),
+  saveIntegrationSettings: (body: IntegrationSettings) =>
+    request<IntegrationSettings>("/api/settings/integrations", { method: "PUT", body: JSON.stringify(body) }),
+  prReview: (scan: string, pr?: PrRef) =>
+    request<{ comments: number; issues: number }>(`/api/scans/${scan}/pr-review`, { method: "POST", body: pr && JSON.stringify(pr) }),
+  createTicket: (scan: string, fingerprint: string, provider: Tracker) =>
+    request<Ticket>(`/api/scans/${scan}/findings/${fingerprint}/tickets`, { method: "POST", body: JSON.stringify({ provider }) }),
+  createTickets: (scan: string, provider: Tracker) =>
+    request<{ created: Ticket[]; existing: number; failed: { fingerprint: string; error: string }[]; remaining: number }>(`/api/scans/${scan}/tickets`, {
+      method: "POST",
+      body: JSON.stringify({ provider }),
+    }),
+  osvStatus: () => request<OsvStatus>("/api/settings/osv-db"),
+  importOsv: (file: File) => request<OsvStatus>("/api/settings/osv-db/import", { method: "POST", body: file }),
   tenants: () => request<Tenants>("/api/tenants"),
   createTenant: (body: { id: string; name: string }) => request<void>("/api/tenants", { method: "POST", body: JSON.stringify(body) }),
   updateTenant: (id: string, body: { name?: string; disabled?: boolean }) =>
@@ -390,6 +450,8 @@ export const STATUSES: Status[] = ["open", "confirmed", "false_positive", "fixed
 export const STATUS_LABEL: Record<Status, string> = { open: "待确认", confirmed: "确认", false_positive: "误报", fixed: "已修复" };
 export const STATE_LABEL: Record<ScanState, string> = { queued: "排队中", running: "扫描中", done: "完成", failed: "失败" };
 
+export const TRACKER_LABEL: Record<Tracker, string> = { jira: "Jira", zentao: "禅道" };
+export const ticketLabel = (t: Ticket) => (t.provider === "jira" ? t.key : `禅道 #${t.key}`);
 export const SCOPE_LABEL: Record<WaiverScope, string> = { finding: "仅此问题", rule: "项目内同一规则", project: "整个项目" };
 export const WAIVER_LABEL: Record<WaiverState, string> = { pending: "待审批", approved: "生效中", rejected: "已驳回", expired: "已过期" };
 export const VERDICT_LABEL: Record<ControlVerdict, string> = { pass: "通过", warning: "警告", fail: "不通过", manual: "需人工评估" };

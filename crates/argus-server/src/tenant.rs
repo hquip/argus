@@ -6,7 +6,7 @@ use crate::db::{valid_tenant, Db, Kind, DEFAULT_TENANT};
 use crate::registry::Registry;
 use crate::secrets::Vault;
 use crate::store::{now, Store};
-use crate::{bad, hooks, sso, ApiError, ApiResult, Shared};
+use crate::{bad, hooks, integrations, sso, ApiError, ApiResult, Shared};
 use axum::extract::{Extension, Path as UrlPath, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -40,6 +40,8 @@ pub struct Tenant {
     pub ai: Ai,
     pub vault: Vault,
     pub waivers: Mutex<()>,
+    /// Serialises deliveries to code hosts and issue trackers.
+    pub posting: Mutex<()>,
 }
 
 pub struct Tenants {
@@ -109,9 +111,11 @@ impl Tenants {
             db,
             vault,
             waivers: Mutex::new(()),
+            posting: Mutex::new(()),
         });
         hooks::reseal(&tenant)?;
         sso::reseal(&tenant)?;
+        integrations::reseal(&tenant)?;
         open.insert(id.into(), tenant.clone());
         Ok(tenant)
     }

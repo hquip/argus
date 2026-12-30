@@ -131,7 +131,7 @@ function NewScan({ meta, onClose }: { meta?: Meta; onClose: () => void }) {
         {error && <div className="alert">{error}</div>}
         <footer>
           <small className="muted">
-            {meta?.online ? "依赖名称与版本会发送至 api.osv.dev 查询漏洞" : "离线模式：不访问外部服务"}
+            {meta?.osv_db ? "依赖漏洞使用本地离线库匹配" : meta?.online ? "依赖名称与版本会发送至 api.osv.dev 查询漏洞" : "离线模式：不访问外部服务"}
           </small>
           <button className="btn primary" disabled={!ready || busy}>{busy ? "提交中…" : "开始扫描"}</button>
         </footer>
@@ -177,6 +177,7 @@ function App({ me }: { me: Me }) {
     <button className="btn primary" onClick={() => setModal(true)}><Icon name="plus" /> 新建扫描</button>
   );
   const engine = meta ? "引擎就绪" : "连接中";
+  const osv = meta?.osv_db ? "OSV 离线库" : meta?.online ? "OSV 在线" : "离线";
   return (
     <ThemeContext value={theme}>
       <div className="app">
@@ -195,7 +196,7 @@ function App({ me }: { me: Me }) {
             </nav>
             <span className="engine">
               <i className={`dot ${meta ? "bg-ok" : "bg-critical"}`} />
-              {engine} · v{meta?.version ?? "—"} · {meta?.online ? "OSV 在线" : "离线"}
+              {engine} · v{meta?.version ?? "—"} · {osv}
             </span>
             <TenantSwitcher />
             {account}
@@ -214,7 +215,7 @@ function App({ me }: { me: Me }) {
               <a href="#/rules" className={rules ? "on" : ""} title="规则中心"><Icon name="rules" size={18} /><span>规则</span></a>
               {(admin || me.auth) && <a href="#/settings" className={settings ? "on" : ""} title="设置"><Icon name="settings" size={18} /><span>设置</span></a>}
             </nav>
-            <footer title={`${engine} · ${meta?.online ? "OSV 在线" : "离线"}`}>
+            <footer title={`${engine} · ${osv}`}>
               <i className={`dot ${meta ? "ready" : ""}`} />
               <small>v{meta?.version ?? "—"}</small>
             </footer>

@@ -2,6 +2,7 @@
 
 use crate::db::{Db, Kind};
 use crate::objects::{self, Objects, S3Config};
+use crate::osv;
 use crate::pipeline::{self, Incremental, Input, Task};
 use crate::queue::{Job, Queue, Source, WorkerInfo, MAX_ATTEMPTS};
 use crate::store::{self, now, Scan, ScanState};
@@ -26,6 +27,7 @@ pub struct WorkerConfig {
     /// The server's database, or without one its data directory.
     pub database_url: Option<String>,
     pub data_dir: PathBuf,
+    pub osv_db: Option<PathBuf>,
     pub s3: Option<S3Config>,
     pub concurrency: usize,
     /// How long a silent job stays assigned before another worker gets it.
@@ -124,6 +126,7 @@ impl Shared {
             tenant: &tenant,
             rules,
             online: job.online,
+            osv_db: osv::effective(self.config.osv_db.as_deref(), &self.config.data_dir),
             incremental: Incremental {
                 base: job.base,
                 diff_only: job.diff_only,

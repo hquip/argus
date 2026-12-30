@@ -3,7 +3,7 @@
 use crate::auth::AuditDetail;
 use crate::db::{Kind, DEFAULT_TENANT};
 use crate::pipeline::Input;
-use crate::store::{Brief, Scan, ScanState, Status};
+use crate::store::{Brief, PrRef, Provider, Scan, ScanState, Status};
 use crate::tenant::Tenant;
 use crate::waivers;
 use crate::{bad, projects, submit, ApiError, ApiResult, Shared};
@@ -341,6 +341,30 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// The pull or merge request an event is about.
+fn pull_request(payload: &Value) -> Option<PrRef> {
+    let (provider, repo, number) = match payload["pull_request"]["number"].as_u64() {
+        Some(number) => (
+            Provider::Github,
+            payload["repository"]["full_name"].as_str()?.to_string(),
+            number,
+        ),
+        None if payload["object_kind"] == "merge_request" => (
+            Provider::Gitlab,
+            payload["project"]["id"].as_u64()?.to_string(),
+            payload["object_attributes"]["iid"].as_u64()?,
+        ),
+        None => return None,
+    };
+    Some(PrRef {
+        provider,
+        repo,
+        number,
+        review: None,
+    })
+    .filter(PrRef::valid)
+}
+
 /// The repository to scan and the commit or ref to check out, if the event calls for one.
 pub fn target(payload: &Value) -> Option<(String, Option<String>)> {
     let text = |v: &Value| v.as_str().map(str::to_string);
@@ -408,7 +432,11 @@ fn accept(app: &Shared, tenant: &str, headers: &HeaderMap, body: &[u8]) -> ApiRe
     let detail = reference.clone().unwrap_or_default();
     t.db.audit_append("webhook", "scan.create", &project, &detail)?;
     let input = Input::Git(url, reference);
-    submit(app, &t, project, "git", input, Default::default())
+    let range = crate::Range {
+        pr: pull_request(&payload),
+        ..Default::default()
+    };
+    submit(app, &t, project, "git", input, range)
 }
 
 pub(crate) fn routes() -> Router<Shared> {

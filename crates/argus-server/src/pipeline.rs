@@ -28,6 +28,7 @@ pub struct Task<'a> {
     pub tenant: &'a str,
     pub rules: RuleSet,
     pub online: bool,
+    pub osv_db: Option<std::path::PathBuf>,
     pub incremental: Incremental,
 }
 
@@ -77,6 +78,7 @@ pub fn run(
     stage("分析代码");
     let options = Options {
         online: task.online,
+        osv_db: task.osv_db,
         rules: task.rules,
         changes: incremental.changes,
         diff_only: incremental.diff_only,

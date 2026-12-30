@@ -31,6 +31,10 @@ pub enum Kind {
     Webhooks,
     Waivers,
     Sso,
+    /// Code host and issue tracker settings.
+    Integrations,
+    /// Tickets raised per project.
+    Tickets,
     /// Shared by all tenants, like users and sessions.
     Tenants,
 }
@@ -56,6 +60,8 @@ impl Kind {
             Kind::Webhooks => "webhooks",
             Kind::Waivers => "waivers",
             Kind::Sso => "sso",
+            Kind::Integrations => "integrations",
+            Kind::Tickets => "tickets",
             Kind::Tenants => "tenants",
         }
     }
@@ -161,6 +167,10 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE audit_logs ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default';
      ALTER TABLE audit_logs DROP CONSTRAINT audit_logs_pkey;
      ALTER TABLE audit_logs ADD PRIMARY KEY (tenant_id, seq);",
+    "CREATE TABLE integrations (id TEXT NOT NULL, body JSONB NOT NULL,
+       tenant_id TEXT NOT NULL DEFAULT 'default', PRIMARY KEY (tenant_id, id));
+     CREATE TABLE tickets (id TEXT NOT NULL, body JSONB NOT NULL,
+       tenant_id TEXT NOT NULL DEFAULT 'default', PRIMARY KEY (tenant_id, id));",
 ];
 
 fn failed(e: postgres::Error) -> io::Error {
@@ -255,7 +265,7 @@ fn file_path(dir: &Path, kind: Kind, id: &str) -> io::Result<PathBuf> {
         Kind::Scans => dir.join(format!("scans/{id}.meta.json")),
         Kind::Results => dir.join(format!("scans/{id}.result.json")),
         Kind::AiOpinions => dir.join(format!("scans/{id}.ai.json")),
-        Kind::Users | Kind::Sessions | Kind::Projects => {
+        Kind::Users | Kind::Sessions | Kind::Projects | Kind::Tickets => {
             dir.join(format!("{}/{id}.json", kind.table()))
         }
         Kind::Triage
@@ -263,7 +273,8 @@ fn file_path(dir: &Path, kind: Kind, id: &str) -> io::Result<PathBuf> {
         | Kind::AiSettings
         | Kind::Webhooks
         | Kind::Waivers
-        | Kind::Sso => dir.join(format!("{id}.json")),
+        | Kind::Sso
+        | Kind::Integrations => dir.join(format!("{id}.json")),
         Kind::Tenants => dir.join(format!("tenants/{id}/tenant.json")),
     })
 }

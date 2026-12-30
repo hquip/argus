@@ -27,6 +27,10 @@ argus scan path/to/project --format sarif -o argus.sarif --fail-on high   # CI �
 argus scan path/to/project --sbom-cdx bom.cdx.json --sbom-spdx bom.spdx.json
 argus benchmark path/to/BenchmarkJava --split even                        # 引擎打分
 argus scan . --incremental --base main [--diff-only]                      # 增量扫描
+argus osv sync --output osv.db [--ecosystems npm,PyPI,Go]                 # 联网下载离线漏洞库
+argus osv import --from ./dumps --output osv.db                           # 从 OSV zip/JSON 转储生成
+argus osv status --db osv.db
+argus scan path/to/project --offline --osv-db osv.db                      # 零网络依赖检测
 ```
 
 ## 能力
@@ -110,6 +114,26 @@ PostgreSQL TLS 按 libpq 语义设置 `sslmode=disable|prefer|require|verify-ca|
 - **合规报告**：扫描页「合规」按 OWASP Top 10:2021 与等保 2.0（GB/T 22239-2019）控制项汇总，可导出可打印的 HTML。结果仅反映静态扫描能发现的问题，不能替代正式测评。
 - **密钥静态加密**：设置 `ARGUS_MASTER_KEY`（至少 16 个字符，建议 `openssl rand -base64 32`）后，AI API Key、Webhook 密钥与地址、OIDC Client Secret、LDAP 绑定口令以 AES-256-GCM 存储，已有明文在启动时加密。丢失或更换该值后这些数据无法解密，服务会拒绝启动。
 
+## 离线漏洞库
+
+`argus osv sync` 下载 OSV 按生态发布的 `all.zip`（默认 npm、PyPI、Go、Maven、crates.io、Packagist、NuGet），打包为单个
+gzip 文件；把它拷入隔离网络后用 `--osv-db` 或 `ARGUS_OSV_DB` 指定（`serve`、`scan`、`argus-worker` 均支持），
+或由平台管理员在「设置 → 运行状态」上传（保存为数据目录下的 `osv.db`）。配置了离线库时不再查询在线 OSV。
+Docker Compose 中 `ARGUS_OSV_DB` 是容器内路径（如挂载目录下的 `/workspace/osv.db`）。
+分布式部署中，Worker 需用 `ARGUS_OSV_DB` 指向同一份文件，或与服务端共享数据目录。每次扫描会顺序读取整个文件。
+
+## PR 评论与工单联动
+
+在「设置 → 集成联动」按租户配置；令牌和口令随 `ARGUS_MASTER_KEY` 加密，修改地址时需重新填写凭据。
+
+- **PR / MR 评论**：`/api/webhooks/git` 收到 PR 事件后扫描并自动评论，也可调用 `POST /api/scans/{id}/pr-review`
+  （可带 `{"provider":"github","repo":"owner/name","number":1}`）。扫描的提交须等于 PR 当前提交；行内评论只落在差异行上，
+  每次最多新增 30 条，重跑时更新汇总、不重复评论。GitHub 令牌需要 Pull requests 读写权限，GitLab 令牌需要 `api` 范围。
+  Webhook 扫描沿用本机 Git 凭据克隆仓库，私有仓库需先配置好。
+- **工单**：问题详情「一键创建工单」或扫描页「批量建单」（仅已确认问题，每次最多 50 项）。支持 Jira REST v3 / v2 与禅道
+  API v1；同一问题在每个系统只建一次，重新扫描后仍显示关联工单。
+- 仅信任公共 CA 证书，使用内部 CA 的 GitLab / Jira / 禅道暂时无法通过 HTTPS 连接。
+
 ## 增量扫描
 
 CLI 用 `--incremental --base <ref>`，API 在 `POST /api/scans` 里传 `base_ref`（别名 `base_commit`）、`head_ref`（仅 Git 仓库）、
@@ -138,7 +162,7 @@ docker compose -f deploy/docker-compose.distributed.yml up --build --scale argus
 
 ## 局限（第一版）
 
-污点分析基于语法树和函数摘要，类型推断与框架建模都是有限的，会有漏报和误报；依赖漏洞的离线数据很有限；
+污点分析基于语法树和函数摘要，类型推断与框架建模都是有限的，会有漏报和误报；未配置离线漏洞库且离线时，依赖漏洞只有很少的内置数据；
 PHP、C/C++、C#、Rust、Kotlin 共用一套简化的语法降级：不展开 C 宏，不跟踪指针别名、C++ 模板和运算符重载；
 暂无 CI 集成插件。
 

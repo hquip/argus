@@ -5,6 +5,7 @@ mod diff;
 mod iac;
 mod ir;
 mod lower;
+pub mod osvdb;
 mod patterns;
 mod reach;
 mod rules;
@@ -139,6 +140,8 @@ pub struct ScanResult {
 pub struct Options {
     /// Query api.osv.dev with dependency names and versions.
     pub online: bool,
+    /// Match dependencies against this offline bundle and stay off the network.
+    pub osv_db: Option<std::path::PathBuf>,
     pub rules: RuleSet,
     /// Report only what these changes can affect.
     pub changes: Option<Changes>,
@@ -422,8 +425,13 @@ pub fn scan(root: &Path, options: Options) -> std::io::Result<ScanResult> {
     literals.into_iter().for_each(|v| redacted.insert(v));
     findings.extend(iac_findings);
     findings.extend(secret_findings);
-    let (dependencies, dependency_findings) =
-        sca::scan(&files, options.online, &mut result.warnings, &program);
+    let (dependencies, dependency_findings) = sca::scan(
+        &files,
+        options.online,
+        options.osv_db.as_deref(),
+        &mut result.warnings,
+        &program,
+    );
     result.dependencies = dependencies;
     findings.extend(dependency_findings);
     findings.retain(|f| !rules.disabled.contains(&f.rule_id));

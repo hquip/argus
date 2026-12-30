@@ -24,6 +24,9 @@ struct Args {
           value_parser = clap::value_parser!(u16).range(1..=64))]
     concurrency: u16,
     /// 默认取主机名与进程号
+    /// 离线漏洞库；默认使用数据目录中的 osv.db
+    #[arg(long, env = "ARGUS_OSV_DB")]
+    osv_db: Option<std::path::PathBuf>,
     #[arg(long, env = "ARGUS_WORKER_ID")]
     id: Option<String>,
 }
@@ -65,6 +68,7 @@ async fn main() -> ExitCode {
         nats_prefix: args.nats_prefix,
         database_url: args.database_url.filter(|u| !u.is_empty()),
         data_dir: args.data,
+        osv_db: args.osv_db.filter(|p| !p.as_os_str().is_empty()),
         s3: S3Config::from_env(),
         concurrency: args.concurrency.into(),
         ack_wait: Duration::from_secs(60),

@@ -146,6 +146,7 @@ const ACTION_LABEL: Record<string, string> = {
   "user.delete": "删除用户", "user.password": "修改口令", "baseline.set": "设置基线", "baseline.clear": "取消基线",
   "waiver.requested": "申请豁免", "waiver.approved": "批准豁免", "waiver.rejected": "驳回豁免", "waiver.expired": "豁免过期",
   "settings.sso": "单点登录配置", "tenant.create": "创建租户", "tenant.update": "修改租户",
+  "settings.integrations": "集成配置", "pr.review": "推送 PR 评论", "ticket.create": "创建工单", "osv.import": "导入漏洞库",
 };
 
 export function AuditLog() {
