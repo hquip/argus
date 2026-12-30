@@ -15,6 +15,8 @@ struct Rule {
     min_entropy: f64,
 }
 
+const MINIFIED_LINE: usize = 1000;
+
 const RULES: &[Rule] = &[
     Rule {
         id: "secret/private-key",
@@ -126,6 +128,9 @@ fn placeholder(v: &str) -> bool {
         "xxxx",
         "****",
         "placeholder",
+        "replace-me",
+        "replace_me",
+        "replace-with",
         "dummy",
         "<",
         "${",
@@ -138,6 +143,52 @@ fn placeholder(v: &str) -> bool {
     .iter()
     .any(|p| l.contains(p))
         || l.chars().collect::<BTreeSet<_>>().len() < 4
+}
+
+/// The names of keys, headers and properties held in constants.
+fn names_a_key(name: &str, value: &str) -> bool {
+    let constant = name.chars().any(|c| c.is_ascii_uppercase())
+        && !name.chars().any(|c| c.is_ascii_lowercase());
+    if !constant
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphabetic() || "_-.".contains(c))
+    {
+        return false;
+    }
+    let normal = |s: &str| -> String {
+        s.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    let affixed = [
+        "_HEADER",
+        "_PARAM",
+        "_NAME",
+        "_FIELD",
+        "_ATTR",
+        "_PROPERTY",
+        "_ALIAS",
+    ]
+    .iter()
+    .any(|a| name.ends_with(a))
+        || ["PARAM_", "ENV_", "KEY_"]
+            .iter()
+            .any(|a| name.starts_with(a));
+    let property = value.matches('.').count() >= 2;
+    // `TOKEN_RESPONSE_ACCESS_TOKEN = "access_token"`
+    let repeated = value.contains(['_', '-']) && normal(name).contains(&normal(value));
+    affixed || property || repeated || normal(name) == normal(value)
+}
+
+/// Editor grammars name their token classes: `token: 'string.quote'`.
+fn token_class(name: &str, value: &str) -> bool {
+    name == "token"
+        && value.contains('.')
+        && value
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || ".-".contains(c))
 }
 
 fn mask(secret: &str) -> String {
@@ -178,6 +229,8 @@ pub fn scan(files: &[(String, String)]) -> (Vec<Finding>, Redactions) {
         .collect();
     let mut out = Vec::new();
     let mut redactions = Redactions::default();
+    let assigned = Regex::new(r#"([\w.\-]+)["']?\]?\s*(?::=|=|:)\s*(?:\[\]byte\()?["'`]$"#)
+        .expect("name regex");
     for (path, text) in files {
         let name = path.rsplit('/').next().unwrap_or(path);
         if matches!(
@@ -199,8 +252,19 @@ pub fn scan(files: &[(String, String)]) -> (Vec<Finding>, Redactions) {
                         continue;
                     };
                     let generic = rule.min_entropy > 0.0;
+                    // minified bundles and translated messages only look like assignments
                     if generic
-                        && (matched || entropy(value) < rule.min_entropy || placeholder(value))
+                        && (matched
+                            || line.len() > MINIFIED_LINE
+                            || entropy(value) < rule.min_entropy
+                            || placeholder(value)
+                            || value.chars().any(|c| !c.is_ascii() && c.is_alphabetic())
+                            || caps
+                                .get(1)
+                                .and_then(|m| assigned.captures(&line[..m.start()]))
+                                .is_some_and(|n| {
+                                    names_a_key(&n[1], value) || token_class(&n[1], value)
+                                }))
                     {
                         continue;
                     }

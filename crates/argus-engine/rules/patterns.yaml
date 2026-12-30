@@ -6,6 +6,7 @@
   owasp: 'A02:2021'
   languages: [go, java, python, javascript, php, c, cpp, csharp, rust, kotlin]
   pattern: '\b(md5|sha1)\.(New|Sum)\b|MessageDigest\.getInstance\(\s*"(MD5|SHA-?1)"|hashlib\.(md5|sha1)\(|createHash\(\s*[''"](md5|sha1)[''"]|\bmd5\(|\bsha1\(|\b(MD5|SHA1)(_Init)?\s*\(|\b(MD5|SHA1)\.(Create|HashData)\b|\b(Md5|Sha1)::(new|digest)'
+  pattern-not: '\.(md5|sha1)\(\s*(md5|sha1)?\s*\)|\b(public|private|protected)\s[^=(]*\b(md5|sha1)\('
   remediation: '安全用途请使用 SHA-256 及以上；口令存储使用 bcrypt/argon2。'
 
 - id: pattern/weak-cipher
@@ -197,7 +198,7 @@
   owasp: 'A08:2021'
   languages: [java, kotlin]
   pattern: '\b(JSON|JSONObject)\.(parse|parseObject)\s*\(\s*[A-Za-z_]'
-  if-file: 'com\.alibaba\.fastjson'
+  if-file: 'com\.alibaba\.fastjson\.'
   remediation: '升级到 Fastjson2 并开启 safeMode。'
 
 - id: pattern/fastjson-autotype
@@ -855,6 +856,7 @@
   owasp: 'A03:2021'
   languages: [javascript, html]
   pattern: '\.(innerHTML|outerHTML)\s*\+?=\s*[^"\'';\s]|document\.write\s*\(\s*[^"\'')]|v-html\s*='
+  pattern-not: '=\s*[\w.$]+\s*\?\s*(''[^'']*''|"[^"]*")\s*:\s*(''[^'']*''|"[^"]*")\s*;?\s*$|=\s*([\w$]+\.)?[A-Z][A-Z0-9_]+\s*;\s*$'
   remediation: '使用 textContent 或先净化。'
 
 - id: pattern/jsp-unescaped-el

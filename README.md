@@ -21,6 +21,15 @@ Docker Compose 下本地目录扫描读取 `/workspace`（默认挂载 `./exampl
 
 内网或涉密环境用 `argus --airgap serve` 启动，禁止一切公网访问（见[严格离线模式](#严格离线模式)）。
 
+## 离线部署包
+
+```bash
+scripts/package-offline.sh --osv-db osv.db --cfr cfr.jar   # 两个参数均可省略
+# Windows：scripts\package-offline.ps1 -OsvDb osv.db -Cfr cfr.jar
+```
+
+生成 `dist/argus-<版本>-<平台>-airgap.tar.gz`（Windows 为 `.zip`）：单一二进制、`start-airgap` 启动脚本、`offline-osv/`、`tools/cfr/`、说明和 `SHA256SUMS`。解压后执行 `./start-airgap.sh`。推送 `v*` 标签时由 `.github/workflows/release.yml` 构建 Linux、macOS、Windows 包并发布。
+
 ## 命令行
 
 ```bash
@@ -185,7 +194,7 @@ cpg.literal.regex("(?i)select .* from")
 - 起点：`method` `call` `parameter` `literal` `identifier` `route` `file` `returns` `control` `source`（客户端输入）。
 - 步骤：`name` `code` `regex` `inFile` `caller` `callSite` `callee` `call` `argument(n)` `parameter` `method` `controlledBy` `unauthenticated` `authenticated` `reachableBy(...)`。`name` 需完整匹配，其余为部分匹配。
 - 接口：`GET /api/scans/{id}/cpg/stats`、`POST /api/scans/{id}/cpg/query`（`{"query": "..."}`）。
-- 图查询按变量名做过程内数据依赖，经已解析的调用边跨函数，不区分字段、不识别净化函数；需要更精确的结论以污点扫描结果为准。
+- 终点是调用的 `reachableBy` 由污点引擎求解：区分字段与对象实例，识别净化函数、参数化查询和守卫条件。终点不是调用、或起点是字面量和标识符时，退回按变量名遍历图，不做上述区分。
 
 右侧栏的 **AI 审计**（`POST /api/scans/{id}/workbench/ai-audit`）把所选代码、路由鉴权状态和调用上下游发给「设置 / AI 配置」中的模型（OpenAI 兼容接口，如内网 Ollama、vLLM），支持解释逻辑、鉴权/越权排查、验证 PoC 三种模式，可一键转为手工发现。发送前按密钥规则脱敏；`--airgap` 下只允许本机和内网地址。
 

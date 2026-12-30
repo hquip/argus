@@ -50,7 +50,7 @@ pub(crate) fn record(
     entry: (usize, usize),
     overrides: Vec<(usize, Override)>,
 ) -> Vec<Record> {
-    let mut engine = solve(modules, extra);
+    let mut engine = solve(modules, extra, None);
     engine.recorder = Some(Recorder {
         events: Vec::new(),
         overrides,
@@ -138,6 +138,8 @@ impl<'a> Engine<'a> {
             func,
             line: func.line,
             summary: Summary::default(),
+            constructing: None,
+            built: Vec::new(),
         };
         if let Some(r) = &mut self.recorder {
             r.stack.push((id.0, title(func), func.line));

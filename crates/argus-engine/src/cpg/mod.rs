@@ -70,6 +70,8 @@ pub struct Cpg {
     pub(crate) routes: BTreeMap<usize, (&'static str, Option<usize>)>,
     /// Vertices through which data enters from a client.
     pub(crate) sources: BTreeSet<usize>,
+    /// The same files lowered for the taint engine, indexed like `files`.
+    modules: Vec<crate::ir::Module>,
     pub truncated: bool,
 }
 
@@ -673,6 +675,7 @@ impl Builder<'_> {
 impl Cpg {
     pub fn build(files: &[(String, String)]) -> Cpg {
         let mut cpg = Cpg::default();
+        let props = crate::properties(files);
         for (path, source) in files {
             let Some(grammar) = lower::grammar(path) else {
                 continue;
@@ -684,6 +687,10 @@ impl Cpg {
             let Some(tree) = parser.parse(source, None) else {
                 continue;
             };
+            let Some(lowered) = lower::lower(path, source, &props) else {
+                continue;
+            };
+            cpg.modules.push(lowered);
             let file = cpg.files.len();
             cpg.files.push(path.clone());
             cpg.lines.push(source.lines().map(str::to_string).collect());

@@ -2,6 +2,7 @@
 //! `cpg.call.name("exec").argument.reachableBy(cpg.parameter)`.
 
 use super::{Cpg, Kind};
+use crate::taint;
 use regex::{Regex, RegexBuilder};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -351,8 +352,124 @@ impl Cpg {
         Ok(set)
     }
 
-    /// The sinks that data from any source flows into, recording one path each.
+    /// Flows into calls are answered by the taint engine, so that fields,
+    /// instances, sanitizers and guards prune as they do in a scan. Other
+    /// kinds of source or sink are followed over the graph.
     fn reachable(&self, sources: &[Item], sinks: &[Item], search: &mut Search) -> Vec<Item> {
+        match self.question(sources, sinks) {
+            Some(question) => self.tainted(&question, sources, sinks, search),
+            None => self.traverse(sources, sinks, search),
+        }
+    }
+
+    fn question(&self, sources: &[Item], sinks: &[Item]) -> Option<taint::Query> {
+        let mut q = taint::Query::default();
+        for &source in sources {
+            let n = &self.nodes[source.node];
+            let request = self.sources.contains(&source.node);
+            match n.kind {
+                _ if source.arg.is_some() => return None,
+                Kind::Parameter => {
+                    q.params.insert((n.file, n.line, n.name.clone()));
+                }
+                Kind::Call => {
+                    q.calls.insert((n.file, n.line, n.name.clone()));
+                }
+                _ if request => {}
+                _ => return None,
+            }
+            if request && n.kind != Kind::Parameter {
+                q.reads.insert((n.file, n.line));
+                q.reads.insert((n.file, self.nodes[n.stmt].line));
+            }
+        }
+        for &sink in sinks {
+            let n = &self.nodes[sink.node];
+            if n.kind != Kind::Call {
+                return None;
+            }
+            let wanted = q.sinks.entry((n.file, n.line, n.name.clone())).or_default();
+            wanted.extend(sink.arg);
+        }
+        Some(q)
+    }
+
+    fn tainted(
+        &self,
+        question: &taint::Query,
+        sources: &[Item],
+        sinks: &[Item],
+        search: &mut Search,
+    ) -> Vec<Item> {
+        let mut on_line: HashMap<(usize, usize), usize> = HashMap::new();
+        for (i, n) in self.nodes.iter().enumerate() {
+            if matches!(n.kind, Kind::Statement | Kind::Return | Kind::Control) {
+                on_line.entry((n.file, n.line)).or_insert(i);
+            }
+        }
+        for (i, n) in self.nodes.iter().enumerate() {
+            on_line.entry((n.file, n.line)).or_insert(i);
+        }
+        let mut found: BTreeSet<Item> = BTreeSet::new();
+        for flow in taint::trace(&self.modules, question) {
+            let (Some(first), Some(last)) = (flow.trace.first(), flow.trace.last()) else {
+                continue;
+            };
+            let reached: Vec<Item> = sinks
+                .iter()
+                .copied()
+                .filter(|i| {
+                    let n = &self.nodes[i.node];
+                    (n.file, n.line) == (last.loc.module, last.loc.line)
+                        && last.note.contains(&n.name)
+                })
+                .collect();
+            let Some(&sink) = reached.first() else {
+                continue;
+            };
+            let at = |loc: taint::Loc| on_line.get(&(loc.module, loc.line)).copied();
+            let start = sources.iter().map(|s| s.node).find(|&s| {
+                let n = &self.nodes[s];
+                (n.file, n.line) == (first.loc.module, first.loc.line)
+            });
+            let mut ids = Vec::new();
+            let mut previous: Option<(usize, &taint::Step)> = None;
+            for (i, step) in flow.trace.iter().enumerate() {
+                let node = match i {
+                    0 => start.or_else(|| at(step.loc.clone())),
+                    _ if i + 1 == flow.trace.len() => Some(sink.node),
+                    _ => at(step.loc.clone()),
+                };
+                let Some(node) = node else { continue };
+                if let Some((from, before)) = previous {
+                    // several steps on one line are one vertex of the path
+                    if (before.loc.module, before.loc.line) == (step.loc.module, step.loc.line) {
+                        previous = Some((from, step));
+                        continue;
+                    }
+                    search.edges.insert(Edge {
+                        from,
+                        to: node,
+                        kind: if before.kind == taint::StepKind::Call {
+                            "call"
+                        } else {
+                            "ddg"
+                        },
+                        label: before.note.chars().take(40).collect(),
+                    });
+                }
+                ids.push(node);
+                previous = Some((node, step));
+            }
+            if search.paths.len() < MAX_MATCHES {
+                search.paths.push(ids);
+            }
+            found.extend(reached);
+        }
+        found.into_iter().collect()
+    }
+
+    fn traverse(&self, sources: &[Item], sinks: &[Item], search: &mut Search) -> Vec<Item> {
         let mut by_stmt: HashMap<usize, Vec<Item>> = HashMap::new();
         for &s in sinks {
             by_stmt.entry(self.nodes[s.node].stmt).or_default().push(s);

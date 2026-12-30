@@ -113,3 +113,129 @@ fn context_of_a_selection() {
     assert_eq!(around.routes[0].auth, "unauthenticated");
     assert_eq!(around.routes[0].name, "GET /ping");
 }
+
+/// The lines of the `sink` calls that data from any source reaches.
+fn reached(path: &str, source: &str, sink: &str) -> Vec<usize> {
+    let cpg = Cpg::build(&files(&[(path, source)]));
+    lines(
+        &cpg.query(&format!(
+            r#"cpg.call.name("{sink}").argument.reachableBy(cpg.source)"#
+        ))
+        .unwrap(),
+    )
+}
+
+#[test]
+fn reachable_by_tells_fields_apart() {
+    let js = "const { exec } = require('child_process');
+function f(req) {
+  const a = {};
+  a.x = req.query.host;
+  a.y = 'safe';
+  exec(a.y);
+  exec(a.x);
+}
+";
+    assert_eq!(reached("a.js", js, "exec"), [7]);
+}
+
+#[test]
+fn reachable_by_tells_instances_apart() {
+    let java = r#"class Box {
+  String v;
+  String other;
+  Box() {}
+  Box(String v) { this.v = v; }
+  void set(String s) { this.v = s; }
+  String get() { return v; }
+  void run() throws Exception { Runtime.getRuntime().exec(v); }
+}
+class C {
+  void go(HttpServletRequest req) throws Exception {
+    Box a = new Box();
+    Box b = new Box();
+    a.set(req.getParameter("x"));
+    b.set("ls");
+    Box c = new Box(req.getParameter("y"));
+    Box d = new Box("ls");
+    a.other = "ls";
+    Runtime.getRuntime().exec(b.get());
+    Runtime.getRuntime().exec(d.get());
+    Runtime.getRuntime().exec(b.v);
+    Runtime.getRuntime().exec(a.other);
+    Runtime.getRuntime().exec(a.get());
+    Runtime.getRuntime().exec(c.get());
+    Runtime.getRuntime().exec(c.v);
+    b.run();
+    d.run();
+  }
+}
+"#;
+    assert_eq!(reached("C.java", java, "exec"), [23, 24, 25]);
+    let run = java.replace("    b.run();\n", "    a.run();\n");
+    assert_eq!(reached("C.java", &run, "exec"), [8, 23, 24, 25]);
+
+    let python = "class Box:
+    def __init__(self, v):
+        self.v = v
+    def get(self):
+        return self.v
+
+def go():
+    a = Box(request.args.get('x'))
+    b = Box('ls')
+    os.system(b.get())
+    os.system(a.get())
+    os.system(b.v)
+    os.system(a.v)
+";
+    assert_eq!(reached("c.py", python, "system"), [11, 13]);
+}
+
+#[test]
+fn an_instance_that_escapes_is_shared_again() {
+    let java = r#"class Box {
+  String v;
+  String get() { return v; }
+}
+class C {
+  static Box kept;
+  void keep(Box box) { kept = box; }
+  void go(HttpServletRequest req, Box other) throws Exception {
+    Box a = new Box();
+    a.v = req.getParameter("x");
+    keep(a);
+    Runtime.getRuntime().exec(other.v);
+  }
+}
+"#;
+    assert_eq!(reached("C.java", java, "exec"), [12]);
+}
+
+#[test]
+fn reachable_by_prunes_sanitized_paths() {
+    let java = r#"class C {
+  void q(HttpServletRequest req, Connection db, Statement st) throws Exception {
+    String id = req.getParameter("id");
+    PreparedStatement p = db.prepareStatement("select * from t where id = ?");
+    p.setString(1, id);
+    p.executeQuery();
+    int n = Integer.parseInt(id);
+    st.executeQuery("select " + n);
+    st.executeQuery("select " + id);
+  }
+}
+"#;
+    assert_eq!(reached("C.java", java, "executeQuery"), [9]);
+    let guarded = "const { exec } = require('child_process');
+function f(req) {
+  const host = req.query.host;
+  if (!/^[a-z]+$/.test(host)) return;
+  exec(host);
+}
+function g(req) {
+  exec(req.query.host);
+}
+";
+    assert_eq!(reached("a.js", guarded, "exec"), [8]);
+}

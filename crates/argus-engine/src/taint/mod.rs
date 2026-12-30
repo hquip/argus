@@ -16,6 +16,8 @@ const MAX_TRACE: usize = 24;
 const MAX_TAINTS: usize = 8;
 /// Field accesses followed from a parameter.
 const MAX_PATH: usize = 4;
+/// The parameter index standing for `this`; its path is the field read.
+const THIS: usize = usize::MAX;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Loc {
@@ -60,7 +62,13 @@ type Val = Vec<Taint>;
 
 fn merge(into: &mut Val, other: Val) {
     for t in other {
-        let room = into.len() < MAX_TAINTS;
+        // field placeholders never crowd out real taint
+        let this = t.origin == Origin::Param(THIS);
+        let room = into
+            .iter()
+            .filter(|x| (x.origin == Origin::Param(THIS)) == this)
+            .count()
+            < MAX_TAINTS;
         match into
             .iter_mut()
             .find(|x| x.origin == t.origin && x.path == t.path)
@@ -130,6 +138,23 @@ fn inherited(vars: &HashMap<String, Val>, mut key: &str) -> Val {
             None => return Val::new(),
         }
     }
+}
+
+/// Shortens an over-long trace without losing where it ends.
+fn cap(trace: &mut Vec<Step>) {
+    if trace.len() > MAX_TRACE {
+        trace.drain(MAX_TRACE - 1..trace.len() - 1);
+    }
+}
+
+/// Stands for a field of the current object until the caller is known.
+fn placeholder(field: &str) -> Val {
+    vec![Taint {
+        origin: Origin::Param(THIS),
+        path: field.to_string(),
+        cleared: 0,
+        trace: vec![],
+    }]
 }
 
 fn qualified(func: &Func) -> String {
@@ -222,6 +247,9 @@ struct State {
     packages: HashMap<String, String>,
     /// Lists built in this function, element by element.
     lists: HashMap<String, Vec<Val>>,
+    /// Objects constructed here that nothing else has seen: their fields are
+    /// their own.
+    instances: HashSet<String>,
 }
 
 impl State {
@@ -244,6 +272,13 @@ impl State {
     }
 
     fn join(&mut self, mut other: State) {
+        self.instances
+            .retain(|n| other.instances.contains(n) || !other.vars.contains_key(n));
+        for n in &other.instances {
+            if !self.vars.contains_key(n) {
+                self.instances.insert(n.clone());
+            }
+        }
         // a member written on one path keeps its object's value on the other
         let members: BTreeSet<String> = self
             .vars
@@ -298,6 +333,9 @@ struct Engine<'a> {
     findings: BTreeMap<(Vuln, usize, usize), Flow>,
     /// Externally-controlled values stored in object fields, by class.
     heap: HashMap<FieldKey, Val>,
+    /// The part of the heap a class writes itself, seen by every instance.
+    shared: HashMap<FieldKey, Val>,
+    query: Option<&'a Query>,
     graph: CallGraph,
     classes: HashSet<(Lang, &'a str)>,
     recorder: Option<record::Recorder>,
@@ -309,6 +347,23 @@ struct Frame<'a> {
     func: &'a Func,
     line: usize,
     summary: Summary,
+    /// The variable being assigned a new object, and what its constructor
+    /// stored in it.
+    constructing: Option<String>,
+    built: Vec<(String, Val)>,
+}
+
+/// A data-flow question asked in place of the built-in sources and sinks.
+#[derive(Default)]
+pub struct Query {
+    /// Request-data reads to treat as sources: (module, line).
+    pub reads: HashSet<(usize, usize)>,
+    /// Parameters to treat as sources: (module, line, name).
+    pub params: HashSet<(usize, usize, String)>,
+    /// Calls whose result is a source: (module, line, callee).
+    pub calls: HashSet<(usize, usize, String)>,
+    /// (module, line, callee) -> the arguments asked about; all when empty.
+    pub sinks: HashMap<(usize, usize, String), BTreeSet<usize>>,
 }
 
 /// Sinks and sanitizers contributed by user-defined rules.
@@ -319,14 +374,21 @@ pub struct Extra {
 }
 
 pub fn analyze(modules: &[Module], extra: Extra) -> Analysis {
-    let engine = solve(modules, extra);
+    let engine = solve(modules, extra, None);
     Analysis {
         flows: engine.findings.into_values().collect(),
         graph: engine.graph,
     }
 }
 
-fn solve(modules: &[Module], extra: Extra) -> Engine<'_> {
+/// The flows from the sources to the sinks of `query`, sanitizers, guards and
+/// fields applying as they do in a scan.
+pub fn trace(modules: &[Module], query: &Query) -> Vec<Flow> {
+    let engine = solve(modules, Extra::default(), Some(query));
+    engine.findings.into_values().collect()
+}
+
+fn solve<'a>(modules: &'a [Module], extra: Extra, query: Option<&'a Query>) -> Engine<'a> {
     let mut by_name: HashMap<(Lang, &str), Vec<FuncId>> = HashMap::new();
     for (m, module) in modules.iter().enumerate() {
         for (f, func) in module.funcs.iter().enumerate() {
@@ -344,6 +406,8 @@ fn solve(modules: &[Module], extra: Extra) -> Engine<'_> {
         summaries: HashMap::new(),
         findings: BTreeMap::new(),
         heap: HashMap::new(),
+        shared: HashMap::new(),
+        query,
         graph: CallGraph::default(),
         classes: modules
             .iter()
@@ -403,6 +467,8 @@ impl<'a> Engine<'a> {
             func,
             line: func.line,
             summary: Summary::default(),
+            constructing: None,
+            built: Vec::new(),
         };
         let mut state = State::default();
         for (i, p) in func.params.iter().enumerate() {
@@ -413,7 +479,14 @@ impl<'a> Engine<'a> {
                 module,
                 line: p.line,
             };
-            let taint = match &p.source {
+            let bound = match self.query {
+                Some(q) if q.params.contains(&(module, p.line, p.name.clone())) => {
+                    Some(p.name.clone())
+                }
+                Some(_) => None,
+                None => p.source.clone(),
+            };
+            let taint = match &bound {
                 Some(desc) => Taint {
                     origin: Origin::Source(module, p.line),
                     path: String::new(),
@@ -475,6 +548,7 @@ impl<'a> Engine<'a> {
             Stmt::Return(values, line) => {
                 frame.line = *line;
                 for v in values {
+                    self.escape(frame, state, v);
                     let val = self.eval(frame, state, v);
                     merge(&mut frame.summary.ret, val);
                 }
@@ -487,7 +561,20 @@ impl<'a> Engine<'a> {
                 line,
             } => {
                 frame.line = *line;
+                for v in values {
+                    self.escape(frame, state, v);
+                }
+                let fresh = match (targets.as_slice(), values.as_slice()) {
+                    ([Expr::Ident(name)], [Expr::Call(c)]) if !*augment => {
+                        self.constructs(frame, c).then(|| name.clone())
+                    }
+                    _ => None,
+                };
+                frame.constructing = fresh.clone();
+                frame.built.clear();
                 let vals: Vec<Val> = values.iter().map(|v| self.eval(frame, state, v)).collect();
+                frame.constructing = None;
+                let built = std::mem::take(&mut frame.built);
                 let inferred = match values.first() {
                     Some(v) if !targets.is_empty() => self.type_of(frame, state, v),
                     _ => None,
@@ -533,6 +620,7 @@ impl<'a> Engine<'a> {
                     match target {
                         Expr::Ident(name) if name != "_" => {
                             state.lists.remove(name);
+                            state.instances.remove(name);
                             if i == 0 {
                                 match package.or_else(|| {
                                     let ty = decl_type.as_ref()?;
@@ -554,6 +642,7 @@ impl<'a> Engine<'a> {
                             // a bare name can be a field of the enclosing class
                             if decl_type.is_none() {
                                 if let Some(key) = self.own_field(frame, state, name) {
+                                    self.share(&key, &val);
                                     self.write_field(frame, key, &val);
                                 }
                             }
@@ -561,6 +650,9 @@ impl<'a> Engine<'a> {
                                 if i == 0 || decl_type.is_some() {
                                     state.types.insert(name.clone(), ty);
                                 }
+                            }
+                            if fresh.is_some() && members.is_empty() {
+                                state.instances.insert(name.clone());
                             }
                             if *augment {
                                 merge(state.vars.entry(name.clone()).or_default(), val);
@@ -586,6 +678,12 @@ impl<'a> Engine<'a> {
                                     state.vars.insert(format!("{name}{member}"), v);
                                 }
                             }
+                            for (field, v) in &built {
+                                merge(
+                                    state.vars.entry(format!("{name}\0.{field}")).or_default(),
+                                    v.clone(),
+                                );
+                            }
                         }
                         Expr::Ident(_) => {}
                         other => {
@@ -604,11 +702,19 @@ impl<'a> Engine<'a> {
                                 {
                                     self.report(frame, Vuln::Xss, &val, "赋值给 ctx.body");
                                 }
-                                if let Some(class) = self.type_of(frame, state, base) {
+                                let local = matches!(&**base, Expr::Ident(n) if state.instances.contains(n));
+                                if let Some(class) =
+                                    self.type_of(frame, state, base).filter(|_| !local)
+                                {
                                     let lang = self.modules[frame.module].lang;
                                     let class = base_name(&class).to_string();
                                     if self.classes.contains(&(lang, class.as_str())) {
-                                        self.write_field(frame, (lang, class, field.clone()), &val);
+                                        let key = (lang, class, field.clone());
+                                        if matches!(&**base, Expr::Ident(n) if n == "this" || n == "self")
+                                        {
+                                            self.share(&key, &val);
+                                        }
+                                        self.write_field(frame, key, &val);
                                         continue;
                                     }
                                 }
@@ -866,6 +972,64 @@ impl<'a> Engine<'a> {
             .then(|| (module.lang, class, name.to_string()))
     }
 
+    fn share(&mut self, key: &FieldKey, val: &Val) {
+        for t in val {
+            if matches!(t.origin, Origin::Source(..)) {
+                merge(self.shared.entry(key.clone()).or_default(), vec![t.clone()]);
+            }
+        }
+    }
+
+    /// Does this call create an object of a class of the project?
+    fn constructs(&self, frame: &Frame<'a>, call: &Call) -> bool {
+        let lang = self.modules[frame.module].lang;
+        (call.is_new || (call.recv.is_none() && matches!(lang, Lang::Python | Lang::Kotlin)))
+            && self.classes.contains(&(lang, call.name.as_str()))
+    }
+
+    /// An object handed to other code stops being private to this function.
+    fn escape(&mut self, frame: &mut Frame<'a>, state: &mut State, e: &Expr) {
+        let Expr::Ident(name) = e else { return };
+        if !state.instances.remove(name) {
+            return;
+        }
+        let Some(class) = state.types.get(name) else {
+            return;
+        };
+        let lang = self.modules[frame.module].lang;
+        let class = base_name(class).to_string();
+        let prefix = format!("{name}\0.");
+        let fields: Vec<(String, Val)> = state
+            .vars
+            .iter()
+            .filter_map(|(k, v)| Some((k.strip_prefix(&prefix)?.to_string(), v.clone())))
+            .collect();
+        for (field, val) in fields {
+            self.write_field(frame, (lang, class.clone(), field), &val);
+        }
+    }
+
+    /// What a method reads from `this.path`, seen from the call.
+    fn receiver(
+        &mut self,
+        frame: &mut Frame<'a>,
+        state: &mut State,
+        call: &Call,
+        path: &str,
+    ) -> Val {
+        match &call.recv {
+            Some(Expr::Ident(n)) if state.instances.contains(n) => {
+                let e = path.split('\0').fold(Expr::Ident(n.clone()), |base, part| {
+                    Expr::Field(Box::new(base), part.to_string())
+                });
+                self.member(frame, state, &e)
+            }
+            Some(Expr::Ident(n)) if n == "this" || n == "self" => placeholder(path),
+            None if !call.is_new && frame.func.class.is_some() => placeholder(path),
+            _ => Val::new(),
+        }
+    }
+
     fn write_field(&mut self, frame: &mut Frame<'a>, key: FieldKey, val: &Val) {
         for t in val {
             match t.origin {
@@ -959,7 +1123,12 @@ impl<'a> Engine<'a> {
         if let Some(class) = self.type_of(frame, state, base) {
             let lang = self.modules[frame.module].lang;
             let key = (lang, base_name(&class).to_string(), name.clone());
-            if let Some(stored) = self.heap.get(&key) {
+            let local = matches!(&**base, Expr::Ident(n) if state.instances.contains(n));
+            let heap = if local { &self.shared } else { &self.heap };
+            if matches!(&**base, Expr::Ident(n) if n == "this" || n == "self") {
+                merge(&mut out, placeholder(name));
+            }
+            if let Some(stored) = heap.get(&key) {
                 merge(&mut out, stored.clone());
             }
         }
@@ -975,6 +1144,9 @@ impl<'a> Engine<'a> {
         args: &[Val],
         (param, path): (usize, &str),
     ) -> Val {
+        if param == THIS {
+            return self.receiver(frame, state, call, path);
+        }
         let Some(whole) = args.get(param) else {
             return Val::new();
         };
@@ -1158,6 +1330,16 @@ impl<'a> Engine<'a> {
     }
 
     fn source(&self, frame: &Frame<'a>, desc: &str) -> Val {
+        if self
+            .query
+            .is_some_and(|q| !q.reads.contains(&(frame.module, frame.line)))
+        {
+            return Val::new();
+        }
+        self.seed(frame, desc)
+    }
+
+    fn seed(&self, frame: &Frame<'a>, desc: &str) -> Val {
         vec![Taint {
             origin: Origin::Source(frame.module, frame.line),
             path: String::new(),
@@ -1234,7 +1416,11 @@ impl<'a> Engine<'a> {
                     self.source(frame, &format!("${n}"))
                 }
                 None => match self.own_field(frame, state, n) {
-                    Some(key) => self.heap.get(&key).cloned().unwrap_or_default(),
+                    Some(key) => {
+                        let mut out = self.heap.get(&key).cloned().unwrap_or_default();
+                        merge(&mut out, placeholder(n));
+                        out
+                    }
                     None => self.whole(state, n, Val::new()),
                 },
             },
@@ -1276,6 +1462,10 @@ impl<'a> Engine<'a> {
 
     fn call(&mut self, frame: &mut Frame<'a>, state: &mut State, call: &Call) -> Val {
         let lang = self.modules[frame.module].lang;
+        let constructing = frame.constructing.take();
+        for a in &call.args {
+            self.escape(frame, state, a);
+        }
         if let Some(out) = self.container(frame, state, call) {
             return out;
         }
@@ -1300,6 +1490,12 @@ impl<'a> Engine<'a> {
                 .unwrap_or_else(|| call.name.clone()),
         };
         let io_sink = self.check_sinks(frame, state, call, &path, &args);
+        if self.query.is_some_and(|q| {
+            q.calls
+                .contains(&(frame.module, call.line, call.name.clone()))
+        }) {
+            return self.seed(frame, &format!("{path}()"));
+        }
 
         let mut cleared = self
             .sanitizers
@@ -1396,6 +1592,7 @@ impl<'a> Engine<'a> {
             let note = format!("传入函数 {}()", call.name);
             self.enter(frame, call, targets[0], &args);
             for id in targets {
+                let class = self.modules[id.0].funcs[id.1].class.clone();
                 let Some(summary) = self.summaries.get(&id).cloned() else {
                     continue;
                 };
@@ -1403,9 +1600,20 @@ impl<'a> Engine<'a> {
                     for t in self.argument(frame, state, call, &args, (param, &stored.path)) {
                         let mut t = step(t, loc.clone(), frame.func, StepKind::Call, note.clone());
                         t.trace.extend(stored.trace.iter().cloned());
-                        t.trace.truncate(MAX_TRACE);
+                        cap(&mut t.trace);
                         t.cleared |= stored.cleared;
-                        self.write_field(frame, key.clone(), &vec![t]);
+                        // a private object keeps what its own methods store
+                        let own = class.as_ref() == Some(&key.1);
+                        match &call.recv {
+                            _ if own && constructing.is_some() => {
+                                frame.built.push((key.2.clone(), vec![t]));
+                            }
+                            Some(Expr::Ident(n)) if own && state.instances.contains(n) => {
+                                let slot = format!("{n}\0.{}", key.2);
+                                merge(state.vars.entry(slot).or_default(), vec![t]);
+                            }
+                            _ => self.write_field(frame, key.clone(), &vec![t]),
+                        }
                     }
                 }
                 for hit in summary.sinks {
@@ -1415,7 +1623,7 @@ impl<'a> Engine<'a> {
                         }
                         let mut t = step(t, loc.clone(), frame.func, StepKind::Call, note.clone());
                         t.trace.extend(hit.trace.iter().cloned());
-                        t.trace.truncate(MAX_TRACE);
+                        cap(&mut t.trace);
                         self.record(frame, hit.vuln, t);
                     }
                 }
@@ -1431,7 +1639,7 @@ impl<'a> Engine<'a> {
                                 let mut t =
                                     step(t, loc.clone(), frame.func, StepKind::Call, note.clone());
                                 t.trace.extend(r.trace.iter().cloned());
-                                t.trace.truncate(MAX_TRACE);
+                                cap(&mut t.trace);
                                 t.cleared |= r.cleared;
                                 merge(&mut out, vec![t]);
                             }
@@ -1459,21 +1667,7 @@ impl<'a> Engine<'a> {
         let lang = self.modules[frame.module].lang;
         let mut hits: Vec<(Vuln, Val)> = Vec::new();
         for sink in self.sinks.iter().filter(|s| s.lang == lang) {
-            let matched = match &sink.matcher {
-                Matcher::Func(f) => {
-                    path == *f || (path.ends_with(f) && path[..path.len() - f.len()].ends_with('.'))
-                }
-                Matcher::Builtin(name) => call.recv.is_none() && !call.is_new && path == *name,
-                Matcher::New(name) => call.is_new && call.name == *name,
-                Matcher::Callee(name) => names(path, &call.name, name),
-                Matcher::Method(name, types, hints) => {
-                    call.name == *name
-                        && call
-                            .recv
-                            .as_ref()
-                            .is_some_and(|r| self.receiver_matches(frame, state, r, types, hints))
-                }
-            };
+            let matched = self.matches(frame, state, sink, call, path);
             if !matched || !self.sink_applies(frame, state, sink.vuln, call, path) {
                 continue;
             }
@@ -1498,10 +1692,65 @@ impl<'a> Engine<'a> {
                 hits.push((sink.vuln, val));
             }
         }
+        if let Some(q) = self.query {
+            hits.clear();
+            let key = (frame.module, call.line, call.name.clone());
+            if let Some(wanted) = q.sinks.get(&key) {
+                // a known sink only counts the arguments it interprets
+                let mut val = Val::new();
+                let mut vuln = Vuln::Custom(catalog::MAX_CUSTOM as u16 - 1);
+                let mut known = None::<BTreeSet<usize>>;
+                for sink in self.sinks.iter().filter(|s| s.lang == lang) {
+                    if self.matches(frame, state, sink, call, path)
+                        && self.sink_applies(frame, state, sink.vuln, call, path)
+                    {
+                        vuln = sink.vuln;
+                        let read = known.get_or_insert_with(BTreeSet::new);
+                        match sink.args {
+                            Args::At(i) => read.extend([i]),
+                            Args::From(i) => read.extend(i..args.len()),
+                        }
+                    }
+                }
+                for (i, a) in args.iter().enumerate() {
+                    if (wanted.is_empty() || wanted.contains(&i))
+                        && known.as_ref().is_none_or(|k| k.contains(&i))
+                    {
+                        merge(&mut val, a.clone());
+                    }
+                }
+                hits.push((vuln, val));
+            }
+        }
         for (vuln, val) in hits {
             self.report(frame, vuln, &val, &format!("{path}()"));
         }
         io_sink
+    }
+
+    fn matches(
+        &self,
+        frame: &Frame<'a>,
+        state: &State,
+        sink: &Sink,
+        call: &Call,
+        path: &str,
+    ) -> bool {
+        match &sink.matcher {
+            Matcher::Func(f) => {
+                path == *f || (path.ends_with(f) && path[..path.len() - f.len()].ends_with('.'))
+            }
+            Matcher::Builtin(name) => call.recv.is_none() && !call.is_new && path == *name,
+            Matcher::New(name) => call.is_new && call.name == *name,
+            Matcher::Callee(name) => names(path, &call.name, name),
+            Matcher::Method(name, types, hints) => {
+                call.name == *name
+                    && call
+                        .recv
+                        .as_ref()
+                        .is_some_and(|r| self.receiver_matches(frame, state, r, types, hints))
+            }
+        }
     }
 
     fn receiver_matches(
@@ -1560,6 +1809,12 @@ impl<'a> Engine<'a> {
             }
             (Lang::Python, Vuln::Deserialization) if path == "yaml.load" => !call.args.iter().any(
                 |a| matches!(a, Expr::Kw(_, v) if self.path_of(frame.module, v).contains("SafeLoader")),
+            ),
+            (Lang::Java, Vuln::Deserialization) if call.name == "load" => !matches!(
+                &call.recv,
+                Some(Expr::Call(yaml)) if yaml.args.iter().any(
+                    |a| matches!(a, Expr::Call(c) if c.name == "SafeConstructor"),
+                )
             ),
             // an object literal is serialised as JSON, not rendered as HTML
             (Lang::JavaScript, Vuln::Xss) => match call.args.first() {
