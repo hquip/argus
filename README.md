@@ -214,6 +214,8 @@ cpg.literal.regex("(?i)select .* from")
 
 接口：`GET` 或 `POST /api/scans/{id}/findings/{fp}/symbolic`。扫描时会标注不可达的污点发现；默认保留它们，`argus scan --prune-infeasible`（服务端用 `ARGUS_PRUNE_INFEASIBLE=1`）仅丢弃汇聚点本身被证明不可达的发现。
 
+默认不列出测试代码和仓库内复制的第三方前端库中的问题（厂商格式的密钥和依赖漏洞除外），扫描告警会给出隐藏条数；`argus scan --all-code`（服务端用 `ARGUS_ALL_CODE=1`）全部列出。
+
 这是启发式静态分析，不是完备证明：忽略整数溢出，经别名或指针的写入可能被漏掉，Rust `match` 与 Kotlin `when` 分支条件未提取，不支持正则约束。
 
 ## 动态验证 / IAST

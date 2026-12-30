@@ -459,6 +459,14 @@ fn stem_of(path: &str) -> &str {
 }
 
 impl<'a> Engine<'a> {
+    /// A Java number or flag, which cannot carry an injection. Explicit CPG
+    /// queries still follow it.
+    fn scalar(&self, module: usize, ty: Option<&str>) -> bool {
+        self.query.is_none()
+            && self.modules[module].lang == Lang::Java
+            && ty.is_some_and(catalog::is_scalar)
+    }
+
     fn run(&mut self, id: FuncId, func: &'a Func) -> Summary {
         let module = id.0;
         let mut frame = Frame {
@@ -486,6 +494,10 @@ impl<'a> Engine<'a> {
                 Some(_) => None,
                 None => p.source.clone(),
             };
+            // a number or flag cannot carry an injection
+            if self.scalar(module, p.ty.as_deref()) {
+                continue;
+            }
             let taint = match &bound {
                 Some(desc) => Taint {
                     origin: Origin::Source(module, p.line),
@@ -550,7 +562,9 @@ impl<'a> Engine<'a> {
                 for v in values {
                     self.escape(frame, state, v);
                     let val = self.eval(frame, state, v);
-                    merge(&mut frame.summary.ret, val);
+                    if !self.scalar(frame.module, frame.func.ret_type.as_deref()) {
+                        merge(&mut frame.summary.ret, val);
+                    }
                 }
             }
             Stmt::Assign {
@@ -589,6 +603,9 @@ impl<'a> Engine<'a> {
                         }
                         all
                     };
+                    if self.scalar(frame.module, decl_type.as_deref()) {
+                        val.clear();
+                    }
                     let loc = Loc {
                         module: frame.module,
                         line: *line,
@@ -874,7 +891,20 @@ impl<'a> Engine<'a> {
                 .collect()
         };
         if call.is_new {
-            return filter(&|id| func(id).class.as_deref() == Some(call.name.as_str()));
+            // several classes may share a simple name: the one declared here, or in
+            // the file named after it, shadows nested classes elsewhere
+            let is_class = |id: FuncId| func(id).class.as_deref() == Some(call.name.as_str());
+            let local = filter(&|id| is_class(id) && id.0 == frame.module);
+            if !local.is_empty() {
+                return local;
+            }
+            let named =
+                filter(&|id| is_class(id) && stem_of(&self.modules[id.0].path) == call.name);
+            return if named.is_empty() {
+                filter(&is_class)
+            } else {
+                named
+            };
         }
         let own_class = frame.func.class.as_deref();
         let in_imported = |id: FuncId, target: &str| {

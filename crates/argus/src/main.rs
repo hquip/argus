@@ -66,6 +66,9 @@ enum Command {
         /// 丢弃符号执行证明汇聚点不可达的污点发现
         #[arg(long)]
         prune_infeasible: bool,
+        /// 同时报告测试代码与第三方前端库中的问题
+        #[arg(long)]
+        all_code: bool,
         /// 离线 OSV 漏洞库；设置后依赖比对不访问网络
         #[arg(long, env = "ARGUS_OSV_DB")]
         osv_db: Option<PathBuf>,
@@ -402,6 +405,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
             output,
             offline,
             prune_infeasible,
+            all_code,
             osv_db,
             fail_on,
             sbom_cdx,
@@ -427,6 +431,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     changes,
                     diff_only,
                     prune_infeasible,
+                    all_code,
                     ..Default::default()
                 },
             )?;

@@ -213,7 +213,7 @@ pub struct Program {
 /// Function -> the call that first led to it from an entry point.
 type Reached = HashMap<FuncId, Option<(FuncId, usize)>>;
 
-fn is_test(path: &str) -> bool {
+pub(crate) fn is_test(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     path.split('/')
         .any(|p| matches!(p, "test" | "tests" | "__tests__" | "testdata"))

@@ -11,6 +11,7 @@ mod ir;
 pub mod jvm;
 mod lower;
 pub mod nav;
+mod noise;
 pub mod osvdb;
 mod patterns;
 mod reach;
@@ -170,6 +171,8 @@ pub struct Options {
     pub snapshot: bool,
     /// Drop taint findings whose sink symbolic analysis proves unreachable.
     pub prune_infeasible: bool,
+    /// Also report findings in test code and copied front-end libraries.
+    pub all_code: bool,
 }
 
 /// The files a scan of `root` would read.
@@ -552,6 +555,16 @@ pub fn scan(root: &Path, options: Options) -> std::io::Result<ScanResult> {
             "secret/hardcoded-credential" | "secret/config-credential"
         ) || !config_credentials.contains(&(f.file.clone(), f.line))
     });
+
+    noise::drop_non_html_writes(&files, &mut findings);
+    if !options.all_code {
+        let (tests, libraries) = noise::out_of_scope(&files, &mut findings);
+        if tests + libraries > 0 {
+            result.warnings.push(format!(
+                "未列出测试代码中的 {tests} 条、第三方前端库中的 {libraries} 条问题"
+            ));
+        }
+    }
 
     symbolic::annotate(&files, &mut findings, options.prune_infeasible);
 

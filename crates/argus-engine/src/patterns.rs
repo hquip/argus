@@ -2,6 +2,7 @@
 
 use crate::ir::Lang;
 use crate::rules::{RuleKind, RuleSpec, DOCKERFILE, FILE_GROUPS};
+use crate::secrets::MINIFIED_LINE;
 use crate::{lower, semgrep, Category, Finding};
 use regex::{Regex, RegexBuilder};
 use std::sync::OnceLock;
@@ -44,6 +45,13 @@ pub fn is_comment(path: &str, line: &str) -> bool {
     // a block comment continuation, not a pointer dereference
     let star = t == "*" || t.starts_with("* ") || t.starts_with("*/");
     star || (hash && t.starts_with('#')) || ["//", "/*", "<!--"].iter().any(|p| t.starts_with(p))
+}
+
+/// A deep copy reads back bytes this code has just serialised.
+fn round_trip(previous: &[&str]) -> bool {
+    previous
+        .iter()
+        .any(|l| l.contains("new ByteArrayInputStream(") && l.contains(".toByteArray()"))
 }
 
 fn finding(rule: &RuleSpec, path: &str, line: usize, text: &str) -> Finding {
@@ -113,12 +121,23 @@ pub fn scan(files: &[(String, String)], custom: &[RuleSpec]) -> Vec<Finding> {
         if rules.is_empty() {
             continue;
         }
+        let script = path.ends_with(".js") || path.ends_with(".css");
+        let mut recent = [""; 3];
+        // an instance that only writes YAML parses nothing
+        let dumps_only = text.contains(".dump") && !text.contains(".load");
         for (i, line) in text.lines().enumerate() {
-            if is_comment(path, line) {
+            // a minified bundle is build output, not source
+            if is_comment(path, line) || (script && line.len() > MINIFIED_LINE) {
                 continue;
             }
+            let previous = recent;
+            recent = [previous[1], previous[2], line];
             for (rule, re, [not, ..]) in &rules {
-                if re.is_match(line) && !not.as_ref().is_some_and(|n| n.is_match(line)) {
+                if re.is_match(line)
+                    && !not.as_ref().is_some_and(|n| n.is_match(line))
+                    && !(rule.id == "pattern/java-native-deserialize" && round_trip(&previous))
+                    && !(rule.id == "pattern/snakeyaml-constructor" && dumps_only)
+                {
                     out.push(finding(rule, path, i + 1, line));
                 }
             }

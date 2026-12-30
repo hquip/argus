@@ -83,6 +83,7 @@ pub fn run(
         changes: incremental.changes,
         diff_only: incremental.diff_only,
         snapshot: true,
+        all_code: std::env::var("ARGUS_ALL_CODE").is_ok_and(|v| v == "1"),
         prune_infeasible: std::env::var("ARGUS_PRUNE_INFEASIBLE")
             .is_ok_and(|v| v == "1" || v == "true"),
     };

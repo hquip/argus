@@ -5,7 +5,7 @@
   cwe: CWE-328
   owasp: 'A02:2021'
   languages: [go, java, python, javascript, php, c, cpp, csharp, rust, kotlin]
-  pattern: '\b(md5|sha1)\.(New|Sum)\b|MessageDigest\.getInstance\(\s*"(MD5|SHA-?1)"|hashlib\.(md5|sha1)\(|createHash\(\s*[''"](md5|sha1)[''"]|\bmd5\(|\bsha1\(|\b(MD5|SHA1)(_Init)?\s*\(|\b(MD5|SHA1)\.(Create|HashData)\b|\b(Md5|Sha1)::(new|digest)'
+  pattern: '\b(md5|sha1)\.(New|Sum)\b|MessageDigest\.getInstance\(\s*"(MD5|SHA-?1)"|hashlib\.(md5|sha1)\(|createHash\(\s*[''"](md5|sha1)[''"]|\b(md5|sha1)\(\s*\$|\bDigestUtils\.(md5|sha1)\w*\(|(?i:passw|passwd|pwd|secret|token|salt|sign).*\b(md5|sha1)\(|\b(md5|sha1)\([^)]*(?i:passw|passwd|pwd|secret|token|salt)|\b(MD5|SHA1)(_Init)?\s*\(|\b(MD5|SHA1)\.(Create|HashData)\b|\b(Md5|Sha1)::(new|digest)'
   pattern-not: '\.(md5|sha1)\(\s*(md5|sha1)?\s*\)|\b(public|private|protected)\s[^=(]*\b(md5|sha1)\('
   remediation: '安全用途请使用 SHA-256 及以上；口令存储使用 bcrypt/argon2。'
 
@@ -147,6 +147,7 @@
   owasp: 'A02:2021'
   languages: [java, kotlin]
   pattern: '\bnew\s+(java\.util\.)?Random\s*\(|\bMath\.random\s*\('
+  if-file: '(?i)token|passw|secret|session|cookie|salt|nonce|otp\b|captcha|crypt|verif'
   remediation: '安全用途请使用 SecureRandom。'
 
 - id: pattern/insecure-cookie
@@ -855,8 +856,8 @@
   cwe: CWE-79
   owasp: 'A03:2021'
   languages: [javascript, html]
-  pattern: '\.(innerHTML|outerHTML)\s*\+?=\s*[^"\'';\s]|document\.write\s*\(\s*[^"\'')]|v-html\s*='
-  pattern-not: '=\s*[\w.$]+\s*\?\s*(''[^'']*''|"[^"]*")\s*:\s*(''[^'']*''|"[^"]*")\s*;?\s*$|=\s*([\w$]+\.)?[A-Z][A-Z0-9_]+\s*;\s*$'
+  pattern: '\.(innerHTML|outerHTML)\s*\+?=\s*[^"\'';=\s]|document\.write\s*\(\s*[^"\'')]|v-html\s*='
+  pattern-not: '=\s*[\w.$]+\s*\?\s*(''[^'']*''|"[^"]*")\s*:\s*(''[^'']*''|"[^"]*")\s*;?\s*$|=\s*([\w$]+\.)?[A-Z][A-Z0-9_]+\s*;\s*$|(innerHTML|outerHTML)\s*=\s*(escape\w*|htmlEscape|sanitize\w*|DOMPurify\.sanitize)\([^()]*(\([^()]*\))?[^()]*\)\s*;?\s*$'
   remediation: '使用 textContent 或先净化。'
 
 - id: pattern/jsp-unescaped-el

@@ -919,7 +919,10 @@ pub fn sanitizer(lang: Lang, path: &str) -> u64 {
             &[],
         ),
     };
-    if matches(full) {
+    if lang == Lang::Java && path.ends_with("URLEncoder.encode") {
+        // the result cannot introduce a scheme or host
+        Redirect.bit()
+    } else if matches(full) {
         all
     } else if matches(xss) {
         Xss.bit()
@@ -968,6 +971,25 @@ pub fn is_request_type(lang: Lang, ty: &str) -> bool {
     list.iter().any(|t| ty.trim_start_matches('*') == *t)
 }
 
+/// Declared types whose values cannot hold attacker-chosen text.
+pub fn is_scalar(ty: &str) -> bool {
+    matches!(
+        ty,
+        "int"
+            | "long"
+            | "short"
+            | "boolean"
+            | "float"
+            | "double"
+            | "Integer"
+            | "Long"
+            | "Short"
+            | "Boolean"
+            | "Float"
+            | "Double"
+    )
+}
+
 /// Request members that are set by the server rather than the client.
 pub fn is_safe_request_member(name: &str) -> bool {
     matches!(
@@ -982,6 +1004,9 @@ pub fn is_safe_request_member(name: &str) -> bool {
             | "getResponseHeaders"
             | "getLocalAddress"
             | "getContextPath"
+            | "getScheme"
+            | "getServerName"
+            | "getServerPort"
             | "getSession"
             | "getAttribute"
             | "setAttribute"

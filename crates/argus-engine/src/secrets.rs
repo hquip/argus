@@ -15,7 +15,7 @@ struct Rule {
     min_entropy: f64,
 }
 
-const MINIFIED_LINE: usize = 1000;
+pub(crate) const MINIFIED_LINE: usize = 1000;
 
 const RULES: &[Rule] = &[
     Rule {
@@ -143,6 +143,9 @@ fn placeholder(v: &str) -> bool {
     .iter()
     .any(|p| l.contains(p))
         || l.chars().collect::<BTreeSet<_>>().len() < 4
+        // `'br,input,link,meta'`
+        || (l.matches(',').count() >= 3
+            && l.split(',').all(|w| w.len() <= 12 && w.chars().all(|c| c.is_ascii_alphanumeric() || "!?/".contains(c))))
 }
 
 /// The names of keys, headers and properties held in constants.
@@ -177,18 +180,28 @@ fn names_a_key(name: &str, value: &str) -> bool {
             .iter()
             .any(|a| name.starts_with(a));
     let property = value.matches('.').count() >= 2;
+    // `DOCKER_SECRET_KEY = "env_spas_secretKey"`
+    let camel = value
+        .as_bytes()
+        .windows(2)
+        .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase());
+    let lower = normal(value);
+    let identifier = camel
+        && value.contains(['_', '.'])
+        && ["password", "secretkey", "accesskey", "apikey", "token"]
+            .iter()
+            .any(|k| lower.ends_with(k));
     // `TOKEN_RESPONSE_ACCESS_TOKEN = "access_token"`
     let repeated = value.contains(['_', '-']) && normal(name).contains(&normal(value));
-    affixed || property || repeated || normal(name) == normal(value)
+    affixed || property || identifier || repeated || normal(name) == normal(value)
 }
 
 /// Editor grammars name their token classes: `token: 'string.quote'`.
 fn token_class(name: &str, value: &str) -> bool {
     name == "token"
-        && value.contains('.')
         && value
             .chars()
-            .all(|c| c.is_ascii_lowercase() || ".-".contains(c))
+            .all(|c| c.is_ascii_alphabetic() || ".-".contains(c))
 }
 
 fn mask(secret: &str) -> String {
