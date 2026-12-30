@@ -137,6 +137,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     nats_url: nats_url.filter(|u| !u.is_empty()),
                     nats_prefix,
                     s3: argus_server::objects::S3Config::from_env(),
+                    master_key: std::env::var("ARGUS_MASTER_KEY").ok(),
                 },
             };
             tokio::runtime::Runtime::new()?.block_on(argus_server::serve(config))?;

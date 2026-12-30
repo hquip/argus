@@ -37,6 +37,67 @@ export interface Finding {
   diff?: "new" | "existing";
   status: Status;
   note: string;
+  waiver?: { id: string; status: WaiverState; scope: WaiverScope; expires_at: number } | null;
+}
+
+export type WaiverScope = "finding" | "rule" | "project";
+export type WaiverState = "pending" | "approved" | "rejected" | "expired";
+
+export interface Waiver {
+  id: string;
+  project: string;
+  scan: string;
+  rule_id: string;
+  title: string;
+  scope: WaiverScope;
+  reason: string;
+  expires_at: number;
+  status: WaiverState;
+  requested_by: string;
+  requested_at: number;
+  decided_by: string | null;
+  comment: string;
+}
+
+export interface Tenants {
+  tenants: { id: string; name: string; disabled: boolean }[];
+  current: string;
+  manage: boolean;
+}
+
+export interface SsoMapping {
+  value: string;
+  role: Role;
+}
+
+export interface SsoSettings {
+  public_url: string;
+  default_role: Role | null;
+  oidc: { enabled: boolean; issuer: string; client_id: string; client_secret?: string; client_secret_set: boolean; scopes: string; role_claim: string; mapping: SsoMapping[] };
+  saml: { enabled: boolean; idp_entity_id: string; idp_sso_url: string; idp_certificate: string; role_attribute: string; mapping: SsoMapping[] };
+  ldap: { enabled: boolean; url: string; start_tls: boolean; bind_dn: string; bind_password?: string; bind_password_set: boolean; base_dn: string; user_filter: string; group_attribute: string; mapping: SsoMapping[] };
+  endpoints?: { oidc_redirect_uri: string; saml_acs: string; saml_metadata: string; login_page: string };
+}
+
+export type SsoUpdate = Omit<SsoSettings, "endpoints" | "oidc" | "ldap"> & {
+  oidc: Omit<SsoSettings["oidc"], "client_secret_set">;
+  ldap: Omit<SsoSettings["ldap"], "bind_password_set">;
+};
+
+export type Standard = "owasp" | "mlps2";
+export type ControlVerdict = "pass" | "warning" | "fail" | "manual";
+
+export interface Assessment {
+  title: string;
+  summary: Record<ControlVerdict | "unmapped", number>;
+  controls: {
+    id: string;
+    name: string;
+    status: ControlVerdict;
+    fail: number;
+    warning: number;
+    findings: { fingerprint: string; title: string; severity: Severity; location: string; waived: boolean }[];
+  }[];
 }
 
 export type Reachability = "reachable" | "unreachable" | "unknown";
@@ -66,13 +127,17 @@ export const ROLE_LABEL: Record<Role, string> = { admin: "管理员", reviewer: 
 
 export interface Me {
   auth: boolean;
-  user: { username: string; role: Role } | null;
+  user: { username: string; role: Role; platform?: boolean; display?: string | null } | null;
 }
 
 export interface User {
   username: string;
   role: Role;
   created_at: number;
+  tenants: string[];
+  source: string | null;
+  display: string | null;
+  platform: boolean;
 }
 
 export interface AuditEntry {
@@ -100,6 +165,8 @@ export interface WebhookTarget {
 export interface Webhooks {
   outbound: WebhookTarget[];
   secret_set: boolean;
+  /** Path that Git platforms post to for this tenant. */
+  inbound?: string;
 }
 
 export interface Project {
@@ -140,7 +207,7 @@ export interface Scan {
   commit?: string | null;
   worker?: string | null;
   stage?: string | null;
-  gate?: { passed: boolean; reasons: string[] } | null;
+  gate?: { passed: boolean; reasons: string[]; waived?: number } | null;
   diff?: {
     baseline: string;
     new: string[];
@@ -236,6 +303,23 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export const api = {
   meta: () => request<Meta>("/api/meta"),
+  tenants: () => request<Tenants>("/api/tenants"),
+  createTenant: (body: { id: string; name: string }) => request<void>("/api/tenants", { method: "POST", body: JSON.stringify(body) }),
+  updateTenant: (id: string, body: { name?: string; disabled?: boolean }) =>
+    request<void>(`/api/tenants/${id}`, { method: "PUT", body: JSON.stringify(body) }),
+  switchTenant: (id: string) => request<void>("/api/auth/tenant", { method: "PUT", body: JSON.stringify({ id }) }),
+  sso: () => request<SsoSettings>("/api/settings/sso"),
+  saveSso: (body: SsoUpdate) => request<SsoSettings>("/api/settings/sso", { method: "PUT", body: JSON.stringify(body) }),
+  ssoProviders: (tenant: string) =>
+    request<{ oidc: boolean; saml: boolean; ldap: boolean }>(`/api/auth/sso/providers?tenant=${encodeURIComponent(tenant)}`),
+  ldapLogin: (username: string, password: string, tenant: string) =>
+    request<void>("/api/auth/sso/ldap/login", { method: "POST", body: JSON.stringify({ username, password, tenant }) }),
+  waivers: () => request<{ waivers: Waiver[] }>("/api/waivers"),
+  requestWaiver: (scan: string, body: { fingerprint: string; scope: WaiverScope; reason: string; expires_at: string }) =>
+    request<Waiver>(`/api/scans/${scan}/waivers`, { method: "POST", body: JSON.stringify(body) }),
+  decideWaiver: (id: string, approve: boolean, comment: string) =>
+    request<Waiver>(`/api/waivers/${id}/decision`, { method: "POST", body: JSON.stringify({ approve, comment }) }),
+  compliance: (scan: string, standard: Standard) => request<Assessment>(`/api/scans/${scan}/compliance?standard=${standard}`),
   me: () => request<Me>("/api/auth/me"),
   login: (username: string, password: string) =>
     request<void>("/api/auth/login", { method: "POST", body: JSON.stringify({ username, password }) }),
@@ -243,9 +327,9 @@ export const api = {
   changePassword: (current: string, password: string) =>
     request<void>("/api/auth/password", { method: "PUT", body: JSON.stringify({ current, password }) }),
   users: () => request<{ users: User[] }>("/api/users"),
-  createUser: (body: { username: string; password: string; role: Role }) =>
+  createUser: (body: { username: string; password: string; role: Role; tenants?: string[] }) =>
     request<void>("/api/users", { method: "POST", body: JSON.stringify(body) }),
-  updateUser: (name: string, body: { role?: Role; password?: string }) =>
+  updateUser: (name: string, body: { role?: Role; password?: string; tenants?: string[] }) =>
     request<void>(`/api/users/${name}`, { method: "PUT", body: JSON.stringify(body) }),
   removeUser: (name: string) => request<void>(`/api/users/${name}`, { method: "DELETE" }),
   audit: () => request<{ entries: AuditEntry[]; total: number; intact: boolean }>("/api/audit"),
@@ -305,6 +389,11 @@ export const CATEGORY_LABEL: Record<Category, string> = { taint: "污点分析",
 export const STATUSES: Status[] = ["open", "confirmed", "false_positive", "fixed"];
 export const STATUS_LABEL: Record<Status, string> = { open: "待确认", confirmed: "确认", false_positive: "误报", fixed: "已修复" };
 export const STATE_LABEL: Record<ScanState, string> = { queued: "排队中", running: "扫描中", done: "完成", failed: "失败" };
+
+export const SCOPE_LABEL: Record<WaiverScope, string> = { finding: "仅此问题", rule: "项目内同一规则", project: "整个项目" };
+export const WAIVER_LABEL: Record<WaiverState, string> = { pending: "待审批", approved: "生效中", rejected: "已驳回", expired: "已过期" };
+export const VERDICT_LABEL: Record<ControlVerdict, string> = { pass: "通过", warning: "警告", fail: "不通过", manual: "需人工评估" };
+export const formatDate = (seconds: number) => new Date(seconds * 1000).toISOString().slice(0, 10);
 
 export const formatTime = (seconds: number) =>
   new Date(seconds * 1000).toLocaleString("zh-CN", { hour12: false, month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });

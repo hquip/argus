@@ -1,14 +1,20 @@
 //! Where records live: a private directory by default, PostgreSQL when configured.
 
+use crate::pgtls::{self, SslMode};
 use crate::store::now;
+use postgres::config::SslMode as Negotiate;
 use postgres::{Client, NoTls};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+/// Holds what existed before there were tenants, and everything in single-tenant use.
+pub const DEFAULT_TENANT: &str = "default";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -23,6 +29,16 @@ pub enum Kind {
     AiOpinions,
     /// Webhook and quality gate settings.
     Webhooks,
+    Waivers,
+    Sso,
+    /// Shared by all tenants, like users and sessions.
+    Tenants,
+}
+
+impl Kind {
+    fn global(self) -> bool {
+        matches!(self, Kind::Users | Kind::Sessions | Kind::Tenants)
+    }
 }
 
 impl Kind {
@@ -38,6 +54,9 @@ impl Kind {
             Kind::AiSettings => "ai_settings",
             Kind::AiOpinions => "ai_opinions",
             Kind::Webhooks => "webhooks",
+            Kind::Waivers => "waivers",
+            Kind::Sso => "sso",
+            Kind::Tenants => "tenants",
         }
     }
 
@@ -97,10 +116,16 @@ enum Backend {
     Postgres(Mutex<Sender<Job>>),
 }
 
-pub struct Db {
+struct Core {
     backend: Backend,
-    /// Sequence number and hash of the newest audit entry.
-    head: Mutex<(u64, String)>,
+    /// Sequence number and hash of the newest audit entry of each tenant.
+    heads: Mutex<HashMap<String, (u64, String)>>,
+}
+
+/// The records of one tenant; users, sessions and tenants are the same from every handle.
+pub struct Db {
+    core: Arc<Core>,
+    tenant: String,
 }
 
 const MIGRATIONS: &[&str] = &[
@@ -121,6 +146,21 @@ const MIGRATIONS: &[&str] = &[
        FOR EACH ROW EXECUTE FUNCTION argus_audit_immutable();
      CREATE TRIGGER audit_logs_truncate BEFORE TRUNCATE ON audit_logs
        FOR EACH STATEMENT EXECUTE FUNCTION argus_audit_immutable();",
+    "CREATE TABLE waivers (id TEXT PRIMARY KEY, body JSONB NOT NULL);
+     CREATE TABLE sso (id TEXT PRIMARY KEY, body JSONB NOT NULL);
+     CREATE TABLE tenants (id TEXT PRIMARY KEY, body JSONB NOT NULL);
+     DO $$ DECLARE t TEXT; BEGIN
+       FOREACH t IN ARRAY ARRAY['users','sessions','projects','scans','findings','triage',
+         'rules','ai_settings','ai_opinions','webhooks','waivers','sso','tenants'] LOOP
+         EXECUTE format('ALTER TABLE %I ADD COLUMN tenant_id TEXT NOT NULL DEFAULT %L',
+           t, 'default');
+         EXECUTE format('ALTER TABLE %I DROP CONSTRAINT %I', t, t || '_pkey');
+         EXECUTE format('ALTER TABLE %I ADD PRIMARY KEY (tenant_id, id)', t);
+       END LOOP;
+     END $$;
+     ALTER TABLE audit_logs ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default';
+     ALTER TABLE audit_logs DROP CONSTRAINT audit_logs_pkey;
+     ALTER TABLE audit_logs ADD PRIMARY KEY (tenant_id, seq);",
 ];
 
 fn failed(e: postgres::Error) -> io::Error {
@@ -156,11 +196,30 @@ fn migrate(client: &mut Client) -> Result<(), postgres::Error> {
 fn connect(url: &str) -> io::Result<Sender<Job>> {
     let (jobs, queue) = channel::<Job>();
     let (ready, started) = channel();
-    let url = url.to_string();
+    let target = pgtls::parse(url, std::env::var_os("PGSSLROOTCERT").map(PathBuf::from))?;
+    let mut config: postgres::Config = target.url.parse().map_err(failed)?;
+    let tls = match target.mode {
+        SslMode::Disable => {
+            config.ssl_mode(Negotiate::Disable);
+            None
+        }
+        mode => {
+            config.ssl_mode(if mode == SslMode::Prefer {
+                Negotiate::Prefer
+            } else {
+                Negotiate::Require
+            });
+            Some(pgtls::connector(&target)?)
+        }
+    };
+    let open = move || match &tls {
+        Some(tls) => config.connect(tls.clone()),
+        None => config.connect(NoTls),
+    };
     std::thread::Builder::new()
         .name("argus-postgres".into())
         .spawn(move || {
-            let mut client = match Client::connect(&url, NoTls).and_then(|mut c| {
+            let mut client = match open().and_then(|mut c| {
                 migrate(&mut c)?;
                 Ok(c)
             }) {
@@ -175,7 +234,7 @@ fn connect(url: &str) -> io::Result<Sender<Job>> {
             };
             for job in queue {
                 if client.is_closed() {
-                    if let Ok(fresh) = Client::connect(&url, NoTls) {
+                    if let Ok(fresh) = open() {
                         client = fresh;
                     }
                 }
@@ -199,9 +258,13 @@ fn file_path(dir: &Path, kind: Kind, id: &str) -> io::Result<PathBuf> {
         Kind::Users | Kind::Sessions | Kind::Projects => {
             dir.join(format!("{}/{id}.json", kind.table()))
         }
-        Kind::Triage | Kind::Rules | Kind::AiSettings | Kind::Webhooks => {
-            dir.join(format!("{id}.json"))
-        }
+        Kind::Triage
+        | Kind::Rules
+        | Kind::AiSettings
+        | Kind::Webhooks
+        | Kind::Waivers
+        | Kind::Sso => dir.join(format!("{id}.json")),
+        Kind::Tenants => dir.join(format!("tenants/{id}/tenant.json")),
     })
 }
 
@@ -218,30 +281,79 @@ fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
+/// Whether `id` can name a tenant: it becomes part of paths and object keys.
+pub fn valid_tenant(id: &str) -> bool {
+    (2..=32).contains(&id.len())
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn private_dirs(dir: &Path) -> io::Result<()> {
+    for sub in ["scans", "users", "sessions", "projects", "tenants"] {
+        std::fs::create_dir_all(dir.join(sub))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 impl Db {
     pub fn open(dir: &Path, database_url: Option<&str>) -> io::Result<Db> {
         let backend = match database_url {
             Some(url) => Backend::Postgres(Mutex::new(connect(url)?)),
             None => {
-                for sub in ["scans", "users", "sessions", "projects"] {
-                    std::fs::create_dir_all(dir.join(sub))?;
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-                }
+                private_dirs(dir)?;
                 Backend::File(dir.to_path_buf())
             }
         };
+        Ok(Db {
+            core: Arc::new(Core {
+                backend,
+                heads: Mutex::new(HashMap::new()),
+            }),
+            tenant: DEFAULT_TENANT.into(),
+        })
+    }
+
+    pub fn scoped(&self, tenant: &str) -> io::Result<Db> {
+        if !valid_tenant(tenant) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "无效的租户 id"));
+        }
         let db = Db {
-            backend,
-            head: Mutex::new((0, String::new())),
+            core: self.core.clone(),
+            tenant: tenant.into(),
         };
-        if let Some(last) = db.audit()?.pop() {
-            *db.head.lock().unwrap_or_else(|e| e.into_inner()) = (last.seq, last.hash);
+        if let Backend::File(dir) = &db.core.backend {
+            private_dirs(&db.dir(dir, Kind::Scans))?;
         }
         Ok(db)
+    }
+
+    /// The default tenant keeps the layout from before there were tenants.
+    fn dir(&self, root: &Path, kind: Kind) -> PathBuf {
+        if kind.global() || self.tenant == DEFAULT_TENANT {
+            root.to_path_buf()
+        } else {
+            root.join("tenants").join(&self.tenant)
+        }
+    }
+
+    fn path(&self, root: &Path, kind: Kind, id: &str) -> io::Result<PathBuf> {
+        file_path(&self.dir(root, kind), kind, id)
+    }
+
+    /// The `tenant_id` of the rows this handle may touch.
+    fn owner(&self, kind: Kind) -> String {
+        if kind.global() {
+            DEFAULT_TENANT.into()
+        } else {
+            self.tenant.clone()
+        }
     }
 
     /// Runs `work` on the database thread and waits for it.
@@ -261,18 +373,21 @@ impl Db {
     }
 
     pub fn get(&self, kind: Kind, id: &str) -> io::Result<Option<Vec<u8>>> {
-        match &self.backend {
-            Backend::File(dir) => match std::fs::read(file_path(dir, kind, id)?) {
+        match &self.core.backend {
+            Backend::File(dir) => match std::fs::read(self.path(dir, kind, id)?) {
                 Ok(bytes) => Ok(Some(bytes)),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(e),
             },
             Backend::Postgres(jobs) => {
-                let id = id.to_string();
+                let (tenant, id) = (self.owner(kind), id.to_string());
                 Self::query(jobs, move |c| {
                     let column = if kind.binary() { "body" } else { "body::text" };
-                    let sql = format!("SELECT {column} FROM {} WHERE id = $1", kind.table());
-                    Ok(c.query_opt(&sql, &[&id])?.map(|row| {
+                    let sql = format!(
+                        "SELECT {column} FROM {} WHERE tenant_id = $1 AND id = $2",
+                        kind.table()
+                    );
+                    Ok(c.query_opt(&sql, &[&tenant, &id])?.map(|row| {
                         if kind.binary() {
                             row.get::<_, Vec<u8>>(0)
                         } else {
@@ -298,26 +413,32 @@ impl Db {
 
     pub fn save<T: Serialize>(&self, kind: Kind, id: &str, value: &T) -> io::Result<()> {
         let bytes = serde_json::to_vec(value)?;
-        match &self.backend {
-            Backend::File(dir) => write_file(&file_path(dir, kind, id)?, &bytes),
+        match &self.core.backend {
+            Backend::File(dir) => {
+                let path = self.path(dir, kind, id)?;
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                write_file(&path, &bytes)
+            }
             Backend::Postgres(jobs) => {
-                let id = id.to_string();
+                let (tenant, id) = (self.owner(kind), id.to_string());
                 Self::query(jobs, move |c| {
                     let value = if kind.binary() {
-                        "$2"
+                        "$3"
                     } else {
-                        "$2::text::jsonb"
+                        "$3::text::jsonb"
                     };
                     let sql = format!(
-                        "INSERT INTO {} (id, body) VALUES ($1, {value}) \
-                         ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body",
+                        "INSERT INTO {} (tenant_id, id, body) VALUES ($1, $2, {value}) \
+                         ON CONFLICT (tenant_id, id) DO UPDATE SET body = EXCLUDED.body",
                         kind.table()
                     );
                     if kind.binary() {
-                        c.execute(&sql, &[&id, &bytes])
+                        c.execute(&sql, &[&tenant, &id, &bytes])
                     } else {
                         let text = String::from_utf8_lossy(&bytes).into_owned();
-                        c.execute(&sql, &[&id, &text])
+                        c.execute(&sql, &[&tenant, &id, &text])
                     }
                 })
                 .map(|_| ())
@@ -327,9 +448,9 @@ impl Db {
 
     /// Overwrites a record only if it still exists, so that deletion wins over a late writer.
     pub fn replace<T: Serialize>(&self, kind: Kind, id: &str, value: &T) -> io::Result<bool> {
-        match &self.backend {
+        match &self.core.backend {
             Backend::File(dir) => {
-                let path = file_path(dir, kind, id)?;
+                let path = self.path(dir, kind, id)?;
                 if !path.exists() {
                     return Ok(false);
                 }
@@ -337,34 +458,37 @@ impl Db {
                 Ok(true)
             }
             Backend::Postgres(jobs) => {
-                let id = id.to_string();
+                let (tenant, id) = (self.owner(kind), id.to_string());
                 let text = serde_json::to_string(value)?;
                 Self::query(jobs, move |c| {
                     let sql = format!(
-                        "UPDATE {} SET body = $2::text::jsonb WHERE id = $1",
+                        "UPDATE {} SET body = $3::text::jsonb WHERE tenant_id = $1 AND id = $2",
                         kind.table()
                     );
-                    c.execute(&sql, &[&id, &text]).map(|n| n > 0)
+                    c.execute(&sql, &[&tenant, &id, &text]).map(|n| n > 0)
                 })
             }
         }
     }
 
     pub fn is_postgres(&self) -> bool {
-        matches!(self.backend, Backend::Postgres(_))
+        matches!(self.core.backend, Backend::Postgres(_))
     }
 
     pub fn delete(&self, kind: Kind, id: &str) -> io::Result<()> {
-        match &self.backend {
-            Backend::File(dir) => match std::fs::remove_file(file_path(dir, kind, id)?) {
+        match &self.core.backend {
+            Backend::File(dir) => match std::fs::remove_file(self.path(dir, kind, id)?) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
                 _ => Ok(()),
             },
             Backend::Postgres(jobs) => {
-                let id = id.to_string();
+                let (tenant, id) = (self.owner(kind), id.to_string());
                 Self::query(jobs, move |c| {
-                    let sql = format!("DELETE FROM {} WHERE id = $1", kind.table());
-                    c.execute(&sql, &[&id])
+                    let sql = format!(
+                        "DELETE FROM {} WHERE tenant_id = $1 AND id = $2",
+                        kind.table()
+                    );
+                    c.execute(&sql, &[&tenant, &id])
                 })
                 .map(|_| ())
             }
@@ -373,9 +497,20 @@ impl Db {
 
     /// Every record of a kind that keeps one per id; unreadable ones are skipped.
     pub fn list<T: serde::de::DeserializeOwned>(&self, kind: Kind) -> io::Result<Vec<T>> {
-        let raw: Vec<Vec<u8>> = match &self.backend {
+        let raw: Vec<Vec<u8>> = match &self.core.backend {
+            Backend::File(dir) if kind == Kind::Tenants => {
+                let mut out = Vec::new();
+                for entry in std::fs::read_dir(dir.join("tenants"))? {
+                    match std::fs::read(entry?.path().join("tenant.json")) {
+                        Ok(bytes) => out.push(bytes),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                out
+            }
             Backend::File(dir) => {
-                let sample = file_path(dir, kind, "x")?;
+                let sample = self.path(dir, kind, "x")?;
                 let suffix = sample
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -390,13 +525,17 @@ impl Db {
                 }
                 out
             }
-            Backend::Postgres(jobs) => Self::query(jobs, move |c| {
-                let sql = format!("SELECT body::text FROM {}", kind.table());
-                Ok(c.query(&sql, &[])?
-                    .iter()
-                    .map(|r| r.get::<_, String>(0).into_bytes())
-                    .collect())
-            })?,
+            Backend::Postgres(jobs) => {
+                let tenant = self.owner(kind);
+                Self::query(jobs, move |c| {
+                    let table = kind.table();
+                    let sql = format!("SELECT body::text FROM {table} WHERE tenant_id = $1");
+                    Ok(c.query(&sql, &[&tenant])?
+                        .iter()
+                        .map(|r| r.get::<_, String>(0).into_bytes())
+                        .collect())
+                })?
+            }
         };
         Ok(raw
             .iter()
@@ -411,7 +550,15 @@ impl Db {
         target: &str,
         detail: &str,
     ) -> io::Result<()> {
-        let mut head = self.head.lock().unwrap_or_else(|e| e.into_inner());
+        let mut heads = self.core.heads.lock().unwrap_or_else(|e| e.into_inner());
+        let head = match heads.get(&self.tenant) {
+            Some(head) => head.clone(),
+            None => self
+                .audit()?
+                .pop()
+                .map(|last| (last.seq, last.hash))
+                .unwrap_or_default(),
+        };
         let mut entry = AuditEntry {
             seq: head.0 + 1,
             at: now(),
@@ -424,44 +571,47 @@ impl Db {
         };
         entry.hash = entry.digest();
         let line = serde_json::to_string(&entry)?;
-        match &self.backend {
+        match &self.core.backend {
             Backend::File(dir) => {
                 let mut options = std::fs::OpenOptions::new();
                 options.create(true).append(true);
                 #[cfg(unix)]
                 std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-                writeln!(options.open(dir.join("audit.jsonl"))?, "{line}")?;
+                let path = self.dir(dir, Kind::Scans).join("audit.jsonl");
+                writeln!(options.open(path)?, "{line}")?;
             }
             Backend::Postgres(jobs) => {
-                let seq = entry.seq as i64;
+                let (tenant, seq) = (self.tenant.clone(), entry.seq as i64);
                 Self::query(jobs, move |c| {
                     c.execute(
-                        "INSERT INTO audit_logs (seq, body) VALUES ($1, $2::text::jsonb)",
-                        &[&seq, &line],
+                        "INSERT INTO audit_logs (tenant_id, seq, body) \
+                         VALUES ($1, $2, $3::text::jsonb)",
+                        &[&tenant, &seq, &line],
                     )
                 })?;
             }
         }
-        *head = (entry.seq, entry.hash);
+        heads.insert(self.tenant.clone(), (entry.seq, entry.hash));
         Ok(())
     }
 
     /// Oldest first.
     pub fn audit(&self) -> io::Result<Vec<AuditEntry>> {
-        let lines: Vec<String> = match &self.backend {
-            Backend::File(dir) => match std::fs::read_to_string(dir.join("audit.jsonl")) {
-                Ok(text) => text.lines().map(str::to_string).collect(),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => vec![],
-                Err(e) => return Err(e),
-            },
-            Backend::Postgres(jobs) => Self::query(jobs, |c| {
-                Ok(
-                    c.query("SELECT body::text FROM audit_logs ORDER BY seq", &[])?
-                        .iter()
-                        .map(|r| r.get(0))
-                        .collect(),
-                )
-            })?,
+        let lines: Vec<String> = match &self.core.backend {
+            Backend::File(dir) => {
+                match std::fs::read_to_string(self.dir(dir, Kind::Scans).join("audit.jsonl")) {
+                    Ok(text) => text.lines().map(str::to_string).collect(),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => vec![],
+                    Err(e) => return Err(e),
+                }
+            }
+            Backend::Postgres(jobs) => {
+                let tenant = self.tenant.clone();
+                Self::query(jobs, move |c| {
+                    let sql = "SELECT body::text FROM audit_logs WHERE tenant_id = $1 ORDER BY seq";
+                    Ok(c.query(sql, &[&tenant])?.iter().map(|r| r.get(0)).collect())
+                })?
+            }
         };
         lines
             .iter()

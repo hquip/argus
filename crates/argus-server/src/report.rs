@@ -55,7 +55,7 @@ pub struct Input<'a> {
 }
 
 /// Everything taken from the scanned project goes through here.
-fn esc(text: &str) -> String {
+pub fn esc(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

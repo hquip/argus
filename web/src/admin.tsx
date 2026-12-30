@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, formatTime, ROLE_LABEL, type AuditEntry, type GatePolicy, type Role, type User, type WebhookTarget, type Webhooks } from "./api";
+import { useTenants } from "./governance";
 import { Card, Empty } from "./ui";
 
 type Message = { error: boolean; text: string };
@@ -27,6 +28,18 @@ export function Users() {
   const [form, setForm] = useState({ username: "", password: "", role: "reviewer" as Role });
   const [auth, setAuth] = useState(true);
   const { run, banner } = useAction();
+  const tenants = useTenants()?.tenants ?? [];
+  const [joined, setJoined] = useState<string[]>([]);
+  const toggle = (list: string[], id: string) => (list.includes(id) ? list.filter((t) => t !== id) : [...list, id]);
+  const checks = (selected: string[], onToggle: (id: string) => void) => (
+    <span className="tenant-checks">
+      {tenants.map((t) => (
+        <label className="check" key={t.id}>
+          <input type="checkbox" checked={selected.includes(t.id)} onChange={() => onToggle(t.id)} /> {t.name}
+        </label>
+      ))}
+    </span>
+  );
   useEffect(() => {
     api.users().then((r) => setUsers(r.users)).catch(() => {});
     api.me().then((m) => setAuth(m.auth)).catch(() => {});
@@ -45,16 +58,25 @@ export function Users() {
       <Card title="用户与角色">
         <p className="muted">管理员：全部操作；审计员：发起扫描、处理发现、设置基线；只读：仅查看。</p>
         <table className="table static">
-          <thead><tr><th>用户</th><th>角色</th><th>创建时间</th><th /></tr></thead>
+          <thead><tr><th>用户</th><th>角色</th>{tenants.length > 1 && <th>可访问租户</th>}<th>创建时间</th><th /></tr></thead>
           <tbody>
             {users.map((u) => (
               <tr key={u.username}>
-                <td className="mono">{u.username}</td>
+                <td className="mono">
+                  {u.display ?? u.username}
+                  {u.source && <span className="chip">{u.source.toUpperCase()}</span>}
+                  {u.platform && tenants.length > 1 && <span className="chip">平台管理员</span>}
+                </td>
                 <td>
                   <select value={u.role} aria-label={`${u.username} 的角色`} onChange={(e) => change(() => api.updateUser(u.username, { role: e.target.value as Role }), "角色已更新")}>
                     {ROLES.map((r) => <option key={r} value={r}>{ROLE_LABEL[r]}</option>)}
                   </select>
                 </td>
+                {tenants.length > 1 && (
+                  <td>
+                    {u.platform ? <span className="muted">全部</span> : checks(u.tenants.length ? u.tenants : ["default"], (id) => change(() => api.updateUser(u.username, { tenants: toggle(u.tenants.length ? u.tenants : ["default"], id) }), "租户已更新"))}
+                  </td>
+                )}
                 <td className="muted">{formatTime(u.created_at)}</td>
                 <td><button className="proof-link" onClick={() => confirm(`删除用户 ${u.username}？`) && change(() => api.removeUser(u.username), "用户已删除")}>删除</button></td>
               </tr>
@@ -67,7 +89,8 @@ export function Users() {
           onSubmit={(e) => {
             e.preventDefault();
             change(async () => {
-              await api.createUser(form);
+              await api.createUser({ ...form, tenants: joined });
+              setJoined([]);
               setForm({ ...form, username: "", password: "" });
             }, "用户已创建");
           }}
@@ -78,6 +101,12 @@ export function Users() {
             {ROLES.map((r) => <option key={r} value={r}>{ROLE_LABEL[r]}</option>)}
           </select>
           <button className="btn primary" disabled={!form.username || !form.password}>添加用户</button>
+          {tenants.length > 1 && (
+            <span className="tenant-join">
+              <span className="muted">可访问租户（管理员不选则为平台管理员，其他角色不选则为默认租户）</span>
+              {checks(joined, (id) => setJoined(toggle(joined, id)))}
+            </span>
+          )}
         </form>
       </Card>
       {auth && <ChangePassword />}
@@ -115,6 +144,8 @@ const ACTION_LABEL: Record<string, string> = {
   "rule.delete": "删除规则", "settings.ai": "AI 配置", "settings.gate": "门禁策略", "settings.webhooks": "Webhook 配置",
   "webhook.notify": "发送通知", "user.bootstrap": "初始化管理员", "user.create": "创建用户", "user.update": "修改用户",
   "user.delete": "删除用户", "user.password": "修改口令", "baseline.set": "设置基线", "baseline.clear": "取消基线",
+  "waiver.requested": "申请豁免", "waiver.approved": "批准豁免", "waiver.rejected": "驳回豁免", "waiver.expired": "豁免过期",
+  "settings.sso": "单点登录配置", "tenant.create": "创建租户", "tenant.update": "修改租户",
 };
 
 export function AuditLog() {
@@ -187,7 +218,7 @@ export function GateAndWebhooks() {
       </Card>
       <Card title="Webhook">
         <p className="muted">
-          Git 推送 / 合并请求回调地址：<code>{location.origin}/api/webhooks/git</code>（GitHub 用 HMAC-SHA256 签名，GitLab 用 Secret Token）。
+          Git 推送 / 合并请求回调地址：<code>{location.origin}{hooks.inbound ?? "/api/webhooks/git"}</code>（GitHub 用 HMAC-SHA256 签名，GitLab 用 Secret Token）。
         </p>
         <form
           onSubmit={(e) => {

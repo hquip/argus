@@ -45,6 +45,8 @@ pub enum ScanState {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Brief {
     pub fingerprint: String,
+    #[serde(default)]
+    pub rule_id: String,
     pub severity: Severity,
     pub category: Category,
     pub title: String,
@@ -95,6 +97,7 @@ pub fn complete(s: &mut Scan, result: &ScanResult) {
         .iter()
         .map(|f: &Finding| Brief {
             fingerprint: f.fingerprint.clone(),
+            rule_id: f.rule_id.clone(),
             severity: f.severity,
             category: f.category,
             title: f.title.clone(),
@@ -123,7 +126,6 @@ struct Inner {
 pub struct Store {
     db: Arc<Db>,
     inner: Mutex<Inner>,
-    counter: AtomicU64,
     /// Workers change scans behind this process's back.
     shared: bool,
 }
@@ -154,7 +156,6 @@ impl Store {
         Ok(Store {
             db,
             inner: Mutex::new(Inner { scans, triage }),
-            counter: AtomicU64::new(0),
             shared,
         })
     }
@@ -168,7 +169,9 @@ impl Store {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or_default();
-        let n = self.counter.fetch_add(1, Ordering::Relaxed);
+        // shared by every store, so that ids are unique across tenants
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let scan = Scan {
             id: format!("{millis:012x}-{n:04x}"),
             project,

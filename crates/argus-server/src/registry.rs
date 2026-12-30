@@ -2,6 +2,7 @@
 
 use crate::auth::AuditDetail;
 use crate::db::{Db, Kind};
+use crate::tenant::Tenant;
 use crate::{bad, ApiError, ApiResult, Shared};
 use argus_engine::{RuleInfo, RuleKind, RuleSet, RuleSpec, MAX_CUSTOM_TAINT};
 use axum::extract::{Extension, Path as UrlPath, State};
@@ -169,15 +170,15 @@ pub(crate) fn routes() -> Router<Shared> {
         .route("/api/rules/{ns}/{name}/toggle", put(toggle))
 }
 
-async fn list(State(app): State<Shared>) -> Json<Value> {
-    Json(json!({ "rules": app.rules.entries() }))
+async fn list(Extension(t): Extension<Arc<Tenant>>) -> Json<Value> {
+    Json(json!({ "rules": t.rules.entries() }))
 }
 
 async fn inspect(
-    State(app): State<Shared>,
+    Extension(t): Extension<Arc<Tenant>>,
     UrlPath((ns, name)): UrlPath<(String, String)>,
 ) -> ApiResult<Json<Entry>> {
-    app.rules.entry(&format!("{ns}/{name}")).map(Json)
+    t.rules.entry(&format!("{ns}/{name}")).map(Json)
 }
 
 #[derive(Deserialize)]
@@ -186,35 +187,35 @@ struct RuleBody {
 }
 
 async fn create(
-    State(app): State<Shared>,
+    Extension(t): Extension<Arc<Tenant>>,
     Json(body): Json<RuleBody>,
 ) -> ApiResult<(StatusCode, Extension<AuditDetail>, Json<Entry>)> {
-    let entry = app.rules.save(None, body.yaml)?;
+    let entry = t.rules.save(None, body.yaml)?;
     let detail = AuditDetail(entry.rule.id.clone());
     Ok((StatusCode::CREATED, Extension(detail), Json(entry)))
 }
 
 async fn update(
-    State(app): State<Shared>,
+    Extension(t): Extension<Arc<Tenant>>,
     UrlPath((ns, name)): UrlPath<(String, String)>,
     Json(body): Json<RuleBody>,
 ) -> ApiResult<Json<Entry>> {
     let id = format!("{ns}/{name}");
-    if app.rules.is_builtin(&id) {
+    if t.rules.is_builtin(&id) {
         return Err(bad("内置规则不可修改"));
     }
-    app.rules.save(Some(&id), body.yaml).map(Json)
+    t.rules.save(Some(&id), body.yaml).map(Json)
 }
 
 async fn remove(
-    State(app): State<Shared>,
+    Extension(t): Extension<Arc<Tenant>>,
     UrlPath((ns, name)): UrlPath<(String, String)>,
 ) -> ApiResult<StatusCode> {
     let id = format!("{ns}/{name}");
-    if app.rules.is_builtin(&id) {
+    if t.rules.is_builtin(&id) {
         return Err(bad("内置规则不可删除，只能停用"));
     }
-    app.rules.change(|saved| {
+    t.rules.change(|saved| {
         saved.custom.remove(&id).ok_or_else(not_found)?;
         saved.disabled.remove(&id);
         Ok(())
@@ -228,13 +229,13 @@ struct ToggleBody {
 }
 
 async fn toggle(
-    State(app): State<Shared>,
+    Extension(t): Extension<Arc<Tenant>>,
     UrlPath((ns, name)): UrlPath<(String, String)>,
     Json(body): Json<ToggleBody>,
 ) -> ApiResult<Json<Entry>> {
     let id = format!("{ns}/{name}");
-    app.rules.entry(&id)?;
-    app.rules.change(|saved| {
+    t.rules.entry(&id)?;
+    t.rules.change(|saved| {
         if body.enabled {
             saved.disabled.remove(&id);
         } else {
@@ -242,7 +243,7 @@ async fn toggle(
         }
         Ok(())
     })?;
-    app.rules.entry(&id).map(Json)
+    t.rules.entry(&id).map(Json)
 }
 
 /// Either a draft (`yaml`) or a built-in rule (`id`), run against a snippet.

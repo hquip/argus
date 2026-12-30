@@ -2,27 +2,36 @@
 
 mod ai;
 mod auth;
+mod compliance;
 mod db;
 mod hooks;
 mod intake;
 pub mod objects;
+pub mod pgtls;
 mod pipeline;
 mod projects;
 pub mod queue;
 mod registry;
 mod report;
+pub mod secrets;
+mod sso;
 mod store;
+mod tenant;
+mod time;
+mod waivers;
 pub mod worker;
 
 use argus_engine::{sarif, sbom};
 use auth::{Actor, AuditDetail};
-use axum::extract::{DefaultBodyLimit, Multipart, Path as UrlPath, Query, Request, State};
+use axum::extract::{
+    DefaultBodyLimit, Extension, Multipart, Path as UrlPath, Query, Request, State,
+};
 use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use db::Db;
+use db::{Db, DEFAULT_TENANT};
 use objects::Objects;
 use pipeline::Input;
 use queue::Queue;
@@ -33,7 +42,8 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use store::{Scan, ScanState, Status, Store};
+use store::{Scan, ScanState, Status};
+use tenant::{Tenant, Tenants};
 use tokio::sync::Semaphore;
 
 const MAX_UPLOAD: usize = 64 * 1024 * 1024;
@@ -62,13 +72,15 @@ pub struct Config {
 }
 
 /// External services; without any, everything runs in this process on local disk.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Cluster {
     /// Hands scans to `argus-worker` processes when set.
     pub nats_url: Option<String>,
     /// Keeps the streams of several installations apart.
     pub nats_prefix: String,
     pub s3: Option<objects::S3Config>,
+    /// Encrypts stored credentials; they are kept in plain text without it.
+    pub master_key: Option<String>,
 }
 
 impl Default for Cluster {
@@ -77,7 +89,17 @@ impl Default for Cluster {
             nats_url: None,
             nats_prefix: "argus".into(),
             s3: None,
+            master_key: None,
         }
+    }
+}
+
+impl std::fmt::Debug for Cluster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cluster")
+            .field("nats", &self.nats_url.is_some())
+            .field("s3", &self.s3)
+            .finish_non_exhaustive()
     }
 }
 
@@ -87,9 +109,8 @@ struct App {
     config: Config,
     db: Arc<Db>,
     auth: auth::Auth,
-    store: Store,
-    rules: registry::Registry,
-    ai: ai::Ai,
+    tenants: Tenants,
+    flows: sso::Flows,
     ai_calls: Arc<Semaphore>,
     workers: Semaphore,
     objects: Objects,
@@ -124,9 +145,9 @@ fn bad(msg: &str) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, msg.into())
 }
 
-fn find(app: &App, id: &str) -> ApiResult<Scan> {
+fn find(t: &Tenant, id: &str) -> ApiResult<Scan> {
     store::valid_id(id)
-        .then(|| app.store.get(id))
+        .then(|| t.store.get(id))
         .flatten()
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "扫描不存在".into()))
 }
@@ -138,12 +159,13 @@ struct Range {
     diff_only: bool,
 }
 
-fn execute(app: &App, id: &str, input: Input, range: Range) -> io::Result<()> {
-    app.store.set_running(id)?;
+fn execute(app: &App, t: &Tenant, id: &str, input: Input, range: Range) -> io::Result<()> {
+    t.store.set_running(id)?;
     let task = pipeline::Task {
         data_dir: &app.config.data_dir,
         id,
-        rules: app.rules.rule_set(),
+        tenant: &t.id,
+        rules: t.rules.rule_set(),
         online: app.config.online,
         incremental: pipeline::Incremental {
             base: range.base,
@@ -152,51 +174,52 @@ fn execute(app: &App, id: &str, input: Input, range: Range) -> io::Result<()> {
         },
     };
     let stage = |text: &str| {
-        let _ = app.store.set_stage(id, text);
+        let _ = t.store.set_stage(id, text);
     };
     let (result, commit) = pipeline::run(task, input, &app.objects, &stage)?;
-    app.store.finish(id, &result, commit)
+    t.store.finish(id, &result, commit)
 }
 
 /// Records how a scan ended and tells whoever asked to be told.
-async fn conclude(app: Shared, id: String, error: Option<String>) {
+async fn conclude(t: Arc<Tenant>, id: String, error: Option<String>) {
     let detail = error.clone().unwrap_or_default();
     let action = match error {
         None => "scan.completed",
         Some(error) => {
-            if let Err(e) = app.store.fail(&id, error) {
+            if let Err(e) = t.store.fail(&id, error) {
                 eprintln!("error: cannot record failed scan {id}: {e}");
             }
             "scan.failed"
         }
     };
-    if let Err(e) = app.db.audit_append("system", action, &id, &detail) {
+    if let Err(e) = t.db.audit_append("system", action, &id, &detail) {
         eprintln!("error: cannot audit scan {id}: {e}");
     }
-    let _ = tokio::task::spawn_blocking(move || hooks::notify(&app, &id)).await;
+    let _ = tokio::task::spawn_blocking(move || hooks::notify(&t, &id)).await;
 }
 
-async fn run_here(app: Shared, id: String, input: Input, range: Range) {
+async fn run_here(app: Shared, t: Arc<Tenant>, id: String, input: Input, range: Range) {
     let Ok(permit) = app.workers.acquire().await else {
         return;
     };
-    let (worker, scan_id) = (app.clone(), id.clone());
+    let (worker, tenant, scan_id) = (app.clone(), t.clone(), id.clone());
     let outcome =
-        tokio::task::spawn_blocking(move || execute(&worker, &scan_id, input, range)).await;
+        tokio::task::spawn_blocking(move || execute(&worker, &tenant, &scan_id, input, range))
+            .await;
     let error = match outcome {
         Ok(Ok(())) => None,
         Ok(Err(e)) => Some(e.to_string()),
         Err(_) => Some("扫描引擎异常退出".into()),
     };
     drop(permit);
-    conclude(app.clone(), id, error).await;
+    conclude(t, id, error).await;
 }
 
 /// Puts what a worker cannot fetch itself into object storage.
-fn prepare(app: &App, id: &str, input: Input, range: Range) -> io::Result<queue::Job> {
+fn prepare(app: &App, t: &Tenant, id: &str, input: Input, range: Range) -> io::Result<queue::Job> {
     let mut changes = None;
     let store = |name: String, data: &[u8]| {
-        app.objects.put(&objects::input_key(id), data)?;
+        app.objects.put(&objects::input_key(&t.id, id), data)?;
         Ok::<_, io::Error>(queue::Source::Archive { name })
     };
     let source = match input {
@@ -205,7 +228,7 @@ fn prepare(app: &App, id: &str, input: Input, range: Range) -> io::Result<queue:
         Input::Archive(name, data) => store(name, &data)?,
         Input::Path(path) => {
             // the archive has no history, so the commit and the diff are read here
-            app.store.set_commit(id, intake::head_commit(&path))?;
+            t.store.set_commit(id, intake::head_commit(&path))?;
             if let Some(base) = &range.base {
                 changes = Some(argus_engine::git_changes(&path, base, None)?);
             }
@@ -213,8 +236,9 @@ fn prepare(app: &App, id: &str, input: Input, range: Range) -> io::Result<queue:
             store("source.tar.gz".into(), &objects::pack(&files)?)?
         }
     };
-    let (custom_rules, disabled_rules) = app.rules.export();
+    let (custom_rules, disabled_rules) = t.rules.export();
     Ok(queue::Job {
+        tenant: t.id.clone(),
         scan_id: id.into(),
         source,
         custom_rules,
@@ -226,28 +250,36 @@ fn prepare(app: &App, id: &str, input: Input, range: Range) -> io::Result<queue:
     })
 }
 
-async fn dispatch(app: Shared, queue: Queue, id: String, input: Input, range: Range) {
-    let (server, scan_id) = (app.clone(), id.clone());
+async fn dispatch(
+    app: Shared,
+    t: Arc<Tenant>,
+    queue: Queue,
+    id: String,
+    input: Input,
+    range: Range,
+) {
+    let (server, tenant, scan_id) = (app.clone(), t.clone(), id.clone());
     let prepared =
-        tokio::task::spawn_blocking(move || prepare(&server, &scan_id, input, range)).await;
+        tokio::task::spawn_blocking(move || prepare(&server, &tenant, &scan_id, input, range))
+            .await;
     let sent = match prepared {
         Ok(Ok(job)) => queue.submit(&job).await,
         Ok(Err(e)) => Err(e),
         Err(e) => Err(io::Error::other(e)),
     };
     if let Err(e) = sent {
-        conclude(app, id, Some(format!("任务投递失败：{e}"))).await;
+        conclude(t, id, Some(format!("任务投递失败：{e}"))).await;
     }
 }
 
 /// What the server itself does once a worker is through with a scan.
-fn settle(app: &App, id: &str) -> io::Result<Option<Option<String>>> {
-    app.objects.delete(&objects::input_key(id))?;
-    let Some(scan) = app.store.get(id) else {
+fn settle(app: &App, t: &Tenant, id: &str) -> io::Result<Option<Option<String>>> {
+    app.objects.delete(&objects::input_key(&t.id, id))?;
+    let Some(scan) = t.store.get(id) else {
         return Ok(None);
     };
     if scan.state == ScanState::Done {
-        app.store
+        t.store
             .reopen(&scan.project, scan.briefs.iter().map(|b| &b.fingerprint))?;
     }
     Ok(Some(scan.error))
@@ -262,13 +294,29 @@ async fn follow(app: Shared, queue: Queue) {
             continue;
         };
         while let Some(Ok(message)) = events.next().await {
-            let id = String::from_utf8_lossy(&message.payload).into_owned();
-            let (server, scan_id) = (app.clone(), id.clone());
-            match tokio::task::spawn_blocking(move || settle(&server, &scan_id)).await {
+            let payload = String::from_utf8_lossy(&message.payload).into_owned();
+            let (tenant, id) = payload
+                .split_once('/')
+                .unwrap_or((DEFAULT_TENANT, &payload));
+            let id = id.to_string();
+            let t = match app.tenants.get(tenant) {
+                Ok(Some(t)) => t,
+                // the tenant was disabled meanwhile: nobody to tell
+                Ok(None) => {
+                    let _ = message.ack().await;
+                    continue;
+                }
+                Err(e) => {
+                    eprintln!("error: cannot settle scan {id}: {e}");
+                    continue;
+                }
+            };
+            let (server, tenant, scan_id) = (app.clone(), t.clone(), id.clone());
+            match tokio::task::spawn_blocking(move || settle(&server, &tenant, &scan_id)).await {
                 Ok(Ok(ended)) => {
                     let _ = message.ack().await;
                     if let Some(error) = ended {
-                        conclude(app.clone(), id, error).await;
+                        conclude(t, id, error).await;
                     }
                 }
                 Ok(Err(e)) => eprintln!("error: cannot settle scan {id}: {e}"),
@@ -280,16 +328,17 @@ async fn follow(app: Shared, queue: Queue) {
 
 fn submit(
     app: &Shared,
+    t: &Arc<Tenant>,
     project: String,
     source: &str,
     input: Input,
     range: Range,
 ) -> ApiResult<Response> {
-    let scan = app.store.create(project, source)?;
-    let (app, id) = (app.clone(), scan.id.clone());
+    let scan = t.store.create(project, source)?;
+    let (app, t, id) = (app.clone(), t.clone(), scan.id.clone());
     match app.queue.clone() {
-        Some(queue) => tokio::spawn(dispatch(app, queue, id, input, range)),
-        None => tokio::spawn(run_here(app, id, input, range)),
+        Some(queue) => tokio::spawn(dispatch(app, t, queue, id, input, range)),
+        None => tokio::spawn(run_here(app, t, id, input, range)),
     };
     let detail = AuditDetail(format!("{} {}", scan.id, scan.project));
     Ok((StatusCode::ACCEPTED, axum::Extension(detail), Json(scan)).into_response())
@@ -310,7 +359,11 @@ struct NewScan {
     diff_only: bool,
 }
 
-async fn create_scan(State(app): State<Shared>, Json(body): Json<NewScan>) -> ApiResult<Response> {
+async fn create_scan(
+    State(app): State<Shared>,
+    Extension(t): Extension<Arc<Tenant>>,
+    Json(body): Json<NewScan>,
+) -> ApiResult<Response> {
     let value = body.value.trim().to_string();
     let clean = |r: Option<String>| -> ApiResult<Option<String>> {
         let r = r.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
@@ -334,16 +387,16 @@ async fn create_scan(State(app): State<Shared>, Json(body): Json<NewScan>) -> Ap
         "git" => {
             intake::check_git_url(&value)?;
             let project = intake::redact_url(&value);
-            submit(&app, project, "git", Input::Git(value, head), range)
+            submit(&app, &t, project, "git", Input::Git(value, head), range)
         }
         "path" => {
             let path = intake::local_path(&value, &app.config.allow_paths)?;
             let project = path.display().to_string();
-            submit(&app, project, "path", Input::Path(path), range)
+            submit(&app, &t, project, "path", Input::Path(path), range)
         }
         "demo" if range.base.is_none() => {
             let project = "argus-demo-app".into();
-            submit(&app, project, "demo", Input::Demo, range)
+            submit(&app, &t, project, "demo", Input::Demo, range)
         }
         "demo" => Err(bad("示例项目不支持增量扫描")),
         _ => Err(bad("未知的接入方式")),
@@ -367,13 +420,16 @@ async fn health(State(app): State<Shared>) -> Response {
     (status, Json(body)).into_response()
 }
 
-async fn workers(State(app): State<Shared>) -> ApiResult<Json<Value>> {
+async fn workers(
+    State(app): State<Shared>,
+    Extension(t): Extension<Arc<Tenant>>,
+) -> ApiResult<Json<Value>> {
     let storage = json!({
         "records": if app.db.is_postgres() { "postgres" } else { "file" },
         "objects": app.objects.kind(),
     });
     let Some(queue) = &app.queue else {
-        let scans = app.store.list();
+        let scans = t.store.list();
         let count = |state| scans.iter().filter(|s| s.state == state).count();
         return Ok(Json(json!({
             "mode": "local",
@@ -383,7 +439,11 @@ async fn workers(State(app): State<Shared>) -> ApiResult<Json<Value>> {
             "queue": { "pending": count(ScanState::Queued), "running": count(ScanState::Running) },
         })));
     };
-    let workers = queue.workers().await?;
+    let mut workers = queue.workers().await?;
+    // other tenants' scan ids are not for this one to see
+    for worker in &mut workers {
+        worker.active.retain(|id| t.store.get(id).is_some());
+    }
     let (pending, running) = queue.depth().await?;
     Ok(Json(json!({
         "mode": "distributed",
@@ -394,7 +454,11 @@ async fn workers(State(app): State<Shared>) -> ApiResult<Json<Value>> {
     })))
 }
 
-async fn upload(State(app): State<Shared>, mut form: Multipart) -> ApiResult<Response> {
+async fn upload(
+    State(app): State<Shared>,
+    Extension(t): Extension<Arc<Tenant>>,
+    mut form: Multipart,
+) -> ApiResult<Response> {
     while let Some(field) = form
         .next_field()
         .await
@@ -422,7 +486,7 @@ async fn upload(State(app): State<Shared>, mut form: Multipart) -> ApiResult<Res
             .map_err(|_| ApiError(StatusCode::PAYLOAD_TOO_LARGE, "文件超过 64 MB".into()))?;
         let project = name.clone();
         let input = Input::Archive(name, data.to_vec());
-        return submit(&app, project, "upload", input, Range::default());
+        return submit(&app, &t, project, "upload", input, Range::default());
     }
     Err(bad("缺少 file 字段"))
 }
@@ -458,19 +522,19 @@ fn wire<T: serde::Serialize>(value: &T) -> String {
         .unwrap_or_default()
 }
 
-async fn list_scans(State(app): State<Shared>) -> Json<Value> {
-    let scans: Vec<Value> = app
+async fn list_scans(Extension(t): Extension<Arc<Tenant>>) -> Json<Value> {
+    let scans: Vec<Value> = t
         .store
         .list()
         .iter()
-        .map(|s| summary(s, &app.store.triage(&s.project)))
+        .map(|s| summary(s, &t.store.triage(&s.project)))
         .collect();
     Json(json!(scans))
 }
 
 /// Aggregates the latest successful scan of every project.
-async fn overview(State(app): State<Shared>) -> Json<Value> {
-    let scans = app.store.list();
+async fn overview(Extension(t): Extension<Arc<Tenant>>) -> Json<Value> {
+    let scans = t.store.list();
     let mut seen = HashSet::new();
     let mut severity: BTreeMap<String, usize> = BTreeMap::new();
     let mut category: BTreeMap<String, usize> = BTreeMap::new();
@@ -485,7 +549,7 @@ async fn overview(State(app): State<Shared>) -> Json<Value> {
         if !seen.insert(scan.project.clone()) {
             continue;
         }
-        let triage = app.store.triage(&scan.project);
+        let triage = t.store.triage(&scan.project);
         for (lang, lines) in &scan.languages {
             *languages.entry(lang.clone()).or_default() += lines;
         }
@@ -520,7 +584,7 @@ async fn overview(State(app): State<Shared>) -> Json<Value> {
     let recent: Vec<Value> = scans
         .iter()
         .take(6)
-        .map(|s| summary(s, &app.store.triage(&s.project)))
+        .map(|s| summary(s, &t.store.triage(&s.project)))
         .collect();
     Json(json!({
         "projects": seen.len(), "scans": scans.len(), "severity": severity,
@@ -530,15 +594,16 @@ async fn overview(State(app): State<Shared>) -> Json<Value> {
 }
 
 async fn get_scan(
-    State(app): State<Shared>,
+    Extension(t): Extension<Arc<Tenant>>,
     UrlPath(id): UrlPath<String>,
 ) -> ApiResult<Json<Value>> {
-    let scan = find(&app, &id)?;
-    let triage = app.store.triage(&scan.project);
+    let scan = find(&t, &id)?;
+    let triage = t.store.triage(&scan.project);
     let mut body = summary(&scan, &triage);
     if scan.state == ScanState::Done {
-        let result = app.store.result(&id)?;
-        let opinions = app.ai.opinions(&id);
+        let result = t.store.result(&id)?;
+        let opinions = t.ai.opinions(&id);
+        let exemptions = waivers::all(&t)?;
         let findings: Vec<Value> = result
             .findings
             .iter()
@@ -548,14 +613,16 @@ async fn get_scan(
                 v["status"] = json!(t.status);
                 v["note"] = json!(t.note);
                 v["ai"] = json!(opinions.get(&f.fingerprint));
+                v["waiver"] =
+                    waivers::label(&exemptions, &scan.project, &f.fingerprint, &f.rule_id);
                 v
             })
             .collect();
         body["findings"] = json!(findings);
         body["dependencies"] = json!(result.dependencies);
         body["warnings"] = json!(result.warnings);
-        body["gate"] = json!(hooks::evaluate(&app, &scan)?);
-        if let Some(diff) = projects::diff(&app, &scan)? {
+        body["gate"] = json!(hooks::evaluate(&t, &scan)?);
+        if let Some(diff) = projects::diff(&t, &scan)? {
             let new: HashSet<&str> = diff.new.iter().map(String::as_str).collect();
             for f in body["findings"].as_array_mut().into_iter().flatten() {
                 let fresh = f["fingerprint"].as_str().is_some_and(|x| new.contains(x));
@@ -570,15 +637,19 @@ async fn get_scan(
 
 async fn delete_scan(
     State(app): State<Shared>,
+    Extension(t): Extension<Arc<Tenant>>,
     UrlPath(id): UrlPath<String>,
 ) -> ApiResult<StatusCode> {
-    let scan = find(&app, &id)?;
-    projects::forget(&app, &scan)?;
-    app.store.delete(&id)?;
-    app.ai.forget(&id);
+    let scan = find(&t, &id)?;
+    projects::forget(&t, &scan)?;
+    t.store.delete(&id)?;
+    t.ai.forget(&id);
     let server = app.clone();
     tokio::task::spawn_blocking(move || {
-        for key in [objects::input_key(&id), objects::snapshot_key(&id)] {
+        for key in [
+            objects::input_key(&t.id, &id),
+            objects::snapshot_key(&t.id, &id),
+        ] {
             if let Err(e) = server.objects.delete(&key) {
                 eprintln!("error: cannot delete {key}: {e}");
             }
@@ -595,17 +666,18 @@ struct SourceQuery {
 /// Source comes from the stored result or the archived snapshot, never from the filesystem.
 async fn source(
     State(app): State<Shared>,
+    Extension(t): Extension<Arc<Tenant>>,
     UrlPath(id): UrlPath<String>,
     Query(q): Query<SourceQuery>,
 ) -> ApiResult<Json<Value>> {
-    find(&app, &id)?;
-    let mut result = app.store.result(&id)?;
+    find(&t, &id)?;
+    let mut result = t.store.result(&id)?;
     let content = match result.files.remove(&q.path) {
         Some(content) => Some(content),
         None => {
             let (server, path) = (app.clone(), q.path.clone());
             tokio::task::spawn_blocking(move || {
-                match server.objects.get(&objects::snapshot_key(&id))? {
+                match server.objects.get(&objects::snapshot_key(&t.id, &id))? {
                     Some(data) => objects::read_packed(&data, &path),
                     None => Ok(None),
                 }
@@ -626,11 +698,11 @@ struct TriageBody {
 }
 
 async fn triage(
-    State(app): State<Shared>,
+    Extension(t): Extension<Arc<Tenant>>,
     UrlPath(id): UrlPath<String>,
     Json(body): Json<TriageBody>,
 ) -> ApiResult<Response> {
-    let scan = find(&app, &id)?;
+    let scan = find(&t, &id)?;
     let known: HashSet<&str> = scan.briefs.iter().map(|b| b.fingerprint.as_str()).collect();
     if body.fingerprints.is_empty() || !body.fingerprints.iter().all(|f| known.contains(f.as_str()))
     {
@@ -639,7 +711,7 @@ async fn triage(
     if body.note.as_ref().is_some_and(|n| n.len() > 2000) {
         return Err(bad("备注过长"));
     }
-    app.store.set_triage(
+    t.store.set_triage(
         &scan.project,
         &body.fingerprints,
         body.status,
@@ -654,21 +726,21 @@ async fn triage(
 }
 
 async fn export_report(
-    State(app): State<Shared>,
+    Extension(t): Extension<Arc<Tenant>>,
     UrlPath(id): UrlPath<String>,
 ) -> ApiResult<Response> {
-    let scan = find(&app, &id)?;
+    let scan = find(&t, &id)?;
     if scan.state != ScanState::Done {
         return Err(bad("扫描尚未完成"));
     }
-    let result = app.store.result(&id)?;
-    let triage = app.store.triage(&scan.project);
+    let result = t.store.result(&id)?;
+    let triage = t.store.triage(&scan.project);
     let html = report::render(&report::Input {
         scan: &scan,
         result: &result,
         triage: &triage,
-        diff: projects::diff(&app, &scan)?,
-        gate: hooks::evaluate(&app, &scan)?,
+        diff: projects::diff(&t, &scan)?,
+        gate: hooks::evaluate(&t, &scan)?,
     });
     Ok((
         [
@@ -681,15 +753,15 @@ async fn export_report(
 }
 
 async fn export_sarif(
-    State(app): State<Shared>,
+    Extension(t): Extension<Arc<Tenant>>,
     UrlPath(id): UrlPath<String>,
 ) -> ApiResult<Response> {
-    let scan = find(&app, &id)?;
+    let scan = find(&t, &id)?;
     if scan.state != ScanState::Done {
         return Err(bad("扫描尚未完成"));
     }
-    let result = app.store.result(&id)?;
-    let dismissed = app
+    let result = t.store.result(&id)?;
+    let dismissed = t
         .store
         .triage(&scan.project)
         .into_iter()
@@ -715,12 +787,12 @@ async fn export_sarif(
         .into_response())
 }
 
-fn export_sbom(app: &Shared, id: &str, spdx: bool) -> ApiResult<Response> {
-    let scan = find(app, id)?;
+fn export_sbom(t: &Tenant, id: &str, spdx: bool) -> ApiResult<Response> {
+    let scan = find(t, id)?;
     if scan.state != ScanState::Done {
         return Err(bad("扫描尚未完成"));
     }
-    let result = app.store.result(id)?;
+    let result = t.store.result(id)?;
     let timestamp = sbom::rfc3339(scan.finished_at.unwrap_or(scan.created_at));
     let subject = sbom::Subject {
         name: &scan.project,
@@ -744,17 +816,17 @@ fn export_sbom(app: &Shared, id: &str, spdx: bool) -> ApiResult<Response> {
 }
 
 async fn export_cyclonedx(
-    State(app): State<Shared>,
+    Extension(t): Extension<Arc<Tenant>>,
     UrlPath(id): UrlPath<String>,
 ) -> ApiResult<Response> {
-    export_sbom(&app, &id, false)
+    export_sbom(&t, &id, false)
 }
 
 async fn export_spdx(
-    State(app): State<Shared>,
+    Extension(t): Extension<Arc<Tenant>>,
     UrlPath(id): UrlPath<String>,
 ) -> ApiResult<Response> {
-    export_sbom(&app, &id, true)
+    export_sbom(&t, &id, true)
 }
 
 async fn meta(State(app): State<Shared>) -> Json<Value> {
@@ -813,9 +885,16 @@ async fn authorize(
     let Some(actor) = app.auth.identify(req.headers()) else {
         return ApiError(StatusCode::UNAUTHORIZED, "请先登录".into()).into_response();
     };
-    if actor.role < role {
+    let platform_only =
+        path.starts_with("/api/users") || (mutating && path.starts_with("/api/tenants"));
+    if actor.role < role || (platform_only && !actor.platform) {
         return ApiError(StatusCode::FORBIDDEN, "当前角色无权执行此操作".into()).into_response();
     }
+    let tenant = match app.tenants.resolve(&actor, req.headers()) {
+        Ok(tenant) => tenant,
+        Err(e) => return e.into_response(),
+    };
+    req.extensions_mut().insert(tenant.clone());
     let name = actor.name.clone();
     req.extensions_mut().insert::<Actor>(actor);
     let response = next.run(req).await;
@@ -826,7 +905,7 @@ async fn authorize(
                 .get::<AuditDetail>()
                 .map(|d| d.0.as_str())
                 .unwrap_or_default();
-            if let Err(e) = app.db.audit_append(&name, action, path, detail) {
+            if let Err(e) = tenant.db.audit_append(&name, action, path, detail) {
                 eprintln!("error: cannot write the audit log: {e}");
             }
         }
@@ -838,7 +917,16 @@ async fn authorize(
 fn action_of(method: &Method, path: &str) -> Option<&'static str> {
     let delete = *method == Method::DELETE;
     Some(match path {
-        "/api/rules/test" | "/api/settings/ai/test" => return None,
+        "/api/rules/test" | "/api/settings/ai/test" | "/api/auth/tenant" => return None,
+        // waivers record each state change themselves
+        p if p.starts_with("/api/waivers") || p.ends_with("/waivers") => return None,
+        "/api/settings/sso" => "settings.sso",
+        // sign-ins are recorded by name where they happen
+        p if p.starts_with("/api/auth/sso/") => return None,
+        p if p.starts_with("/api/tenants") => match *method {
+            Method::POST => "tenant.create",
+            _ => "tenant.update",
+        },
         "/api/scans" | "/api/uploads" => "scan.create",
         "/api/auth/logout" => "logout",
         "/api/auth/password" => "user.password",
@@ -882,7 +970,10 @@ async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response 
     let path = req.uri().path().to_string();
     let method = req.method().clone();
     // Git servers cannot send the header; their requests are signed instead
-    let exempt = path == "/api/webhooks/git";
+    let exempt = path == "/api/webhooks/git"
+        || path.starts_with("/api/webhooks/git/")
+        // the identity provider posts the assertion, which is signed
+        || path == "/api/auth/sso/saml/acs";
     let mut response = if !host_allowed(host, &app.config.allow_hosts) {
         ApiError(
             StatusCode::FORBIDDEN,
@@ -938,18 +1029,19 @@ pub async fn build(config: Config) -> io::Result<Router> {
 fn assemble(config: Config, queue: Option<Queue>) -> io::Result<(Router, Shared)> {
     std::fs::create_dir_all(&config.data_dir)?;
     let db = Arc::new(Db::open(&config.data_dir, config.database_url.as_deref())?);
-    let store = Store::open(db.clone(), queue.is_some())?;
     let objects = Objects::open(&config.data_dir, config.cluster.s3.as_ref())?;
-    let rules = registry::Registry::open(db.clone())?;
-    let ai = ai::Ai::open(db.clone())?;
+    let vault = secrets::Vault::new(config.cluster.master_key.as_deref())?;
+    if !vault.enabled() {
+        eprintln!("warning: ARGUS_MASTER_KEY is not set; stored credentials are not encrypted");
+    }
+    let tenants = Tenants::open(db.clone(), vault, queue.is_some())?;
     let auth = auth::Auth::open(db.clone(), config.auth)?;
     let app = Arc::new(App {
         config,
         db,
         auth,
-        store,
-        rules,
-        ai,
+        tenants,
+        flows: Default::default(),
         ai_calls: Arc::new(Semaphore::new(2)),
         workers: Semaphore::new(LOCAL_CONCURRENCY),
         objects,
@@ -977,6 +1069,10 @@ fn assemble(config: Config, queue: Option<Queue>) -> io::Result<(Router, Shared)
         .merge(hooks::routes())
         .merge(registry::routes())
         .merge(ai::routes())
+        .merge(tenant::routes())
+        .merge(sso::routes())
+        .merge(waivers::routes())
+        .merge(compliance::routes())
         .fallback(assets)
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app.clone());

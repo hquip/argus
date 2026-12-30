@@ -61,17 +61,17 @@ impl Shared {
     }
 
     /// Changes a scan record; `false` once it has been deleted.
-    fn update(&self, id: &str, change: impl FnOnce(&mut Scan)) -> io::Result<bool> {
-        let Some(mut scan) = self.db.load::<Scan>(Kind::Scans, id)? else {
+    fn update(&self, db: &Db, id: &str, change: impl FnOnce(&mut Scan)) -> io::Result<bool> {
+        let Some(mut scan) = db.load::<Scan>(Kind::Scans, id)? else {
             return Ok(false);
         };
         change(&mut scan);
-        self.db.replace(Kind::Scans, id, &scan)
+        db.replace(Kind::Scans, id, &scan)
     }
 
-    fn fail(&self, id: &str, error: String) -> io::Result<()> {
+    fn fail(&self, tenant: &str, id: &str, error: String) -> io::Result<()> {
         self.failed.fetch_add(1, Ordering::Relaxed);
-        self.update(id, |s| {
+        self.update(&self.db.scoped(tenant)?, id, |s| {
             s.state = ScanState::Failed;
             s.finished_at = Some(now());
             s.stage = None;
@@ -84,15 +84,18 @@ impl Shared {
     /// a scan that fails on its own is recorded as failed.
     fn execute(&self, job: Job) -> io::Result<()> {
         let id = job.scan_id.clone();
+        let tenant = job.tenant.clone();
+        let db = self.db.scoped(&tenant)?;
+        let input_key = objects::input_key(&tenant, &id);
         let worker = self.config.id.clone();
-        let claimed = self.db.load::<Scan>(Kind::Scans, &id)?;
+        let claimed = db.load::<Scan>(Kind::Scans, &id)?;
         match claimed {
-            None => return self.objects.delete(&objects::input_key(&id)),
+            None => return self.objects.delete(&input_key),
             // redelivered after the result was already saved
             Some(s) if matches!(s.state, ScanState::Done | ScanState::Failed) => return Ok(()),
             Some(_) => {}
         }
-        self.update(&id, |s| {
+        self.update(&db, &id, |s| {
             s.state = ScanState::Running;
             s.worker = Some(worker);
         })?;
@@ -101,7 +104,7 @@ impl Shared {
             Source::Archive { name } => {
                 let data = self
                     .objects
-                    .get(&objects::input_key(&id))?
+                    .get(&input_key)?
                     .ok_or_else(|| io::Error::other("对象存储中缺少扫描输入"))?;
                 Input::Archive(name, data)
             }
@@ -118,6 +121,7 @@ impl Shared {
         let task = Task {
             data_dir: &self.config.data_dir,
             id: &id,
+            tenant: &tenant,
             rules,
             online: job.online,
             incremental: Incremental {
@@ -127,23 +131,23 @@ impl Shared {
             },
         };
         let stage = |text: &str| {
-            let _ = self.update(&id, |s| s.stage = Some(text.into()));
+            let _ = self.update(&db, &id, |s| s.stage = Some(text.into()));
         };
         match pipeline::run(task, input, &self.objects, &stage) {
             Ok((result, commit)) => {
-                self.db.save(Kind::Results, &id, &result)?;
-                let kept = self.update(&id, |s| {
+                db.save(Kind::Results, &id, &result)?;
+                let kept = self.update(&db, &id, |s| {
                     s.commit = commit.or(s.commit.take());
                     store::complete(s, &result);
                 })?;
                 if !kept {
-                    self.db.delete(Kind::Results, &id)?;
-                    self.objects.delete(&objects::snapshot_key(&id))?;
+                    db.delete(Kind::Results, &id)?;
+                    self.objects.delete(&objects::snapshot_key(&tenant, &id))?;
                 }
                 self.completed.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             }
-            Err(e) => self.fail(&id, e.to_string()),
+            Err(e) => self.fail(&tenant, &id, e.to_string()),
         }
     }
 }
@@ -155,16 +159,22 @@ async fn handle(shared: Arc<Shared>, queue: Queue, message: Message, ack_wait: D
         return;
     };
     let id = job.scan_id.clone();
+    let tenant = job.tenant.clone();
     let delivered = message.info().map(|i| i.delivered).unwrap_or(1);
     shared.active().insert(id.clone());
     let _ = queue.heartbeat(&shared.info()).await;
 
     let worker = shared.clone();
     let scan_id = id.clone();
+    let owner = tenant.clone();
     let mut running = tokio::task::spawn_blocking(move || {
         if delivered > MAX_ATTEMPTS {
             // every earlier worker died or could not save: stop trying
-            worker.fail(&scan_id, format!("连续 {MAX_ATTEMPTS} 次执行中断，已放弃"))
+            worker.fail(
+                &owner,
+                &scan_id,
+                format!("连续 {MAX_ATTEMPTS} 次执行中断，已放弃"),
+            )
         } else {
             worker.execute(job)
         }
@@ -178,7 +188,7 @@ async fn handle(shared: Arc<Shared>, queue: Queue, message: Message, ack_wait: D
         }
     };
     match outcome {
-        Ok(Ok(())) => match queue.finished(&id).await {
+        Ok(Ok(())) => match queue.finished(&tenant, &id).await {
             Ok(()) => {
                 let _ = message.ack().await;
             }

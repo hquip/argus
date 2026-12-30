@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, type AiSettings } from "./api";
 import { AuditLog, GateAndWebhooks, Users } from "./admin";
+import { SsoAdmin, TenantAdmin, WaiverQueue } from "./governance";
 import { RuntimeStatus } from "./runtime";
 import { Card, Empty } from "./ui";
 
@@ -112,7 +113,10 @@ function AiSettingsCard() {
 const TABS = [
   { id: "ai", label: "AI 配置" },
   { id: "gate", label: "门禁与 Webhook" },
+  { id: "waivers", label: "豁免审批" },
   { id: "users", label: "用户与角色" },
+  { id: "tenants", label: "租户" },
+  { id: "sso", label: "单点登录" },
   { id: "audit", label: "审计日志" },
   { id: "runtime", label: "运行状态" },
 ] as const;
@@ -120,7 +124,7 @@ const TABS = [
 export function Settings({ tab }: { tab: string }) {
   const current = TABS.find((t) => t.id === tab)?.id ?? "ai";
   return (
-    <div className={`stack settings ${current === "audit" ? "wide" : ""}`}>
+    <div className={`stack settings ${["audit", "waivers", "users"].includes(current) ? "wide" : ""}`}>
       <div className="tabs">
         {TABS.map((t) => (
           <button key={t.id} className={current === t.id ? "on" : ""} onClick={() => (location.hash = `#/settings/${t.id}`)}>
@@ -128,7 +132,7 @@ export function Settings({ tab }: { tab: string }) {
           </button>
         ))}
       </div>
-      {current === "ai" ? <AiSettingsCard /> : current === "runtime" ? <RuntimeStatus /> : current === "gate" ? <GateAndWebhooks /> : current === "users" ? <Users /> : <AuditLog />}
+      {current === "ai" ? <AiSettingsCard /> : current === "runtime" ? <RuntimeStatus /> : current === "gate" ? <GateAndWebhooks /> : current === "users" ? <Users /> : current === "waivers" ? <WaiverQueue /> : current === "tenants" ? <TenantAdmin /> : current === "sso" ? <SsoAdmin /> : <AuditLog />}
     </div>
   );
 }

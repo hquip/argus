@@ -1,13 +1,15 @@
 //! The quality gate, the inbound Git webhook and outbound notifications.
 
 use crate::auth::AuditDetail;
-use crate::db::Kind;
+use crate::db::{Kind, DEFAULT_TENANT};
 use crate::pipeline::Input;
-use crate::store::{Scan, ScanState, Status};
-use crate::{bad, projects, submit, ApiError, ApiResult, App, Shared};
+use crate::store::{Brief, Scan, ScanState, Status};
+use crate::tenant::Tenant;
+use crate::waivers;
+use crate::{bad, projects, submit, ApiError, ApiResult, Shared};
 use argus_engine::Severity;
 use axum::body::Bytes;
-use axum::extract::{Extension, State};
+use axum::extract::{Extension, Path as UrlPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -18,6 +20,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_TARGETS: usize = 10;
@@ -65,26 +68,64 @@ struct Webhooks {
     secret: String,
 }
 
-fn gate(app: &App) -> io::Result<Gate> {
-    Ok(app.db.load(Kind::Webhooks, "gate")?.unwrap_or_default())
+fn gate(t: &Tenant) -> io::Result<Gate> {
+    Ok(t.db.load(Kind::Webhooks, "gate")?.unwrap_or_default())
 }
 
-fn webhooks(app: &App) -> io::Result<Webhooks> {
-    Ok(app.db.load(Kind::Webhooks, "webhooks")?.unwrap_or_default())
+/// Webhook addresses carry tokens, so they are sealed along with the secret.
+fn crypt(
+    t: &Tenant,
+    saved: &mut Webhooks,
+    apply: impl Fn(&str, &str) -> io::Result<String>,
+) -> io::Result<()> {
+    saved.secret = apply(&format!("{}/webhooks.secret", t.id), &saved.secret)?;
+    for target in &mut saved.outbound {
+        target.url = apply(&format!("{}/webhooks.url", t.id), &target.url)?;
+    }
+    Ok(())
+}
+
+fn webhooks(t: &Tenant) -> io::Result<Webhooks> {
+    let mut saved: Webhooks = t.db.load(Kind::Webhooks, "webhooks")?.unwrap_or_default();
+    crypt(t, &mut saved, |context, value| t.vault.open(context, value))?;
+    Ok(saved)
+}
+
+fn store_webhooks(t: &Tenant, saved: &Webhooks) -> io::Result<()> {
+    let mut sealed = saved.clone();
+    crypt(t, &mut sealed, |context, value| {
+        t.vault.seal(context, value)
+    })?;
+    t.db.save(Kind::Webhooks, "webhooks", &sealed)
+}
+
+/// Encrypts what was stored before a master key was configured.
+pub fn reseal(t: &Tenant) -> io::Result<()> {
+    if t.db.get(Kind::Webhooks, "webhooks")?.is_none() {
+        return Ok(());
+    }
+    let saved = webhooks(t)?;
+    if t.vault.enabled() {
+        store_webhooks(t, &saved)?;
+    }
+    Ok(())
 }
 
 /// Whether a finished scan passes the gate, and the counts behind the answer.
-pub fn evaluate(app: &App, scan: &Scan) -> io::Result<Option<Value>> {
+pub fn evaluate(t: &Tenant, scan: &Scan) -> io::Result<Option<Value>> {
     if scan.state != ScanState::Done {
         return Ok(None);
     }
-    let gate = gate(app)?;
-    let diff = projects::diff(app, scan)?;
+    let gate = gate(t)?;
+    let diff = projects::diff(t, scan)?;
     let known: HashSet<&str> = diff
         .iter()
         .flat_map(|d| d.existing.iter().map(String::as_str))
         .collect();
-    let triage = app.store.triage(&scan.project);
+    let triage = t.store.triage(&scan.project);
+    let exemptions = waivers::active(t)?;
+    let exempt = |b: &Brief| waivers::waived(&exemptions, &scan.project, b);
+    let waived = scan.briefs.iter().filter(|b| exempt(b)).count();
     let count = |severity: Severity| {
         scan.briefs
             .iter()
@@ -97,6 +138,7 @@ pub fn evaluate(app: &App, scan: &Scan) -> io::Result<Option<Value>> {
                     .unwrap_or_default();
                 matches!(status, Status::Open | Status::Confirmed)
             })
+            .filter(|b| !exempt(b))
             .count() as u32
     };
     let scope = if gate.new_only && diff.is_some() {
@@ -116,7 +158,7 @@ pub fn evaluate(app: &App, scan: &Scan) -> io::Result<Option<Value>> {
         }
     }
     Ok(Some(
-        json!({ "passed": reasons.is_empty(), "reasons": reasons }),
+        json!({ "passed": reasons.is_empty(), "reasons": reasons, "waived": waived }),
     ))
 }
 
@@ -130,18 +172,18 @@ fn message(format: Format, text: &str, event: &Value) -> Value {
 }
 
 /// Tells every enabled target that a scan has ended. Blocks; delivery is audited.
-pub fn notify(app: &App, id: &str) {
-    if let Err(e) = try_notify(app, id) {
+pub fn notify(t: &Tenant, id: &str) {
+    if let Err(e) = try_notify(t, id) {
         eprintln!("error: cannot send notifications for {id}: {e}");
     }
 }
 
-fn try_notify(app: &App, id: &str) -> io::Result<()> {
-    let Some(scan) = app.store.get(id) else {
+fn try_notify(t: &Tenant, id: &str) -> io::Result<()> {
+    let Some(scan) = t.store.get(id) else {
         return Ok(());
     };
-    let gate = evaluate(app, &scan)?;
-    let diff = projects::diff(app, &scan)?;
+    let gate = evaluate(t, &scan)?;
+    let diff = projects::diff(t, &scan)?;
     let count = |s: Severity| scan.briefs.iter().filter(|b| b.severity == s).count();
     let new = diff.as_ref().map(|d| d.new.len());
     let fixed = diff.as_ref().map(|d| d.fixed.len());
@@ -172,7 +214,7 @@ fn try_notify(app: &App, id: &str) -> io::Result<()> {
         count(Severity::Medium),
         count(Severity::Low),
     );
-    for target in webhooks(app)?.outbound.iter().filter(|t| t.enabled) {
+    for target in webhooks(t)?.outbound.iter().filter(|t| t.enabled) {
         let sent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(10))
             .redirects(0)
@@ -185,8 +227,7 @@ fn try_notify(app: &App, id: &str) -> io::Result<()> {
             // the error text would repeat the URL, which may hold a token
             Err(ureq::Error::Transport(t)) => format!("失败 {}", t.kind()),
         };
-        app.db
-            .audit_append("system", "webhook.notify", host_of(&target.url), &outcome)?;
+        t.db.audit_append("system", "webhook.notify", host_of(&target.url), &outcome)?;
     }
     Ok(())
 }
@@ -197,12 +238,15 @@ fn host_of(url: &str) -> &str {
     url[start..].find('/').map_or(url, |i| &url[..start + i])
 }
 
-async fn read_gate(State(app): State<Shared>) -> ApiResult<Json<Gate>> {
-    Ok(Json(gate(&app)?))
+async fn read_gate(Extension(t): Extension<Arc<Tenant>>) -> ApiResult<Json<Gate>> {
+    Ok(Json(gate(&t)?))
 }
 
-async fn write_gate(State(app): State<Shared>, Json(body): Json<Gate>) -> ApiResult<Response> {
-    app.db.save(Kind::Webhooks, "gate", &body)?;
+async fn write_gate(
+    Extension(t): Extension<Arc<Tenant>>,
+    Json(body): Json<Gate>,
+) -> ApiResult<Response> {
+    t.db.save(Kind::Webhooks, "gate", &body)?;
     let text = format!(
         "new_only={} critical={:?} high={:?} medium={:?}",
         body.new_only, body.max_critical, body.max_high, body.max_medium
@@ -210,19 +254,33 @@ async fn write_gate(State(app): State<Shared>, Json(body): Json<Gate>) -> ApiRes
     Ok((Extension(AuditDetail(text)), Json(body)).into_response())
 }
 
-fn secret(saved: &Webhooks) -> Option<String> {
+/// The environment's secret belongs to the default tenant only.
+fn secret(t: &Tenant, saved: &Webhooks) -> Option<String> {
     Some(saved.secret.clone())
         .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("ARGUS_WEBHOOK_SECRET").ok())
+        .or_else(|| {
+            (t.id == DEFAULT_TENANT)
+                .then(|| std::env::var("ARGUS_WEBHOOK_SECRET").ok())
+                .flatten()
+        })
         .filter(|s| !s.is_empty())
 }
 
-fn public(saved: &Webhooks) -> Value {
-    json!({ "outbound": saved.outbound, "secret_set": secret(saved).is_some() })
+fn public(t: &Tenant, saved: &Webhooks) -> Value {
+    let inbound = if t.id == DEFAULT_TENANT {
+        "/api/webhooks/git".to_string()
+    } else {
+        format!("/api/webhooks/git/{}", t.id)
+    };
+    json!({
+        "outbound": saved.outbound,
+        "secret_set": secret(t, saved).is_some(),
+        "inbound": inbound,
+    })
 }
 
-async fn read_webhooks(State(app): State<Shared>) -> ApiResult<Json<Value>> {
-    Ok(Json(public(&webhooks(&app)?)))
+async fn read_webhooks(Extension(t): Extension<Arc<Tenant>>) -> ApiResult<Json<Value>> {
+    Ok(Json(public(&t, &webhooks(&t)?)))
 }
 
 #[derive(Deserialize)]
@@ -233,7 +291,7 @@ struct WebhooksBody {
 }
 
 async fn write_webhooks(
-    State(app): State<Shared>,
+    Extension(t): Extension<Arc<Tenant>>,
     Json(body): Json<WebhooksBody>,
 ) -> ApiResult<Json<Value>> {
     let valid = |u: &str| {
@@ -244,7 +302,7 @@ async fn write_webhooks(
     if body.outbound.len() > MAX_TARGETS || !body.outbound.iter().all(|t| valid(&t.url)) {
         return Err(bad("通知地址需为 http(s) 链接，最多 10 个"));
     }
-    let mut saved = webhooks(&app)?;
+    let mut saved = webhooks(&t)?;
     saved.outbound = body.outbound;
     if let Some(secret) = body.secret {
         if !secret.is_empty() && secret.len() < 16 {
@@ -252,8 +310,8 @@ async fn write_webhooks(
         }
         saved.secret = secret;
     }
-    app.db.save(Kind::Webhooks, "webhooks", &saved)?;
-    Ok(Json(public(&saved)))
+    store_webhooks(&t, &saved)?;
+    Ok(Json(public(&t, &saved)))
 }
 
 /// GitHub signs the body; GitLab sends the shared secret itself as a token.
@@ -317,26 +375,40 @@ async fn receive(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Response> {
-    let secret = secret(&webhooks(&app)?).ok_or_else(|| {
+    accept(&app, DEFAULT_TENANT, &headers, &body)
+}
+
+async fn receive_for(
+    State(app): State<Shared>,
+    UrlPath(tenant): UrlPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Response> {
+    accept(&app, &tenant, &headers, &body)
+}
+
+fn accept(app: &Shared, tenant: &str, headers: &HeaderMap, body: &[u8]) -> ApiResult<Response> {
+    let unconfigured = || {
         ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
             "尚未配置 Webhook 密钥".into(),
         )
-    })?;
-    if !authentic(&secret, &headers, &body) {
+    };
+    let t = app.tenants.get(tenant)?.ok_or_else(unconfigured)?;
+    let secret = secret(&t, &webhooks(&t)?).ok_or_else(unconfigured)?;
+    if !authentic(&secret, headers, body) {
         return Err(ApiError(StatusCode::UNAUTHORIZED, "签名校验失败".into()));
     }
-    let payload: Value = serde_json::from_slice(&body).map_err(|_| bad("请求体不是 JSON"))?;
+    let payload: Value = serde_json::from_slice(body).map_err(|_| bad("请求体不是 JSON"))?;
     let Some((url, reference)) = target(&payload) else {
         return Ok(Json(json!({ "ignored": true })).into_response());
     };
     crate::intake::check_git_url(&url)?;
     let project = crate::intake::redact_url(&url);
     let detail = reference.clone().unwrap_or_default();
-    app.db
-        .audit_append("webhook", "scan.create", &project, &detail)?;
+    t.db.audit_append("webhook", "scan.create", &project, &detail)?;
     let input = Input::Git(url, reference);
-    submit(&app, project, "git", input, Default::default())
+    submit(app, &t, project, "git", input, Default::default())
 }
 
 pub(crate) fn routes() -> Router<Shared> {
@@ -347,4 +419,5 @@ pub(crate) fn routes() -> Router<Shared> {
             get(read_webhooks).put(write_webhooks),
         )
         .route("/api/webhooks/git", post(receive))
+        .route("/api/webhooks/git/{tenant}", post(receive_for))
 }

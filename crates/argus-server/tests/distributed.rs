@@ -241,6 +241,7 @@ fn cluster(name: &str) -> Option<Cluster> {
         nats_url: Some(env("ARGUS_TEST_NATS_URL")?),
         nats_prefix: format!("t{}{name}", std::process::id()),
         s3: test_s3("argus-test"),
+        ..Default::default()
     })
 }
 
@@ -332,4 +333,50 @@ async fn a_job_is_retried_after_a_crash_and_given_up_eventually() {
         assert_eq!(scan["state"], state, "{scan}");
         worker.stop().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn other_tenants_jobs_stay_in_their_tenant() {
+    let Some(cluster) = cluster("tenant") else {
+        return;
+    };
+    let (data, code) = (temp("tenant"), repo("tenant-src"));
+    let app = app(&data, &code, cluster.clone()).await;
+    let body = json!({"id": "acme", "name": "Acme"});
+    let (status, _) = call(&app, "POST", "/api/tenants", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let as_acme = |method: &str, uri: String, body: String| {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "127.0.0.1")
+            .header("x-argus", "1")
+            .header("x-argus-tenant", "acme")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        }
+    };
+    let body = json!({"source": "path", "value": code.to_str().unwrap()});
+    let queued = as_acme("POST", "/api/scans".into(), body.to_string()).await;
+    let id = queued["id"].as_str().unwrap().to_string();
+
+    let worker = start_worker(&data, &cluster);
+    let mut scan = Value::Null;
+    for _ in 0..200 {
+        scan = as_acme("GET", format!("/api/scans/{id}"), String::new()).await;
+        if scan["state"] == "done" || scan["state"] == "failed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(scan["state"], "done", "{scan}");
+    let (status, _) = call(&app, "GET", &format!("/api/scans/{id}"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    worker.stop().await;
 }

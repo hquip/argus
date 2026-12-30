@@ -24,8 +24,14 @@ pub enum Source {
     Demo,
 }
 
+fn default_tenant() -> String {
+    crate::db::DEFAULT_TENANT.into()
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Job {
+    #[serde(default = "default_tenant")]
+    pub tenant: String,
     pub scan_id: String,
     pub source: Source,
     /// Custom rules as YAML, and the ids switched off, as of submission.
@@ -138,9 +144,9 @@ impl Queue {
             .await
     }
 
-    pub async fn finished(&self, scan_id: &str) -> io::Result<()> {
-        self.publish(format!("{}.done", self.prefix), scan_id.into())
-            .await
+    pub async fn finished(&self, tenant: &str, scan_id: &str) -> io::Result<()> {
+        let payload = format!("{tenant}/{scan_id}").into_bytes();
+        self.publish(format!("{}.done", self.prefix), payload).await
     }
 
     pub async fn job_consumer(

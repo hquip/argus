@@ -2,6 +2,7 @@ import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { api, ROLE_LABEL, type Me, type Meta, type Scan } from "./api";
 import { ChangePassword } from "./admin";
+import { TenantSwitcher } from "./governance";
 import { Login } from "./login";
 import { Projects } from "./projects";
 import { RoleContext } from "./session";
@@ -168,7 +169,7 @@ function App({ me }: { me: Me }) {
   );
   const account = me.auth && me.user && (
     <span className="account">
-      {me.user.username} · {ROLE_LABEL[me.user.role]}
+      {me.user.display ?? me.user.username} · {ROLE_LABEL[me.user.role]}
       <button type="button" className="proof-link" onClick={() => api.logout().finally(() => location.reload())}>退出</button>
     </span>
   );
@@ -196,6 +197,7 @@ function App({ me }: { me: Me }) {
               <i className={`dot ${meta ? "bg-ok" : "bg-critical"}`} />
               {engine} · v{meta?.version ?? "—"} · {meta?.online ? "OSV 在线" : "离线"}
             </span>
+            <TenantSwitcher />
             {account}
             {themeToggle}
             {newScan}
@@ -229,6 +231,7 @@ function App({ me }: { me: Me }) {
                 {id ? <><a href="#/scans">扫描任务</a><em>/</em>扫描结果</> : title}
               </h1>
               <div className="actions">
+                <TenantSwitcher />
                 {account}
                 {themeToggle}
                 {newScan}

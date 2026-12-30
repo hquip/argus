@@ -1,7 +1,8 @@
 //! Local accounts, cookie sessions, the role policy and the audit log API.
 
-use crate::db::{chain_intact, hex, Db, Kind};
+use crate::db::{chain_intact, hex, Db, Kind, DEFAULT_TENANT};
 use crate::store::now;
+use crate::tenant::Tenant;
 use crate::{bad, ApiError, ApiResult, Shared};
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
@@ -37,13 +38,45 @@ pub enum Role {
 struct User {
     username: String,
     role: Role,
+    /// Empty for single-sign-on accounts, which cannot log in with a password.
     password_hash: String,
     created_at: u64,
+    /// Tenants this account belongs to; none means the default one.
+    #[serde(default)]
+    tenants: Vec<String>,
+    /// The identity provider that owns this account, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    display: Option<String>,
 }
 
 impl User {
+    /// Administrators of the whole installation manage users and tenants, and
+    /// see every tenant. Other tenants' identity providers cannot create one.
+    fn platform(&self) -> bool {
+        let trusted = match self.source {
+            None => self.tenants.is_empty(),
+            Some(_) => self.tenants == [DEFAULT_TENANT],
+        };
+        self.role == Role::Admin && trusted
+    }
+
+    fn actor(&self) -> Actor {
+        Actor {
+            name: self.username.clone(),
+            role: self.role,
+            platform: self.platform(),
+            tenants: self.tenants.clone(),
+        }
+    }
+
     fn public(&self) -> Value {
-        json!({ "username": self.username, "role": self.role, "created_at": self.created_at })
+        json!({
+            "username": self.username, "role": self.role, "created_at": self.created_at,
+            "tenants": self.tenants, "source": self.source, "display": self.display,
+            "platform": self.platform(),
+        })
     }
 }
 
@@ -59,6 +92,19 @@ struct Session {
 pub struct Actor {
     pub name: String,
     pub role: Role,
+    pub platform: bool,
+    tenants: Vec<String>,
+}
+
+impl Actor {
+    pub fn may_access(&self, tenant: &str) -> bool {
+        self.platform
+            || if self.tenants.is_empty() {
+                tenant == DEFAULT_TENANT
+            } else {
+                self.tenants.iter().any(|t| t == tenant)
+            }
+    }
 }
 
 /// Set on a response to say more in the audit entry than the path does.
@@ -73,7 +119,7 @@ pub struct Auth {
     failures: Mutex<HashMap<String, (u32, u64)>>,
 }
 
-fn random_hex(bytes: usize) -> String {
+pub fn random_hex(bytes: usize) -> String {
     let mut buffer = vec![0u8; bytes];
     OsRng.fill_bytes(&mut buffer);
     hex(&buffer)
@@ -160,6 +206,9 @@ impl Auth {
                 role: Role::Admin,
                 password_hash: hash_password(&password)?,
                 created_at: now(),
+                tenants: vec![],
+                source: None,
+                display: None,
             },
         )?;
         self.db
@@ -188,6 +237,8 @@ impl Auth {
             return Some(Actor {
                 name: "local".into(),
                 role: Role::Admin,
+                platform: true,
+                tenants: vec![],
             });
         }
         let id = session_id(session_token(headers)?);
@@ -198,10 +249,53 @@ impl Auth {
         }
         // the role is read afresh so that demotions apply at once
         let user = self.user(&session.username).ok()??;
-        Some(Actor {
-            name: user.username,
-            role: user.role,
-        })
+        Some(user.actor())
+    }
+
+    /// The `Set-Cookie` value of a new session.
+    fn start_session(&self, user: &User) -> io::Result<String> {
+        let token = random_hex(32);
+        let id = session_id(&token);
+        self.db.save(
+            Kind::Sessions,
+            &id,
+            &Session {
+                id: id.clone(),
+                username: user.username.clone(),
+                expires: now() + SESSION_SECONDS,
+            },
+        )?;
+        Ok(cookie(&token, SESSION_SECONDS))
+    }
+
+    /// Creates or refreshes the account behind a verified external identity and
+    /// signs it in. The name is derived, so it never takes over a local account.
+    pub fn sign_in_external(
+        &self,
+        app: &Shared,
+        tenant: &str,
+        provider: &str,
+        subject: &str,
+        display: &str,
+        role: Role,
+    ) -> io::Result<String> {
+        let digest = Sha256::digest(format!("{provider}\n{tenant}\n{subject}"));
+        let username = format!("sso-{}", hex(&digest[..10]));
+        let _guard = self.users.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = self.user(&username)?;
+        let user = User {
+            username,
+            role,
+            password_hash: String::new(),
+            created_at: previous.map_or_else(now, |u| u.created_at),
+            tenants: vec![tenant.into()],
+            source: Some(provider.into()),
+            display: Some(display.chars().take(128).collect()),
+        };
+        self.db.save(Kind::Users, &user.username, &user)?;
+        let session = self.start_session(&user)?;
+        audit_login(app, &user, provider)?;
+        Ok(session)
     }
 
     fn end_sessions(&self, username: &str) -> io::Result<()> {
@@ -213,14 +307,14 @@ impl Auth {
         Ok(())
     }
 
-    fn locked_out(&self, name: &str) -> bool {
+    pub fn locked_out(&self, name: &str) -> bool {
         let failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
         failures
             .get(name)
             .is_some_and(|&(n, since)| n >= MAX_FAILURES && now() < since + LOCK_SECONDS)
     }
 
-    fn record_failure(&self, name: &str) {
+    pub fn record_failure(&self, name: &str) {
         let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
         failures.retain(|_, v| now() < v.1 + LOCK_SECONDS);
         let entry = failures.entry(name.to_string()).or_insert((0, now()));
@@ -236,11 +330,17 @@ pub fn required(method: &Method, path: &str) -> Option<Role> {
             path,
             "/api/auth/login" | "/api/auth/me" | "/api/meta" | "/api/health" | "/api/webhooks/git"
         )
+        || path.starts_with("/api/webhooks/git/")
+        || path.starts_with("/api/auth/sso/")
     {
         return None;
     }
     if path.starts_with("/api/auth/") {
         return Some(Role::Viewer);
+    }
+    // only administrators decide on waivers
+    if path.starts_with("/api/waivers/") {
+        return Some(Role::Admin);
     }
     if ["/api/settings", "/api/users", "/api/audit"]
         .iter()
@@ -316,24 +416,17 @@ async fn login(State(app): State<Shared>, Json(body): Json<Login>) -> ApiResult<
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&name);
-    let token = random_hex(32);
-    let id = session_id(&token);
-    app.db.save(
-        Kind::Sessions,
-        &id,
-        &Session {
-            id: id.clone(),
-            username: user.username.clone(),
-            expires: now() + SESSION_SECONDS,
-        },
-    )?;
+    let session = app.auth.start_session(&user)?;
+    audit_login(&app, &user, "password")?;
+    Ok(([(header::SET_COOKIE, session)], Json(user.public())).into_response())
+}
+
+/// Recorded where the account works: its first tenant.
+fn audit_login(app: &Shared, user: &User, method: &str) -> io::Result<()> {
+    let tenant = user.tenants.first().map_or(DEFAULT_TENANT, String::as_str);
     app.db
-        .audit_append(&user.username, "login", &user.username, "")?;
-    Ok((
-        [(header::SET_COOKIE, cookie(&token, SESSION_SECONDS))],
-        Json(user.public()),
-    )
-        .into_response())
+        .scoped(tenant)?
+        .audit_append(&user.username, "login", &user.username, method)
 }
 
 async fn logout(State(app): State<Shared>, headers: HeaderMap) -> ApiResult<Response> {
@@ -349,10 +442,16 @@ async fn logout(State(app): State<Shared>, headers: HeaderMap) -> ApiResult<Resp
 
 async fn me(State(app): State<Shared>, headers: HeaderMap) -> Json<Value> {
     let actor = app.auth.identify(&headers);
-    Json(json!({
-        "auth": app.auth.enabled,
-        "user": actor.map(|a| json!({ "username": a.name, "role": a.role })),
-    }))
+    let user = actor.map(|a| {
+        let display = app
+            .auth
+            .user(&a.name)
+            .ok()
+            .flatten()
+            .and_then(|u| u.display);
+        json!({ "username": a.name, "role": a.role, "platform": a.platform, "display": display })
+    });
+    Json(json!({ "auth": app.auth.enabled, "user": user }))
 }
 
 #[derive(Deserialize)]
@@ -391,6 +490,17 @@ struct NewUser {
     username: String,
     password: String,
     role: Role,
+    #[serde(default)]
+    tenants: Vec<String>,
+}
+
+fn check_tenants(app: &Shared, tenants: &[String]) -> ApiResult<()> {
+    for id in tenants {
+        if app.tenants.info(id)?.is_none() {
+            return Err(bad("租户不存在"));
+        }
+    }
+    Ok(())
 }
 
 fn detail(status: StatusCode, text: String) -> Response {
@@ -402,6 +512,7 @@ async fn create_user(State(app): State<Shared>, Json(body): Json<NewUser>) -> Ap
         return Err(bad("用户名需为 2-32 位小写字母、数字、- 或 _"));
     }
     check_password(&body.password)?;
+    check_tenants(&app, &body.tenants)?;
     let _guard = app.auth.users.lock().unwrap_or_else(|e| e.into_inner());
     if app.auth.user(&body.username)?.is_some() {
         return Err(ApiError(StatusCode::CONFLICT, "用户已存在".into()));
@@ -411,6 +522,9 @@ async fn create_user(State(app): State<Shared>, Json(body): Json<NewUser>) -> Ap
         role: body.role,
         password_hash: hash_password(&body.password)?,
         created_at: now(),
+        tenants: body.tenants,
+        source: None,
+        display: None,
     };
     app.db.save(Kind::Users, &user.username, &user)?;
     let text = format!("{} ({:?})", user.username, user.role);
@@ -421,13 +535,14 @@ async fn create_user(State(app): State<Shared>, Json(body): Json<NewUser>) -> Ap
 struct UserChange {
     role: Option<Role>,
     password: Option<String>,
+    tenants: Option<Vec<String>>,
 }
 
 fn other_admin(auth: &Auth, name: &str) -> ApiResult<bool> {
     Ok(auth
         .all_users()?
         .iter()
-        .any(|u| u.role == Role::Admin && u.username != name))
+        .any(|u| u.platform() && u.source.is_none() && u.username != name))
 }
 
 async fn update_user(
@@ -441,14 +556,23 @@ async fn update_user(
         .user(&name)?
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "用户不存在".into()))?;
     let mut changes = vec![name.clone()];
+    let was_platform = user.platform();
+    if let Some(tenants) = body.tenants {
+        check_tenants(&app, &tenants)?;
+        changes.push(format!("租户改为 {}", tenants.join(",")));
+        user.tenants = tenants;
+    }
     if let Some(role) = body.role {
-        if user.role == Role::Admin && role != Role::Admin && !other_admin(&app.auth, &name)? {
-            return Err(bad("至少保留一个管理员"));
-        }
         user.role = role;
         changes.push(format!("角色改为 {role:?}"));
     }
+    if was_platform && !user.platform() && !other_admin(&app.auth, &name)? {
+        return Err(bad("至少保留一个管理员"));
+    }
     if let Some(password) = body.password {
+        if user.source.is_some() {
+            return Err(bad("单点登录账号没有本地口令"));
+        }
         check_password(&password)?;
         user.password_hash = hash_password(&password)?;
         changes.push("重置口令".into());
@@ -467,7 +591,7 @@ async fn delete_user(
         .auth
         .user(&name)?
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "用户不存在".into()))?;
-    if user.role == Role::Admin && !other_admin(&app.auth, &name)? {
+    if user.platform() && !other_admin(&app.auth, &name)? {
         return Err(bad("至少保留一个管理员"));
     }
     app.db.delete(Kind::Users, &name)?;
@@ -475,8 +599,8 @@ async fn delete_user(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn audit_log(State(app): State<Shared>) -> ApiResult<Json<Value>> {
-    let entries = app.db.audit()?;
+async fn audit_log(Extension(tenant): Extension<Arc<Tenant>>) -> ApiResult<Json<Value>> {
+    let entries = tenant.db.audit()?;
     let intact = chain_intact(&entries);
     let total = entries.len();
     let newest: Vec<_> = entries.into_iter().rev().take(500).collect();

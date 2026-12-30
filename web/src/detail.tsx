@@ -6,6 +6,7 @@ import { useLoad } from "./pages";
 import { useTheme } from "./theme";
 import { Card, Empty, Icon, ReachBadge, SeverityBadge, StateBadge } from "./ui";
 import { useRole } from "./session";
+import { Compliance, WaiverPanel } from "./governance";
 
 const KIND_LABEL = { source: "污点源", propagate: "传播", call: "跨函数", sink: "危险点" };
 
@@ -119,6 +120,7 @@ function Detail({ scan, finding, onTriage, onAssessed }: { scan: Scan; finding: 
         </div>
       )}
       {finding.ai && <AiCard ai={finding.ai} />}
+      <WaiverPanel scan={scan} finding={finding} onChange={onAssessed} />
 
       {finding.reachability && (
         <div className="reach-panel">
@@ -211,6 +213,8 @@ function Findings({ scan, reload, hide, setHide }: { scan: Scan; reload: () => v
   const [selected, setSelected] = useState<string>("");
   const [error, setError] = useState("");
   const [onlyNew, setOnlyNew] = useState(false);
+  const [onlyWaived, setOnlyWaived] = useState(false);
+  const waived = all.filter((f) => f.waiver?.status === "approved").length;
   const fresh = onlyNew && !!scan.diff;
 
   const shown = useMemo(() => {
@@ -220,11 +224,12 @@ function Findings({ scan, reload, hide, setHide }: { scan: Scan; reload: () => v
         (!severity || f.severity === severity) &&
         !(hide && f.reachability === "unreachable") &&
         (!fresh || f.diff === "new") &&
+        (!onlyWaived || !waived || f.waiver?.status === "approved") &&
         (!category || f.category === category) &&
         (!status || f.status === status) &&
         (!q || `${f.title} ${f.file} ${f.rule_id} ${f.cwe}`.toLowerCase().includes(q)),
     );
-  }, [all, severity, category, status, query, hide, fresh]);
+  }, [all, severity, category, status, query, hide, fresh, onlyWaived, waived]);
 
   // taint findings carry the richest evidence, so lead with the first of them
   const current = shown.find((f) => f.fingerprint === selected) ?? shown.find((f) => f.category === "taint") ?? shown[0];
@@ -260,6 +265,9 @@ function Findings({ scan, reload, hide, setHide }: { scan: Scan; reload: () => v
               仅看新增 <b>{scan.diff.new.length}</b>
             </button>
           )}
+          <button className={onlyWaived && waived ? "on" : ""} aria-pressed={onlyWaived} disabled={!waived} onClick={() => setOnlyWaived(!onlyWaived)}>
+            已豁免 <b>{waived}</b>
+          </button>
         </div>
         <select value={category} onChange={(e) => setCategory(e.target.value as Category | "")} aria-label="检测来源">
           <option value="">全部来源</option>
@@ -293,6 +301,7 @@ function Findings({ scan, reload, hide, setHide }: { scan: Scan; reload: () => v
                 {f.diff === "new" && <span className="tag diff-new">新增</span>}
                 {f.incremental && <span className="tag inc">增量</span>}
                 {f.reachability && <ReachBadge value={f.reachability} />}
+                {f.waiver && <span className={`waiver-state ws-${f.waiver.status}`}>{f.waiver.status === "approved" ? "已豁免" : "待审批"}</span>}
                 {f.status !== "open" && <span className={`tag st-${f.status}`}>{STATUS_LABEL[f.status]}</span>}
               </span>
             </button>
@@ -409,6 +418,7 @@ function Comparison({ scan }: { scan: Scan }) {
       {gate && (
         <span className={`gate ${gate.passed ? "passed" : "failed"}`}>
           质量门禁{gate.passed ? "通过" : `未通过：${gate.reasons.join("；")}`}
+          {!!gate.waived && `（已豁免 ${gate.waived} 项）`}
         </span>
       )}
       {diff ? (
@@ -442,7 +452,7 @@ export function ScanDetail({ id }: { id: string }) {
   const [baselineError, setBaselineError] = useState("");
   const load = useCallback(() => api.scan(id), [id]);
   const { data: scan, error, reload } = useLoad(load, (s) => s.state === "queued" || s.state === "running");
-  const [tab, setTab] = useState<"findings" | "deps">("findings");
+  const [tab, setTab] = useState<"findings" | "deps" | "compliance">("findings");
   const [hide, setHide] = useState(false);
   const [batching, setBatching] = useState(false);
   const [batch, setBatch] = useState<{ error: boolean; text: string }>();
@@ -531,8 +541,9 @@ export function ScanDetail({ id }: { id: string }) {
           <div className="tabs">
             <button className={tab === "findings" ? "on" : ""} onClick={() => setTab("findings")}>发现 <b>{scan.total}</b></button>
             <button className={tab === "deps" ? "on" : ""} onClick={() => setTab("deps")}>依赖 <b>{scan.dependencies?.length ?? 0}</b></button>
+            <button className={tab === "compliance" ? "on" : ""} onClick={() => setTab("compliance")}>合规</button>
           </div>
-          {tab === "findings" ? <Findings scan={scan} reload={reload} hide={hide} setHide={setHide} /> : <Dependencies scan={scan} hide={hide} setHide={setHide} />}
+          {tab === "compliance" ? <Compliance scanId={scan.id} /> : tab === "findings" ? <Findings scan={scan} reload={reload} hide={hide} setHide={setHide} /> : <Dependencies scan={scan} hide={hide} setHide={setHide} />}
         </>
       )}
     </div>

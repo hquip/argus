@@ -2,8 +2,10 @@
 
 use crate::auth::AuditDetail;
 use crate::db::{Db, Kind};
+use crate::secrets::Vault;
 use crate::store::{now, valid_id};
-use crate::{bad, find, ApiError, ApiResult, App, Shared};
+use crate::tenant::Tenant;
+use crate::{bad, find, ApiError, ApiResult, Shared};
 use argus_engine::{Category, Finding, ScanResult, Severity};
 use axum::extract::{Extension, Path as UrlPath, State};
 use axum::http::StatusCode;
@@ -153,6 +155,9 @@ pub type Opinions = BTreeMap<String, Opinion>;
 
 pub struct Ai {
     db: Arc<Db>,
+    vault: Vault,
+    /// Binds the stored key to this tenant.
+    context: String,
     settings: Mutex<Settings>,
     /// Serialises updates of the per-scan opinion records.
     writes: Mutex<()>,
@@ -163,13 +168,30 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Ai {
-    pub fn open(db: Arc<Db>) -> io::Result<Ai> {
-        let settings = db.load(Kind::AiSettings, "ai")?.unwrap_or_default();
-        Ok(Ai {
+    pub fn open(db: Arc<Db>, vault: Vault, tenant: &str) -> io::Result<Ai> {
+        let context = format!("{tenant}/ai.api_key");
+        let stored: Option<Settings> = db.load(Kind::AiSettings, "ai")?;
+        let exists = stored.is_some();
+        let mut settings = stored.unwrap_or_default();
+        settings.api_key = vault.open(&context, &settings.api_key)?;
+        let ai = Ai {
             db,
+            vault,
+            context,
             settings: Mutex::new(settings),
             writes: Mutex::new(()),
-        })
+        };
+        // encrypt what was stored before a master key was configured
+        if exists && ai.vault.enabled() {
+            ai.persist(&ai.settings())?;
+        }
+        Ok(ai)
+    }
+
+    fn persist(&self, settings: &Settings) -> io::Result<()> {
+        let mut sealed = settings.clone();
+        sealed.api_key = self.vault.seal(&self.context, &settings.api_key)?;
+        self.db.save(Kind::AiSettings, "ai", &sealed)
     }
 
     fn settings(&self) -> Settings {
@@ -188,9 +210,9 @@ impl Ai {
     }
 
     /// Stores one opinion unless the scan has been deleted meanwhile.
-    fn save(&self, app: &App, scan: &str, fp: &str, opinion: &Opinion) -> io::Result<()> {
+    fn save(&self, t: &Tenant, scan: &str, fp: &str, opinion: &Opinion) -> io::Result<()> {
         let _guard = lock(&self.writes);
-        if app.store.get(scan).is_none() {
+        if t.store.get(scan).is_none() {
             return Ok(());
         }
         let mut all = self.opinions(scan);
@@ -351,7 +373,7 @@ fn prompt(result: &ScanResult, finding: &Finding) -> String {
 
 /// Asks the model about one finding and stores the answer.
 fn assess(
-    app: &App,
+    t: &Tenant,
     settings: &Settings,
     scan: &str,
     result: &ScanResult,
@@ -368,8 +390,7 @@ fn assess(
         message: "模型没有按要求返回 JSON 研判结果，请重试或更换模型".into(),
         fatal: false,
     })?;
-    app.ai
-        .save(app, scan, &finding.fingerprint, &opinion)
+    t.ai.save(t, scan, &finding.fingerprint, &opinion)
         .map_err(|e| Failure {
             message: format!("保存研判结果失败：{e}"),
             fatal: true,
@@ -385,17 +406,17 @@ pub(crate) fn routes() -> Router<Shared> {
         .route("/api/scans/{id}/findings/{finding}/ai-triage", post(single))
 }
 
-async fn read_settings(State(app): State<Shared>) -> Json<Value> {
-    Json(app.ai.settings().public())
+async fn read_settings(Extension(t): Extension<Arc<Tenant>>) -> Json<Value> {
+    Json(t.ai.settings().public())
 }
 
 async fn write_settings(
-    State(app): State<Shared>,
+    Extension(t): Extension<Arc<Tenant>>,
     Json(body): Json<SettingsBody>,
 ) -> ApiResult<Response> {
-    let mut current = lock(&app.ai.settings);
+    let mut current = lock(&t.ai.settings);
     let next = current.merged(body).map_err(bad)?;
-    app.ai.db.save(Kind::AiSettings, "ai", &next)?;
+    t.ai.persist(&next)?;
     *current = next;
     let public = current.public();
     let detail = AuditDetail(format!(
@@ -428,16 +449,16 @@ async fn blocking<T: Send + 'static>(
 /// Tries the given (possibly unsaved) settings with a minimal request.
 async fn test_settings(
     State(app): State<Shared>,
+    Extension(t): Extension<Arc<Tenant>>,
     Json(body): Json<SettingsBody>,
 ) -> ApiResult<Json<Value>> {
-    let settings = app
-        .ai
-        .settings()
-        .merged(SettingsBody {
-            enabled: Some(true),
-            ..body
-        })
-        .map_err(bad)?;
+    let settings =
+        t.ai.settings()
+            .merged(SettingsBody {
+                enabled: Some(true),
+                ..body
+            })
+            .map_err(bad)?;
     let model = settings.model.clone();
     let reply = blocking(&app, move || {
         chat(
@@ -451,8 +472,8 @@ async fn test_settings(
     Ok(Json(json!({ "model": model, "reply": reply })))
 }
 
-fn enabled(app: &App) -> ApiResult<Settings> {
-    let settings = app.ai.settings();
+fn enabled(t: &Tenant) -> ApiResult<Settings> {
+    let settings = t.ai.settings();
     if !settings.enabled {
         return Err(bad(
             "AI 研判未启用，请先在「设置 / AI 配置」中配置并启用模型接口",
@@ -461,9 +482,9 @@ fn enabled(app: &App) -> ApiResult<Settings> {
     Ok(settings)
 }
 
-fn result_of(app: &App, id: &str) -> ApiResult<ScanResult> {
-    find(app, id)?;
-    app.store.result(id).map_err(|e| match e.kind() {
+fn result_of(t: &Tenant, id: &str) -> ApiResult<ScanResult> {
+    find(t, id)?;
+    t.store.result(id).map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => bad("扫描尚未完成"),
         _ => e.into(),
     })
@@ -471,17 +492,18 @@ fn result_of(app: &App, id: &str) -> ApiResult<ScanResult> {
 
 async fn single(
     State(app): State<Shared>,
+    Extension(t): Extension<Arc<Tenant>>,
     UrlPath((id, fingerprint)): UrlPath<(String, String)>,
 ) -> ApiResult<Json<Opinion>> {
-    let result = result_of(&app, &id)?;
+    let result = result_of(&t, &id)?;
     let finding = result
         .findings
         .iter()
         .find(|f| f.fingerprint == fingerprint)
         .cloned()
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "发现项不存在".into()))?;
-    let settings = enabled(&app)?;
-    let worker = app.clone();
+    let settings = enabled(&t)?;
+    let worker = t.clone();
     blocking(&app, move || {
         assess(&worker, &settings, &id, &result, &finding)
     })
@@ -514,10 +536,10 @@ fn rank(s: Severity) -> u8 {
 }
 
 /// Critical and high code findings that nobody, human or model, has judged yet.
-fn candidates(app: &App, id: &str, result: &ScanResult) -> ApiResult<Vec<Finding>> {
-    let project = find(app, id)?.project;
-    let human = app.store.triage(&project);
-    let done = app.ai.opinions(id);
+fn candidates(t: &Tenant, id: &str, result: &ScanResult) -> ApiResult<Vec<Finding>> {
+    let project = find(t, id)?.project;
+    let human = t.store.triage(&project);
+    let done = t.ai.opinions(id);
     let mut out: Vec<Finding> = result
         .findings
         .iter()
@@ -535,7 +557,7 @@ fn candidates(app: &App, id: &str, result: &ScanResult) -> ApiResult<Vec<Finding
 }
 
 fn run_batch(
-    app: &App,
+    t: &Tenant,
     settings: &Settings,
     id: &str,
     result: &ScanResult,
@@ -552,7 +574,7 @@ fn run_batch(
         let outcomes: Vec<_> = std::thread::scope(|scope| {
             let workers: Vec<_> = chunk
                 .iter()
-                .map(|f| scope.spawn(move || assess(app, settings, id, result, f)))
+                .map(|f| scope.spawn(move || assess(t, settings, id, result, f)))
                 .collect();
             workers.into_iter().map(|w| w.join()).collect()
         });
@@ -577,16 +599,17 @@ fn run_batch(
 
 async fn batch(
     State(app): State<Shared>,
+    Extension(t): Extension<Arc<Tenant>>,
     UrlPath(id): UrlPath<String>,
     Json(body): Json<BatchBody>,
 ) -> ApiResult<Json<BatchReport>> {
-    let result = result_of(&app, &id)?;
-    let settings = enabled(&app)?;
+    let result = result_of(&t, &id)?;
+    let settings = enabled(&t)?;
     let limit = body.limit.unwrap_or(DEFAULT_BATCH).clamp(1, MAX_BATCH);
-    let mut queue = candidates(&app, &id, &result)?;
+    let mut queue = candidates(&t, &id, &result)?;
     let eligible = queue.len();
     queue.truncate(limit);
-    let worker = app.clone();
+    let worker = t.clone();
     let (done, failed, error) = blocking(&app, move || {
         run_batch(&worker, &settings, &id, &result, &queue)
     })

@@ -25,6 +25,7 @@ pub struct Incremental {
 pub struct Task<'a> {
     pub data_dir: &'a Path,
     pub id: &'a str,
+    pub tenant: &'a str,
     pub rules: RuleSet,
     pub online: bool,
     pub incremental: Incremental,
@@ -85,7 +86,7 @@ pub fn run(
     stage("保存结果");
     let snapshot = std::mem::take(&mut result.snapshot);
     let stored = objects::pack(&snapshot)
-        .and_then(|data| objects.put(&objects::snapshot_key(task.id), &data));
+        .and_then(|data| objects.put(&objects::snapshot_key(task.tenant, task.id), &data));
     if let Err(e) = stored {
         eprintln!("error: cannot archive the source of scan {}: {e}", task.id);
         result.warnings.push("源码快照归档失败".into());

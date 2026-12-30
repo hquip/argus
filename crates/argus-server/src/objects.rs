@@ -197,12 +197,21 @@ impl Objects {
     }
 }
 
-pub fn input_key(scan: &str) -> String {
-    format!("inputs/{scan}")
+/// The default tenant keeps the keys from before there were tenants.
+fn scoped(tenant: &str, key: String) -> String {
+    if tenant == crate::db::DEFAULT_TENANT {
+        key
+    } else {
+        format!("tenants/{tenant}/{key}")
+    }
 }
 
-pub fn snapshot_key(scan: &str) -> String {
-    format!("snapshots/{scan}.tar.gz")
+pub fn input_key(tenant: &str, scan: &str) -> String {
+    scoped(tenant, format!("inputs/{scan}"))
+}
+
+pub fn snapshot_key(tenant: &str, scan: &str) -> String {
+    scoped(tenant, format!("snapshots/{scan}.tar.gz"))
 }
 
 /// A `.tar.gz` of relative paths and their contents.

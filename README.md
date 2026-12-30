@@ -100,7 +100,15 @@ pattern 规则用 `pattern`（逐行正则）和可选的 `pattern-not`。
 - **Git Webhook**：`POST /api/webhooks/git`。GitHub 校验 `X-Hub-Signature-256`，GitLab 校验 `X-Gitlab-Token`；外部访问的域名需用 `--allow-host` 放行。结果不会回写到 GitHub / GitLab。
 - **Docker Compose**（含 PostgreSQL）：`docker compose up --build`（定义在 `deploy/docker-compose.yml`）。
 
-PostgreSQL 连接暂不支持 TLS；同一数据库只支持一个 Argus 服务端（Worker 可以有多个）；切换存储不会迁移已有数据。
+PostgreSQL TLS 按 libpq 语义设置 `sslmode=disable|prefer|require|verify-ca|verify-full`（默认 `prefer`），自建 CA 用连接串 `sslrootcert` 或环境变量 `PGSSLROOTCERT` 指定。同一数据库只支持一个 Argus 服务端（Worker 可以有多个）；切换存储不会迁移已有数据。
+
+## 企业治理与合规
+
+- **多租户**：项目、扫描、发现、规则、豁免、AI / Webhook / 单点登录设置和审计日志按租户隔离，默认租户开箱即用。平台管理员在「设置 → 租户」创建和停用租户，顶栏切换；API 用 `x-argus-tenant` 请求头指定。非默认租户的 Git Webhook 地址为 `/api/webhooks/git/{租户}`。`--allow-path` 是服务器级设置，对所有租户生效。
+- **单点登录**（需 `ARGUS_AUTH_ENABLED=true`）：「设置 → 单点登录」配置 OIDC（授权码 + PKCE，ID Token 支持 RS256 / ES256）、SAML 2.0（SP 元数据与 ACS，要求断言签名、不支持加密断言）和 LDAP（绑定 / 查询）。非默认租户的登录页为 `/?tenant={租户}`。
+- **豁免审批**：审计员在问题详情申请（问题 / 规则 / 项目范围，必填到期日），管理员在「设置 → 豁免审批」处理；生效中的豁免不计入质量门禁，到期自动失效，状态变化写入审计日志。
+- **合规报告**：扫描页「合规」按 OWASP Top 10:2021 与等保 2.0（GB/T 22239-2019）控制项汇总，可导出可打印的 HTML。结果仅反映静态扫描能发现的问题，不能替代正式测评。
+- **密钥静态加密**：设置 `ARGUS_MASTER_KEY`（至少 16 个字符，建议 `openssl rand -base64 32`）后，AI API Key、Webhook 密钥与地址、OIDC Client Secret、LDAP 绑定口令以 AES-256-GCM 存储，已有明文在启动时加密。丢失或更换该值后这些数据无法解密，服务会拒绝启动。
 
 ## 增量扫描
 
