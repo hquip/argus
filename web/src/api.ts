@@ -691,16 +691,19 @@ export interface ManualFinding {
 }
 
 export type GadgetChain = {
+  from_source: boolean;
   entry: string;
   sink: string;
   category: string;
   severity: Severity;
-  steps: { class: string; method: string; origin: string }[];
+  steps: { class: string; method: string; origin: string; line?: number }[];
   remediation: string;
 };
 
 export const api = {
   gadgets: (scan: string) => request<{ chains: GadgetChain[] }>(`/api/scans/${scan}/gadgets`),
+  gadgetSource: (scan: string, step: { origin: string; class: string; method: string }, call: string) =>
+    request<{ path: string; line: number }>(`/api/scans/${scan}/gadgets/source?${new URLSearchParams({ origin: step.origin, class: step.class, method: step.method, call })}`),
   files: (scan: string) => request<string[]>(`/api/scans/${scan}/files`),
   file: (scan: string, path: string) => request<{ content: string }>(`/api/scans/${scan}/file?${new URLSearchParams({ path })}`),
   search: (scan: string, q: { q: string; regex: boolean; case_sensitive: boolean; path_glob: string }) =>

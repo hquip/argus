@@ -74,6 +74,8 @@ pub(crate) fn sources(app: &Shared, t: &Tenant, id: &str) -> io::Result<Vec<(Str
     if let Some(data) = app.objects.get(&objects::snapshot_key(&t.id, id))? {
         files.extend(objects::unpack_all(&data)?);
     }
+    // bytecode kept for opening call chains is not source
+    files.retain(|path, _| !path.ends_with(argus_engine::BYTECODE));
     Ok(files.into_iter().collect())
 }
 

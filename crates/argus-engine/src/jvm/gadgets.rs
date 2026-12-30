@@ -3,6 +3,7 @@
 //! loaded, instantiated or serialized.
 
 use super::classfile::{self, Reader};
+use super::entry::Exit;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read};
@@ -13,6 +14,10 @@ const MAX_CHAINS: usize = 200;
 const MAX_VISITS: usize = 2_000_000;
 const MAX_CLASSES: usize = 60_000;
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_NESTING: usize = 3;
+const MAX_ENTRIES: usize = 500_000;
+const MAX_ARCHIVE: u64 = 128 * 1024 * 1024;
+const MAX_CLASS: u64 = 4 * 1024 * 1024;
 
 const ACC_STATIC: u16 = 0x0008;
 
@@ -22,11 +27,18 @@ pub struct ChainStep {
     pub method: String,
     /// The archive or directory entry the class was read from.
     pub origin: String,
+    /// Set for project source steps: the line that makes the next call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Chain {
-    /// The method deserialization reaches on its own.
+    /// Starts at a request or service method in project source, not at a
+    /// deserialization callback.
+    #[serde(default)]
+    pub from_source: bool,
+    /// The method deserialization or a caller reaches first.
     pub entry: String,
     pub sink: String,
     pub category: String,
@@ -61,6 +73,9 @@ struct Type {
 pub struct Hierarchy {
     types: BTreeMap<String, Type>,
     bytes: u64,
+    entries: usize,
+    /// Where to keep class bytes for [`Hierarchy::class_bytes`].
+    data: HashMap<String, Vec<u8>>,
     pub truncated: bool,
 }
 
@@ -123,6 +138,37 @@ fn magic(name: &str, desc: &str) -> bool {
             | ("finalize", "()V")
     ) || name == "compareTo" && desc.ends_with(")I")
         || name == "compare" && desc.ends_with(")I")
+}
+
+/// Parameters a method descriptor declares.
+fn arguments(desc: &str) -> usize {
+    let mut chars = desc.chars().skip(1);
+    let mut count = 0;
+    while let Some(c) = chars.next() {
+        match c {
+            ')' => break,
+            '[' => continue,
+            'L' => {
+                chars.find(|c| *c == ';');
+            }
+            _ => {}
+        }
+        count += 1;
+    }
+    count
+}
+
+fn ranked(mut chains: Vec<Chain>) -> Vec<Chain> {
+    chains.sort_by_key(|c| {
+        let rank = match c.severity.as_str() {
+            "critical" => 0,
+            "high" => 1,
+            _ => 2,
+        };
+        (rank, c.steps.len(), c.entry.clone(), c.sink.clone())
+    });
+    chains.truncate(MAX_CHAINS);
+    chains
 }
 
 fn dotted(name: &str) -> String {
@@ -199,30 +245,56 @@ impl Hierarchy {
             return;
         };
         for i in 0..zip.len() {
+            self.entries += 1;
+            if self.entries > MAX_ENTRIES || self.bytes >= MAX_BYTES {
+                self.truncated = true;
+                return;
+            }
             let Ok(mut entry) = zip.by_index(i) else {
                 continue;
             };
             let name = entry.name().to_string();
-            let nested = depth == 0 && (name.ends_with(".jar") || name.ends_with(".war"));
+            let nested = name.ends_with(".jar") || name.ends_with(".war");
             if !(nested || name.ends_with(".class")) {
                 continue;
             }
+            if nested && depth >= MAX_NESTING {
+                self.truncated = true;
+                continue;
+            }
+            // counted as read, whatever size the archive claims
+            let limit = if nested { MAX_ARCHIVE } else { MAX_CLASS };
+            let limit = limit.min(MAX_BYTES - self.bytes);
             let mut body = Vec::new();
-            let limit = MAX_BYTES.saturating_sub(self.bytes);
-            if (&mut entry).take(limit).read_to_end(&mut body).is_err() {
+            if (&mut entry).take(limit + 1).read_to_end(&mut body).is_err() {
                 continue;
             }
             self.bytes += body.len() as u64;
-            if self.bytes >= MAX_BYTES {
+            if body.len() as u64 > limit {
                 self.truncated = true;
-                return;
+                continue;
             }
             if nested {
-                self.take(&name, &body, depth + 1);
+                self.take(&format!("{origin}!/{name}"), &body, depth + 1);
             } else {
                 self.class(origin, &body);
             }
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.types.is_empty()
+    }
+
+    /// Whether the bytecode has this class, by dotted name.
+    pub fn contains(&self, class: &str) -> bool {
+        self.types.contains_key(&class.replace('.', "/"))
+    }
+
+    /// The bytes and origin of a class a chain names, by dotted name.
+    pub fn class_bytes(&self, class: &str) -> Option<(&str, &[u8])> {
+        let name = class.replace('.', "/");
+        Some((&self.types.get(&name)?.origin, self.data.get(&name)?))
     }
 
     fn class(&mut self, origin: &str, data: &[u8]) {
@@ -247,6 +319,9 @@ impl Hierarchy {
                     .unwrap_or_default(),
             })
             .collect();
+        if !self.types.contains_key(&class.name) {
+            self.data.insert(class.name.clone(), data.to_vec());
+        }
         self.types.entry(class.name.clone()).or_insert(Type {
             parent: class.parent.clone(),
             interfaces: class.interfaces.clone(),
@@ -291,8 +366,7 @@ impl Hierarchy {
         None
     }
 
-    /// Chains from deserialization callbacks to dangerous calls, shortest first.
-    pub fn chains(&self) -> Vec<Chain> {
+    fn graph(&self) -> (HashMap<&str, Vec<&str>>, HashSet<&str>) {
         let mut subtypes: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut serializable = HashSet::new();
         for name in self.types.keys() {
@@ -308,6 +382,12 @@ impl Hierarchy {
                 }
             }
         }
+        (subtypes, serializable)
+    }
+
+    /// Chains from deserialization callbacks to dangerous calls, shortest first.
+    pub fn chains(&self) -> Vec<Chain> {
+        let (subtypes, serializable) = self.graph();
         let mut out = Vec::new();
         let mut visits = 0;
         for (name, class) in &self.types {
@@ -322,19 +402,66 @@ impl Hierarchy {
                 if !entry || method.access & ACC_STATIC != 0 {
                     continue;
                 }
-                self.search((name, i), &subtypes, &serializable, &mut visits, &mut out);
+                let entry = (name.as_str(), i);
+                self.search(entry, &subtypes, &serializable, &mut visits, &mut out);
             }
         }
-        out.sort_by_key(|c| {
-            let rank = match c.severity.as_str() {
-                "critical" => 0,
-                "high" => 1,
-                _ => 2,
+        ranked(out)
+    }
+
+    /// Chains that start in project source and end in a dangerous call that a
+    /// method of the bytecode makes.
+    pub(super) fn source_chains(&self, exits: Vec<Exit>) -> Vec<Chain> {
+        let (subtypes, serializable) = self.graph();
+        let mut out = Vec::new();
+        let mut visits = 0;
+        let mut seen = HashSet::new();
+        for exit in exits {
+            let Some((class, _)) = self.types.get_key_value(&exit.class) else {
+                continue;
             };
-            (rank, c.steps.len(), c.entry.clone(), c.sink.clone())
-        });
-        out.truncate(MAX_CHAINS);
-        out
+            let below = subtypes.get(class.as_str()).into_iter().flatten().copied();
+            let mut at = Some(class.as_str());
+            let above = std::iter::from_fn(|| {
+                let here = at?;
+                at = self.types.get(here).map(|t| t.parent.as_str());
+                Some(here)
+            });
+            let mut targets = Vec::new();
+            for owner in above.take(32).chain(below.take(MAX_TARGETS)) {
+                let Some((owner, t)) = self.types.get_key_value(owner) else {
+                    continue;
+                };
+                for (i, m) in t.methods.iter().enumerate() {
+                    if m.name == exit.method
+                        && arguments(&m.desc) == exit.arguments
+                        && !m.calls.is_empty()
+                    {
+                        targets.push((owner.as_str(), i));
+                    }
+                }
+            }
+            for target in targets {
+                let mut found = Vec::new();
+                self.search(target, &subtypes, &serializable, &mut visits, &mut found);
+                for mut chain in found {
+                    let entry = format!("{}.{}", exit.steps[0].class, exit.steps[0].method);
+                    if !seen.insert((entry.clone(), chain.category.clone())) {
+                        continue;
+                    }
+                    let mut steps = exit.steps.clone();
+                    steps.append(&mut chain.steps);
+                    chain.steps = steps;
+                    chain.entry = entry;
+                    chain.from_source = true;
+                    chain.remediation =
+                        "确认入口参数能否影响该调用；在入口处按白名单校验，并升级或替换该依赖。"
+                            .into();
+                    out.push(chain);
+                }
+            }
+        }
+        ranked(out)
     }
 
     fn search<'a>(
@@ -371,11 +498,13 @@ impl Hierarchy {
                                 class: dotted(c),
                                 method: self.types[c].methods[m].name.clone(),
                                 origin: self.types[c].origin.clone(),
+                                line: None,
                             });
                             at = parent[&(c, m)].0;
                         }
                         steps.reverse();
                         out.push(Chain {
+                            from_source: false,
                             entry: format!("{}.{}", steps[0].class, steps[0].method),
                             sink: called,
                             category: category.into(),

@@ -112,3 +112,42 @@ fn class_files_are_analysed_next_to_sources_and_dependencies() {
     assert_eq!(result.decompiler_used, None);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn nesting_is_followed_only_so_far() {
+    let root = std::env::temp_dir().join(format!("argus-nest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("Job.java"),
+        "class Job implements java.io.Serializable { String c;\n\
+         public int hashCode() { try { Runtime.getRuntime().exec(c); } catch (Exception e) {} return 0; } }\n",
+    )
+    .unwrap();
+    let chains = |levels: usize| {
+        let mut script =
+            "rm -rf out deep && mkdir deep && javac -d out Job.java && jar cf deep/0.jar -C out ."
+                .to_string();
+        for i in 1..=levels {
+            let previous = i - 1;
+            script += &format!(
+                " && cd deep && jar cf {i}.jar {previous}.jar && rm {previous}.jar && cd .."
+            );
+        }
+        let built = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .current_dir(&root)
+            .status()
+            .is_ok_and(|s| s.success());
+        built.then(|| {
+            let result = scan(&root.join("deep"), Options::default()).unwrap();
+            let warned = result.warnings.iter().any(|w| w.contains("调用链分析上限"));
+            (result.gadgets.len(), warned)
+        })
+    };
+    if let Some(found) = chains(3) {
+        assert_eq!(found, (1, false));
+        assert_eq!(chains(4), Some((0, true)));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

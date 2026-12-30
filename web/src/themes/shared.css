@@ -511,5 +511,7 @@
   .gadget ol { margin: 10px 0; padding-left: 28px; }
   .gadget li { padding: 2px 0; }
   .gadget li span { margin-left: 8px; color: var(--muted); }
+  .gadget li button { background: none; border: 0; cursor: pointer; color: var(--text); text-align: left; }
+  .gadget li button:hover code { text-decoration: underline; }
   .gadget li.sink code { color: var(--critical); }
 }

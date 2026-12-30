@@ -230,6 +230,9 @@ cpg.literal.regex("(?i)select .* from")
 ## 反序列化调用链与跨文件关联
 
 - 扫描目录或上传件中的 `.class` / `jar` / `war`（含内嵌依赖包）会做类层次分析，从反序列化回调（`readObject`、`readResolve`、`hashCode`、`equals`、`toString`、`compareTo`、`InvocationHandler.invoke` 等）追踪到命令执行、JNDI、脚本执行、反射等敏感调用。结果在扫描详情的「反序列化链」页，或 `GET /api/scans/{id}/gadgets`。链是过近似的静态可达性（深度 8、每个虚调用最多 24 个实现），不代表可利用；Argus 不生成利用载荷。
+- 嵌套归档最多展开 3 层（如 fat JAR 的 `BOOT-INF/lib/*.jar`、WAR 的 `WEB-INF/lib/*.jar`），超出上限时扫描给出提示。
+- 项目源码中的 `@*Mapping` 接口方法和 `@Service` 公有方法，如果经源码调用进入字节码并到达敏感调用，会以「源码入口」链列出。这是调用可达性，不分析参数能否影响该调用；仅有字节码（没有源码）的上传不产生这类链。
+- 点击链上节点在代码工作台打开源码；字节码节点在打开时反编译（离线）。扫描时只保留链上出现的类（合计最多 4 MB），原始归档不保留。
 - 污点分析按类层次分派接口调用，优先 Spring Bean 实现；MyBatis Mapper 接口方法与同名 XML 语句中的 `${}` 相连；常量字符串反射调用按目标方法处理。
 - 带白名单的 `resolveClass` / `ObjectInputFilter` 不再报告反序列化问题，仅黑名单的会单独报告；限定基类的 Jackson `PolymorphicTypeValidator` 同样视为已防护。
 

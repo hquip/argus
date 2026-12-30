@@ -5,6 +5,7 @@
 use crate::auth::Actor;
 use crate::debugger::sources;
 use crate::evidence;
+use crate::objects;
 use crate::store::{self, Bookmark, ScanState};
 use crate::tenant::Tenant;
 use crate::{bad, find, ApiError, ApiResult, AuditDetail, Shared};
@@ -57,6 +58,7 @@ pub(crate) fn routes() -> Router<Shared> {
         .route("/api/scans/{id}/search", get(search))
         .route("/api/scans/{id}/symbols", get(symbols))
         .route("/api/scans/{id}/navigate", get(navigate))
+        .route("/api/scans/{id}/gadgets/source", get(step_source))
         .route(
             "/api/scans/{id}/bookmarks",
             get(bookmarks).post(add_bookmark).delete(delete_bookmark),
@@ -112,12 +114,85 @@ async fn file(
     UrlPath(id): UrlPath<String>,
     Query(q): Query<FileQuery>,
 ) -> ApiResult<Json<Value>> {
+    if q.path.starts_with(argus_engine::VIRTUAL) {
+        let content = decompiled(app, t, id, q.path.clone()).await?;
+        return Ok(Json(json!({ "path": q.path, "content": content })));
+    }
     let path = q.path.clone();
     let found = with_sources(app, t, id, move |files| {
         Ok(files.into_iter().find(|f| f.0 == path))
     });
     let (path, content) = found.await?.ok_or_else(|| missing("文件"))?;
     Ok(Json(json!({ "path": path, "content": content })))
+}
+
+/// Decompiles, on request, a class that a call chain goes through.
+async fn decompiled(app: Shared, t: Arc<Tenant>, id: String, path: String) -> ApiResult<String> {
+    if find(&t, &id)?.state != ScanState::Done {
+        return Err(bad("扫描尚未完成"));
+    }
+    let stem = path.strip_suffix(".java").unwrap_or(&path);
+    let stored = format!("{stem}{}", argus_engine::BYTECODE);
+    let source = tokio::task::spawn_blocking(move || {
+        let Some(data) = app.objects.get(&objects::snapshot_key(&t.id, &id))? else {
+            return Ok(None);
+        };
+        let hex = objects::read_packed(&data, &stored)?;
+        Ok::<_, io::Error>(hex.and_then(|h| argus_engine::decompile_class(&h)))
+    });
+    let source = source
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))??;
+    let source = source.ok_or_else(|| missing("反编译源码"))?;
+    Ok(argus_engine::redact(&source))
+}
+
+#[derive(Deserialize)]
+struct StepQuery {
+    origin: String,
+    class: String,
+    method: String,
+    /// The method this one calls next, which tells overloads apart.
+    #[serde(default)]
+    call: String,
+}
+
+/// Where a bytecode step of a chain is in its decompiled source.
+async fn step_source(
+    State(app): State<Shared>,
+    Extension(t): Extension<Arc<Tenant>>,
+    UrlPath(id): UrlPath<String>,
+    Query(q): Query<StepQuery>,
+) -> ApiResult<Json<Value>> {
+    let path = argus_engine::class_path(&q.origin, &q.class);
+    let content = decompiled(app, t, id, path.clone()).await?;
+    let line = method_line(&content, &q.class, &q.method, &q.call);
+    Ok(Json(json!({ "path": path, "line": line })))
+}
+
+/// The line declaring `method`, preferring the overload that makes `call`.
+fn method_line(source: &str, class: &str, method: &str, call: &str) -> usize {
+    let name = match method {
+        "<init>" => class.rsplit(['.', '$']).next().unwrap_or(class),
+        other => other,
+    };
+    let lines: Vec<&str> = source.lines().collect();
+    let declares = |l: &str| {
+        let Some((before, _)) = l.split_once(&format!("{name}(")) else {
+            return false;
+        };
+        // a declaration has only modifiers and a type ahead of the name
+        before.ends_with(' ') && !before.contains(['=', '(', '.'])
+    };
+    let mut found = lines.iter().enumerate().filter(|(_, l)| declares(l));
+    let first = found.clone().next().map(|(i, _)| i);
+    let calling = found.find(|(i, _)| {
+        let mut body = lines[i + 1..]
+            .iter()
+            .take_while(|l| !l.starts_with("    }"));
+        !call.is_empty() && body.any(|l| l.contains(&format!("{call}(")))
+    });
+    calling.map(|(i, _)| i).or(first).map_or(1, |i| i + 1)
 }
 
 #[derive(Deserialize)]

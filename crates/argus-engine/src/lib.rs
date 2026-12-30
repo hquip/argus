@@ -11,6 +11,10 @@ mod iac;
 mod ir;
 pub mod jvm;
 pub use jvm::gadgets::{Chain, ChainStep};
+pub use jvm::{class_path, decompile_class, VIRTUAL};
+
+/// Suffix of a snapshot entry holding the bytecode behind a virtual source file.
+pub const BYTECODE: &str = ".class.hex";
 mod lower;
 pub mod nav;
 mod noise;
@@ -226,7 +230,7 @@ fn collect(
             continue;
         }
         let lock = matches!(name.as_ref(), "package-lock.json" | "Cargo.lock");
-        let limit = if lock {
+        let limit = if lock || rel == jvm::MARKER {
             MAX_FILE_BYTES * 16
         } else {
             MAX_FILE_BYTES
@@ -268,7 +272,7 @@ fn collect(
             }
         }
     }
-    let chains = hierarchy.chains();
+    let (chains, bytecode) = jvm::analyse(&hierarchy, &out);
     if hierarchy.truncated {
         warnings.push("字节码超过调用链分析上限，结果不完整".into());
     }
@@ -307,7 +311,9 @@ fn collect(
     out.dedup_by(|a, b| a.0 == b.0);
     let mut decompiled = decompiled.or(shipped);
     if !chains.is_empty() {
-        decompiled.get_or_insert_default().gadgets = chains;
+        let decompiled = decompiled.get_or_insert_default();
+        decompiled.gadgets = chains;
+        decompiled.bytecode = bytecode;
     }
     (out, decompiled)
 }
@@ -513,10 +519,14 @@ pub fn scan(root: &Path, options: Options) -> std::io::Result<ScanResult> {
     let started = Instant::now();
     let mut result = ScanResult::default();
     let (files, decompiled) = collect(root, &mut result.stats, &mut result.warnings);
+    let mut bytecode = std::collections::BTreeMap::new();
     if let Some(d) = decompiled {
         result.decompiled_classes = d.classes;
         result.decompiler_used = Some(d.decompiler).filter(|d| !d.is_empty());
         result.gadgets = d.gadgets;
+        if options.snapshot {
+            bytecode = d.bytecode;
+        }
     }
     result.stats.files = files.len();
     for (path, text) in &files {
@@ -646,6 +656,12 @@ pub fn scan(root: &Path, options: Options) -> std::io::Result<ScanResult> {
         for (_, text) in &mut result.snapshot {
             redacted.apply(text);
         }
+        result
+            .snapshot
+            .extend(bytecode.into_iter().map(|(path, hex)| {
+                let path = path.strip_suffix(".java").unwrap_or(&path);
+                (format!("{path}{BYTECODE}"), hex)
+            }));
     }
     for d in &mut result.dependencies {
         for e in d.evidence.iter_mut().chain(&mut d.call_chain) {

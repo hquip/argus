@@ -3,6 +3,7 @@
 
 mod classfile;
 mod decompile;
+mod entry;
 pub mod gadgets;
 
 use serde::{Deserialize, Serialize};
@@ -45,6 +46,70 @@ pub struct Decompiled {
     /// Deserialization call chains found in the bytecode.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gadgets: Vec<gadgets::Chain>,
+    /// Hex class files the chains name, keyed by [`class_path`], so that one
+    /// can be decompiled when it is opened.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bytecode: BTreeMap<String, String>,
+}
+
+/// Directory of the classes kept for opening from a chain.
+pub const VIRTUAL: &str = "反编译/";
+const MAX_KEPT: usize = 4 * 1024 * 1024;
+
+/// The path under which the source of a chain's class is shown.
+pub fn class_path(origin: &str, class: &str) -> String {
+    let origin = origin.trim_end_matches(".class").replace("!/", "/");
+    let file = class.replace('.', "/");
+    match is_binary(&origin) {
+        true => format!("{VIRTUAL}{origin}/{file}.java"),
+        false => format!("{VIRTUAL}{file}.java"),
+    }
+}
+
+/// Java source for one stored class: an installed decompiler, else the
+/// built-in one, else `javap`. Nothing is loaded or run from the class.
+pub fn decompile_class(hex: &str) -> Option<String> {
+    let data = (0..hex.len() / 2)
+        .map(|i| u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    let class = Class {
+        root: String::new(),
+        name: classfile::parse(&data)?.name,
+        data,
+    };
+    External::find(&mut Vec::new())
+        .and_then(|tool| tool.run(&[&class]).ok()?.remove(&class.name))
+        .or_else(|| decompile::source(&class.data).filter(|t| !t.is_empty()))
+        .or_else(|| javap(&class.data))
+}
+
+/// Chains of both kinds, and the classes they name.
+pub(crate) fn analyse(
+    hierarchy: &gadgets::Hierarchy,
+    sources: &[(String, String)],
+) -> (Vec<gadgets::Chain>, BTreeMap<String, String>) {
+    if hierarchy.is_empty() {
+        return Default::default();
+    }
+    let mut chains = hierarchy.source_chains(entry::exits(sources, hierarchy));
+    chains.extend(hierarchy.chains());
+    let mut kept = BTreeMap::new();
+    let mut size = 0;
+    for step in chains.iter().flat_map(|c| &c.steps) {
+        if step.line.is_some() {
+            continue;
+        }
+        let Some((origin, data)) = hierarchy.class_bytes(&step.class) else {
+            continue;
+        };
+        let path = class_path(origin, &step.class);
+        if !kept.contains_key(&path) && size + data.len() <= MAX_KEPT {
+            size += data.len();
+            let hex = data.iter().map(|b| format!("{b:02x}")).collect();
+            kept.insert(path, hex);
+        }
+    }
+    (chains, kept)
 }
 
 fn extension(name: &str) -> String {
