@@ -72,6 +72,9 @@ fn failed(e: impl std::fmt::Display) -> io::Error {
 impl Queue {
     /// Connects, waiting a while for the server, and declares the streams.
     pub async fn connect(url: &str, prefix: &str) -> io::Result<Queue> {
+        for server in url.split(',') {
+            argus_engine::airgap::check_url(server.trim())?;
+        }
         let mut attempt = 0;
         let client = loop {
             match async_nats::connect(url).await {

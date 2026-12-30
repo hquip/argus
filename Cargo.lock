@@ -253,6 +253,7 @@ dependencies = [
 name = "argus-worker"
 version = "0.1.0"
 dependencies = [
+ "argus-engine",
  "argus-server",
  "clap",
  "tokio",

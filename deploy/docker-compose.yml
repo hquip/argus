@@ -12,6 +12,7 @@ services:
       ARGUS_MASTER_KEY: ${ARGUS_MASTER_KEY:-}
       ARGUS_OSV_DB: ${ARGUS_OSV_DB:-}
       ARGUS_DAP_ENABLED: ${ARGUS_DAP_ENABLED:-false}
+      ARGUS_AIRGAP: ${ARGUS_AIRGAP:-false}
     depends_on:
       postgres:
         condition: service_healthy

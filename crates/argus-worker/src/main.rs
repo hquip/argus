@@ -23,12 +23,15 @@ struct Args {
     #[arg(long, env = "ARGUS_WORKER_CONCURRENCY", default_value_t = 2,
           value_parser = clap::value_parser!(u16).range(1..=64))]
     concurrency: u16,
-    /// 默认取主机名与进程号
     /// 离线漏洞库；默认使用数据目录中的 osv.db
     #[arg(long, env = "ARGUS_OSV_DB")]
     osv_db: Option<std::path::PathBuf>,
+    /// 默认取主机名与进程号
     #[arg(long, env = "ARGUS_WORKER_ID")]
     id: Option<String>,
+    /// 严格离线模式：不访问任何公网主机，依赖比对只用本地漏洞库
+    #[arg(long, env = "ARGUS_AIRGAP", value_parser = clap::builder::FalseyValueParser::new())]
+    airgap: bool,
 }
 
 fn default_id() -> String {
@@ -62,6 +65,9 @@ async fn shutdown_signal() {
 #[tokio::main]
 async fn main() -> ExitCode {
     let args = Args::parse();
+    if args.airgap {
+        argus_engine::airgap::enable();
+    }
     let config = WorkerConfig {
         id: args.id.unwrap_or_else(default_id),
         nats_url: args.nats_url,

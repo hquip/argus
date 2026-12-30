@@ -76,7 +76,8 @@ impl Objects {
         )
         .map_err(|e| invalid(format!("S3 配置无效：{e}")))?;
         let credentials = Credentials::new(&config.access_key, &config.secret_key);
-        let agent = ureq::AgentBuilder::new()
+        argus_engine::airgap::check_url(&endpoint)?;
+        let agent = argus_engine::airgap::agent()
             .timeout(Duration::from_secs(120))
             .build();
         // create the bucket on first start; the store may still be coming up

@@ -1,5 +1,5 @@
 export type Severity = "critical" | "high" | "medium" | "low";
-export type Category = "taint" | "pattern" | "secret" | "dependency" | "iac";
+export type Category = "taint" | "pattern" | "secret" | "dependency" | "iac" | "manual";
 export type Status = "open" | "confirmed" | "false_positive" | "fixed";
 export type ScanState = "queued" | "running" | "done" | "failed";
 export type Counts = Partial<Record<string, number>>;
@@ -8,7 +8,7 @@ export interface TraceStep {
   file: string;
   line: number;
   code: string;
-  kind: "source" | "propagate" | "call" | "sink";
+  kind: "source" | "propagate" | "call" | "sink" | "manual";
   note: string;
   /** `Class.method` containing the step. */
   function?: string;
@@ -307,6 +307,7 @@ export interface Range {
 }
 
 export interface WorkerStatus {
+  airgap: boolean;
   mode: "local" | "distributed";
   storage: { records: "file" | "postgres"; objects: "local" | "s3" };
   concurrency: number;
@@ -395,6 +396,7 @@ export interface AiSettings {
 export type AiSettingsUpdate = Partial<Omit<AiSettings, "api_key_set">> & { api_key?: string };
 
 export interface Meta {
+  airgap: boolean;
   version: string;
   online: boolean;
   osv_db: boolean;
@@ -416,10 +418,69 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return (text ? JSON.parse(text) : undefined) as T;
 }
 
+export interface SearchHits {
+  files: { file: string; hits: { line: number; start: number; end: number; snippet: string }[] }[];
+  total: number;
+  truncated: boolean;
+}
+
+export interface CodeSymbol {
+  name: string;
+  kind: "function" | "type";
+  file: string;
+  line: number;
+  container: string;
+  snippet: string;
+}
+
+export interface Navigation {
+  symbol: string;
+  definitions: CodeSymbol[];
+  references: { file: string; line: number; call: boolean; caller: string; snippet: string }[];
+  truncated: boolean;
+}
+
+export interface Bookmark {
+  id: string;
+  file: string;
+  line: number;
+  label: string;
+  note: string;
+  author: string;
+  created_at: number;
+}
+
+export interface ManualFinding {
+  file: string;
+  line: number;
+  end_line: number;
+  title: string;
+  severity: Severity;
+  cwe: string;
+  owasp: string;
+  description: string;
+  remediation: string;
+  evidence: string[];
+}
+
 export const api = {
+  files: (scan: string) => request<string[]>(`/api/scans/${scan}/files`),
+  file: (scan: string, path: string) => request<{ content: string }>(`/api/scans/${scan}/file?${new URLSearchParams({ path })}`),
+  search: (scan: string, q: { q: string; regex: boolean; case_sensitive: boolean; path_glob: string }) =>
+    request<SearchHits>(`/api/scans/${scan}/search?${new URLSearchParams(Object.entries(q).map(([k, v]) => [k, String(v)]))}`),
+  symbols: (scan: string, file?: string) => request<CodeSymbol[]>(`/api/scans/${scan}/symbols${file ? `?${new URLSearchParams({ file })}` : ""}`),
+  navigate: (scan: string, file: string, line: number, symbol: string) =>
+    request<Navigation>(`/api/scans/${scan}/navigate?${new URLSearchParams({ file, line: String(line), symbol })}`),
+  bookmarks: (scan: string) => request<Bookmark[]>(`/api/scans/${scan}/bookmarks`),
+  addBookmark: (scan: string, body: { file: string; line: number; label: string; note: string }) =>
+    request<Bookmark>(`/api/scans/${scan}/bookmarks`, { method: "POST", body: JSON.stringify(body) }),
+  removeBookmark: (scan: string, bookmark: string) =>
+    request<void>(`/api/scans/${scan}/bookmarks?${new URLSearchParams({ bookmark })}`, { method: "DELETE" }),
+  addFinding: (scan: string, body: ManualFinding) =>
+    request<Finding>(`/api/scans/${scan}/findings/manual`, { method: "POST", body: JSON.stringify(body) }),
   meta: () => request<Meta>("/api/meta"),
   debugFiles: (scan: string) => request<string[]>(`/api/scans/${scan}/debug/files`),
-  debugStart: (scan: string, start: { fingerprint: string } | { file: string; line: number; variable?: string }) =>
+  debugStart: (scan: string, start: { fingerprint: string } | { file: string; line: number; variable?: string; run_to?: boolean }) =>
     request<DebugSession>(`/api/scans/${scan}/debug/sessions`, { method: "POST", body: JSON.stringify(start) }),
   debugStep: (sid: string, action: DebugAction) =>
     request<DebugSession>(`/api/debug/${sid}/step`, { method: "POST", body: JSON.stringify({ action }) }),
@@ -526,7 +587,7 @@ export const api = {
 export const SEVERITIES: Severity[] = ["critical", "high", "medium", "low"];
 export const SEVERITY_LABEL: Record<Severity, string> = { critical: "严重", high: "高危", medium: "中危", low: "低危" };
 export const REACH_LABEL: Record<Reachability, string> = { reachable: "可达", unreachable: "不可达", unknown: "未知" };
-export const CATEGORY_LABEL: Record<Category, string> = { taint: "污点分析", pattern: "模式规则", secret: "密钥泄露", dependency: "依赖风险", iac: "配置审计" };
+export const CATEGORY_LABEL: Record<Category, string> = { taint: "污点分析", pattern: "模式规则", secret: "密钥泄露", dependency: "依赖风险", iac: "配置审计", manual: "手工审计" };
 export const STATUSES: Status[] = ["open", "confirmed", "false_positive", "fixed"];
 export const STATUS_LABEL: Record<Status, string> = { open: "待确认", confirmed: "确认", false_positive: "误报", fixed: "已修复" };
 export const STATE_LABEL: Record<ScanState, string> = { queued: "排队中", running: "扫描中", done: "完成", failed: "失败" };

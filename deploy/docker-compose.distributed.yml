@@ -13,6 +13,7 @@ x-cluster: &cluster
   S3_REGION: ${S3_REGION:-us-east-1}
   ARGUS_OSV_DB: ${ARGUS_OSV_DB:-}
   ARGUS_DAP_ENABLED: ${ARGUS_DAP_ENABLED:-false}
+  ARGUS_AIRGAP: ${ARGUS_AIRGAP:-false}
 
 services:
   argus-server:

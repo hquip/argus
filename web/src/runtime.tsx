@@ -21,6 +21,7 @@ export function RuntimeStatus() {
   if (!status) return error ? <div className="alert">{error}</div> : <Empty>加载中…</Empty>;
   const distributed = status.mode === "distributed";
   const facts = [
+    ["网络策略", status.airgap ? "严格离线模式（仅本机和内网）" : "未限制"],
     ["执行模式", distributed ? "分布式（NATS JetStream）" : "单机（进程内执行）"],
     ["记录存储", status.storage.records === "postgres" ? "PostgreSQL" : "本地文件"],
     ["源码快照", status.storage.objects === "s3" ? "S3 / MinIO" : "本地文件系统"],

@@ -237,7 +237,8 @@ struct Failure {
 
 fn chat(settings: &Settings, messages: Value) -> Result<String, Failure> {
     let fail = |message: String, fatal: bool| Failure { message, fatal };
-    let agent = ureq::AgentBuilder::new()
+    argus_engine::airgap::check_url(&settings.base_url).map_err(|e| fail(e.to_string(), true))?;
+    let agent = argus_engine::airgap::agent()
         .timeout(Duration::from_secs(settings.timeout))
         // a redirect could carry the key and the code somewhere else
         .redirects(0)

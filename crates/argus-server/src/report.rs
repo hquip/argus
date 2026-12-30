@@ -92,6 +92,7 @@ fn category(c: Category) -> &'static str {
         Category::Secret => "敏感信息",
         Category::Dependency => "依赖漏洞",
         Category::Iac => "配置审计",
+        Category::Manual => "手工审计",
     }
 }
 
@@ -226,7 +227,7 @@ pub fn render(input: &Input) -> String {
         .filter(|f| {
             matches!(
                 f.category,
-                Category::Taint | Category::Pattern | Category::Secret
+                Category::Taint | Category::Pattern | Category::Secret | Category::Manual
             )
         })
         .collect();
@@ -245,7 +246,11 @@ pub fn render(input: &Input) -> String {
             esc(&f.snippet)
         );
         if !f.trace.is_empty() {
-            out.push_str("<b>数据流</b><ol>");
+            out.push_str(if f.category == Category::Manual {
+                "<b>取证步骤</b><ol>"
+            } else {
+                "<b>数据流</b><ol>"
+            });
             for step in &f.trace {
                 let _ = write!(
                     out,

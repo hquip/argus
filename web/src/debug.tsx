@@ -201,12 +201,15 @@ export function DapPanel({ scan, finding, enabled, onChange }: { scan: Scan; fin
   );
 }
 
-export function Debugger({ scan, start, dap, reload }: { scan: Scan; start?: string; dap: boolean; reload: () => void }) {
+/** A finding to replay, or a line to start from. */
+export type DebugStart = string | { file: string; line: number };
+
+export function Debugger({ scan, start, dap, reload }: { scan: Scan; start?: DebugStart; dap: boolean; reload: () => void }) {
   const readOnly = useRole() === "viewer";
-  const traced = (scan.findings ?? []).filter((f) => f.trace.length > 0);
+  const traced = (scan.findings ?? []).filter((f) => f.trace.length > 0 && f.category !== "manual");
   const [files, setFiles] = useState<string[]>([]);
   const [session, setSession] = useState<DebugSession>();
-  const [fingerprint, setFingerprint] = useState(start ?? "");
+  const [fingerprint, setFingerprint] = useState(typeof start === "string" ? start : "");
   const [shown, setShown] = useState<{ file: string; line: number }>();
   const [kind, setKind] = useState<BreakpointKind>("watch");
   const [variable, setVariable] = useState("");
@@ -242,6 +245,12 @@ export function Debugger({ scan, start, dap, reload }: { scan: Scan; start?: str
       setFiles(list);
       setShown((s) => s ?? (list[0] ? { file: list[0], line: 1 } : undefined));
     }).catch((e: Error) => setError(e.message));
+    if (typeof start === "object") {
+      setShown(start);
+      setLine(String(start.line));
+      apply(api.debugStart(scan.id, { ...start, run_to: true }));
+      return;
+    }
     const first = start ?? traced[0]?.fingerprint;
     if (first) fromFinding(first);
   });

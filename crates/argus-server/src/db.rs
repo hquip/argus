@@ -37,6 +37,8 @@ pub enum Kind {
     Tickets,
     /// Runtime evidence gathered per project.
     Proofs,
+    /// Lines pinned by auditors, per project.
+    Bookmarks,
     /// Shared by all tenants, like users and sessions.
     Tenants,
 }
@@ -65,6 +67,7 @@ impl Kind {
             Kind::Integrations => "integrations",
             Kind::Tickets => "tickets",
             Kind::Proofs => "proofs",
+            Kind::Bookmarks => "bookmarks",
             Kind::Tenants => "tenants",
         }
     }
@@ -176,6 +179,8 @@ const MIGRATIONS: &[&str] = &[
        tenant_id TEXT NOT NULL DEFAULT 'default', PRIMARY KEY (tenant_id, id));",
     "CREATE TABLE proofs (id TEXT NOT NULL, body JSONB NOT NULL,
        tenant_id TEXT NOT NULL DEFAULT 'default', PRIMARY KEY (tenant_id, id));",
+    "CREATE TABLE bookmarks (id TEXT NOT NULL, body JSONB NOT NULL,
+       tenant_id TEXT NOT NULL DEFAULT 'default', PRIMARY KEY (tenant_id, id));",
 ];
 
 fn failed(e: postgres::Error) -> io::Error {
@@ -213,6 +218,14 @@ fn connect(url: &str) -> io::Result<Sender<Job>> {
     let (ready, started) = channel();
     let target = pgtls::parse(url, std::env::var_os("PGSSLROOTCERT").map(PathBuf::from))?;
     let mut config: postgres::Config = target.url.parse().map_err(failed)?;
+    for host in config.get_hosts() {
+        if let postgres::config::Host::Tcp(host) = host {
+            argus_engine::airgap::check_host(host)?;
+        }
+    }
+    for address in config.get_hostaddrs() {
+        argus_engine::airgap::check_host(&address.to_string())?;
+    }
     let tls = match target.mode {
         SslMode::Disable => {
             config.ssl_mode(Negotiate::Disable);
@@ -270,9 +283,12 @@ fn file_path(dir: &Path, kind: Kind, id: &str) -> io::Result<PathBuf> {
         Kind::Scans => dir.join(format!("scans/{id}.meta.json")),
         Kind::Results => dir.join(format!("scans/{id}.result.json")),
         Kind::AiOpinions => dir.join(format!("scans/{id}.ai.json")),
-        Kind::Users | Kind::Sessions | Kind::Projects | Kind::Tickets | Kind::Proofs => {
-            dir.join(format!("{}/{id}.json", kind.table()))
-        }
+        Kind::Users
+        | Kind::Sessions
+        | Kind::Projects
+        | Kind::Tickets
+        | Kind::Proofs
+        | Kind::Bookmarks => dir.join(format!("{}/{id}.json", kind.table())),
         Kind::Triage
         | Kind::Rules
         | Kind::AiSettings

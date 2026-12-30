@@ -159,6 +159,26 @@ Docker Compose 中 `ARGUS_OSV_DB` 是容器内路径（如挂载目录下的 `/w
 - 名称像密码、令牌的变量值和识别出的密钥会被遮盖，但实时变量仍可能包含业务敏感数据。
 - 测试：`ARGUS_TEST_PYTHON`（装有 debugpy、flask）、`ARGUS_TEST_JS_DEBUG`、`ARGUS_TEST_DLV`、`ARGUS_TEST_JAVA`（JDK 的 `bin` 目录）未设置时对应用例直接通过。
 
+## 代码工作台
+
+扫描结果页的“代码工作台”用于人工审计，全部在本机完成，不执行被扫代码：
+
+- 目录树与多标签只读查看器；行号旁显示发现项与书签标记，点击行号选择代码行（Shift 扩展范围）。
+- 全库搜索（文本或正则，可按 `src/**/*.py` 过滤路径）。
+- 点击标识符查看定义、引用与调用者。基于 tree-sitter 语法树按名称匹配，不做类型解析，同名符号会一并列出。
+- 书签与笔记按项目保存；手工发现保存在当次扫描中，进入发现列表、质量门禁、合规映射、SARIF、审计报告和工单，并记入审计日志。重新扫描不会带过去。
+- “从此行启动污点断点”跳转到断点审计。
+
+## 严格离线模式
+
+`argus --airgap serve`（`scan`、`argus-worker` 同样支持），或设置 `ARGUS_AIRGAP=true`：
+
+- 依赖比对只使用 `--osv-db` / `ARGUS_OSV_DB` 指定的本地库；未指定时跳过。
+- AI、Webhook、SSO、Git、Jira、禅道、PR 评论、S3、PostgreSQL、NATS 与调试器连接只允许回环、RFC1918、链路本地和 IPv6 唯一本地地址；域名解析出的任一地址在公网即拒绝。
+- 分布式部署时服务端和每个 Worker 都需要设置。
+
+这是应用层限制，不能替代网络隔离：`git` 走 SSH 时仍受本机 `~/.ssh/config` 影响。
+
 ## 增量扫描
 
 CLI 用 `--incremental --base <ref>`，API 在 `POST /api/scans` 里传 `base_ref`（别名 `base_commit`）、`head_ref`（仅 Git 仓库）、

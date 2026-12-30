@@ -1,6 +1,7 @@
 //! Scans and review decisions, cached in memory and persisted through [`Db`].
 
 use crate::db::{Db, Kind};
+use crate::projects;
 use argus_engine::{Category, Finding, ScanResult, Severity};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -130,24 +131,38 @@ impl PrRef {
     }
 }
 
+fn brief(f: &Finding) -> Brief {
+    Brief {
+        fingerprint: f.fingerprint.clone(),
+        rule_id: f.rule_id.clone(),
+        severity: f.severity,
+        category: f.category,
+        title: f.title.clone(),
+        file: f.file.clone(),
+        line: f.line,
+    }
+}
+
+/// A line an auditor pinned, shared by every scan of the project.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Bookmark {
+    pub id: String,
+    pub file: String,
+    pub line: usize,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub note: String,
+    pub author: String,
+    pub created_at: u64,
+}
+
 /// Marks a scan done and copies what lists need out of its result.
 pub fn complete(s: &mut Scan, result: &ScanResult) {
     s.state = ScanState::Done;
     s.stage = None;
     s.finished_at = Some(now());
-    s.briefs = result
-        .findings
-        .iter()
-        .map(|f: &Finding| Brief {
-            fingerprint: f.fingerprint.clone(),
-            rule_id: f.rule_id.clone(),
-            severity: f.severity,
-            category: f.category,
-            title: f.title.clone(),
-            file: f.file.clone(),
-            line: f.line,
-        })
-        .collect();
+    s.briefs = result.findings.iter().map(brief).collect();
     s.languages = result.stats.languages.clone();
     s.files = result.stats.files;
     s.lines = result.stats.lines;
@@ -340,6 +355,55 @@ impl Store {
         self.db
             .load(Kind::Results, id)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "扫描结果缺失"))
+    }
+
+    /// Adds what an auditor found to a finished scan; `false` if it is there already.
+    pub fn add_finding(&self, id: &str, finding: Finding, source: &str) -> io::Result<bool> {
+        let mut inner = self.lock();
+        let mut result = self.result(id)?;
+        if result
+            .findings
+            .iter()
+            .any(|f| f.fingerprint == finding.fingerprint)
+        {
+            return Ok(false);
+        }
+        if !result.files.contains_key(&finding.file) {
+            result.files.insert(finding.file.clone(), source.into());
+        }
+        let at = result
+            .findings
+            .iter()
+            .position(|f| f.severity > finding.severity)
+            .unwrap_or(result.findings.len());
+        result.findings.insert(at, finding);
+        let Some(scan) = inner.scans.get_mut(id) else {
+            return Ok(false);
+        };
+        self.db.save(Kind::Results, id, &result)?;
+        scan.briefs = result.findings.iter().map(brief).collect();
+        self.db.save(Kind::Scans, id, scan)?;
+        Ok(true)
+    }
+
+    pub fn bookmarks(&self, project: &str) -> io::Result<Vec<Bookmark>> {
+        Ok(self
+            .db
+            .load(Kind::Bookmarks, &projects::id_of(project))?
+            .unwrap_or_default())
+    }
+
+    pub fn change_bookmarks<T>(
+        &self,
+        project: &str,
+        change: impl FnOnce(&mut Vec<Bookmark>) -> T,
+    ) -> io::Result<T> {
+        let _held = self.lock();
+        let mut all = self.bookmarks(project)?;
+        let out = change(&mut all);
+        self.db
+            .save(Kind::Bookmarks, &projects::id_of(project), &all)?;
+        Ok(out)
     }
 
     pub fn delete(&self, id: &str) -> io::Result<bool> {

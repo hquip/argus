@@ -228,7 +228,8 @@ pub fn import(from: &Path, output: &Path, ecosystems: &[String]) -> io::Result<M
 
 /// Downloads the per-ecosystem dumps published by OSV and bundles them.
 pub fn sync(base_url: &str, output: &Path, ecosystems: &[String]) -> io::Result<Meta> {
-    let agent = ureq::AgentBuilder::new()
+    crate::airgap::check_url(base_url)?;
+    let agent = crate::airgap::agent()
         .timeout_connect(Duration::from_secs(20))
         .timeout_read(Duration::from_secs(120))
         .build();

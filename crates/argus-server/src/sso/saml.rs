@@ -47,6 +47,7 @@ pub fn metadata(settings: &Settings) -> String {
 
 /// The provider's sign-in URL carrying an `AuthnRequest` (HTTP-Redirect binding).
 pub fn authn_request(settings: &Settings, id: &str, relay: &str) -> io::Result<String> {
+    argus_engine::airgap::check_url(&settings.saml.idp_sso_url)?;
     let request = format!(
         r#"<samlp:AuthnRequest xmlns:samlp="{PROTOCOL}" xmlns:saml="{ASSERTION}" ID="{id}" Version="2.0" IssueInstant="{}" Destination="{}" AssertionConsumerServiceURL="{}"><saml:Issuer>{}</saml:Issuer></samlp:AuthnRequest>"#,
         format_utc(now()),

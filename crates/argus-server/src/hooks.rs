@@ -215,7 +215,16 @@ fn try_notify(t: &Tenant, id: &str) -> io::Result<()> {
         count(Severity::Low),
     );
     for target in webhooks(t)?.outbound.iter().filter(|t| t.enabled) {
-        let sent = ureq::AgentBuilder::new()
+        if let Err(e) = argus_engine::airgap::check_url(&target.url) {
+            t.db.audit_append(
+                "system",
+                "webhook.notify",
+                host_of(&target.url),
+                &format!("失败 {e}"),
+            )?;
+            continue;
+        }
+        let sent = argus_engine::airgap::agent()
             .timeout(Duration::from_secs(10))
             .redirects(0)
             .build()

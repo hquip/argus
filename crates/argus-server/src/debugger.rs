@@ -69,7 +69,7 @@ pub(crate) fn routes() -> Router<Shared> {
 }
 
 /// Everything the scan read, from its snapshot and stored result.
-fn sources(app: &Shared, t: &Tenant, id: &str) -> io::Result<Vec<(String, String)>> {
+pub(crate) fn sources(app: &Shared, t: &Tenant, id: &str) -> io::Result<Vec<(String, String)>> {
     let mut files: BTreeMap<String, String> = t.store.result(id)?.files.into_iter().collect();
     if let Some(data) = app.objects.get(&objects::snapshot_key(&t.id, id))? {
         files.extend(objects::unpack_all(&data)?);
@@ -97,6 +97,9 @@ struct Start {
     file: Option<String>,
     line: Option<usize>,
     variable: Option<String>,
+    /// Stop at `line` instead of at the entry of its function.
+    #[serde(default)]
+    run_to: bool,
 }
 
 fn open(app: &Shared, t: &Tenant, id: &str, start: Start) -> ApiResult<(Vec<String>, Debugger)> {
@@ -145,7 +148,17 @@ fn open(app: &Shared, t: &Tenant, id: &str, start: Start) -> ApiResult<(Vec<Stri
         let mut debugger = Debugger::new(program, &file, line).ok_or_else(unsupported)?;
         if let Some(variable) = start.variable.filter(|v| !v.is_empty()) {
             check_name(&variable)?;
-            debugger.add(file, line, BreakpointKind::Source, Some(variable));
+            debugger.add(file.clone(), line, BreakpointKind::Source, Some(variable));
+        }
+        if start.run_to {
+            debugger.add(file.clone(), line, BreakpointKind::Watch, None);
+            let ahead = debugger
+                .events()
+                .iter()
+                .position(|e| e.file == file && e.line == line);
+            for _ in 0..ahead.unwrap_or(0) {
+                debugger.act(Action::StepInto);
+            }
         }
         debugger
     };

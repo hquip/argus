@@ -148,7 +148,8 @@ pub(crate) fn request(
     headers: &[(&str, String)],
     body: Option<&Value>,
 ) -> Result<Value, String> {
-    let agent = ureq::AgentBuilder::new()
+    argus_engine::airgap::check_url(url).map_err(|e| e.to_string())?;
+    let agent = argus_engine::airgap::agent()
         .timeout(Duration::from_secs(20))
         .redirects(0)
         .build();

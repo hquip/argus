@@ -1,11 +1,13 @@
 //! Argus analysis engine: taint tracking, pattern rules, secret detection and SCA.
 
+pub mod airgap;
 pub mod bench;
 pub mod debug;
 mod diff;
 mod iac;
 mod ir;
 mod lower;
+pub mod nav;
 pub mod osvdb;
 mod patterns;
 mod reach;
@@ -67,6 +69,8 @@ pub enum Category {
     Secret,
     Dependency,
     Iac,
+    /// Recorded by an auditor rather than found by the engine.
+    Manual,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -436,7 +440,7 @@ pub fn scan(root: &Path, options: Options) -> std::io::Result<ScanResult> {
     findings.extend(secret_findings);
     let (dependencies, dependency_findings) = sca::scan(
         &files,
-        options.online,
+        options.online && !airgap::enabled(),
         options.osv_db.as_deref(),
         &mut result.warnings,
         &program,

@@ -449,7 +449,7 @@ fn advisory(v: &Value, d: &Dependency) -> Advisory {
 }
 
 fn osv(deps: &[Dependency]) -> Result<Vec<Vec<Advisory>>, String> {
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::airgap::agent()
         .timeout(Duration::from_secs(20))
         .build();
     let queries: Vec<Value> = deps

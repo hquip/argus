@@ -109,6 +109,10 @@ fn check(request: &Request) -> ApiResult<()> {
     {
         return Err(bad("调试地址无效"));
     }
+    argus_engine::airgap::check_host(host)?;
+    if let Some(t) = &request.trigger {
+        argus_engine::airgap::check_url(&t.url)?;
+    }
     if request.source_root.trim().is_empty() || request.source_root.len() > 1000 {
         return Err(bad("请填写被调试进程中的源码根目录"));
     }
@@ -134,7 +138,7 @@ fn check(request: &Request) -> ApiResult<()> {
 fn fire(trigger: Trigger, timeout: Duration) -> mpsc::Receiver<String> {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let agent = ureq::AgentBuilder::new()
+        let agent = argus_engine::airgap::agent()
             .timeout(timeout)
             .redirects(0)
             .build();

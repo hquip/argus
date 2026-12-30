@@ -48,7 +48,7 @@ pub fn check_git_url(url: &str) -> io::Result<()> {
             "仅支持 https://、http://、ssh:// 或 git@host:path 形式的仓库地址",
         ));
     }
-    Ok(())
+    argus_engine::airgap::check_url(url)
 }
 
 /// The URL without any embedded credentials, safe to store and display.
@@ -76,6 +76,10 @@ fn git() -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    // neither a proxy nor a redirect may lead out of the network
+    if argus_engine::airgap::enabled() {
+        command.args(["-c", "http.proxy=", "-c", "http.followRedirects=false"]);
+    }
     command
 }
 
@@ -133,6 +137,7 @@ pub fn checkout(url: &str, dest: &Path, reference: &str, full: bool) -> io::Resu
     if !safe {
         return Err(invalid("无效的 Git 引用"));
     }
+    check_git_url(url)?;
     let repo = dest.join("repo");
     let mut fetch = git();
     fetch.arg("-C").arg(&repo).args(["fetch", "--quiet"]);

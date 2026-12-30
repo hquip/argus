@@ -178,6 +178,7 @@ function App({ me }: { me: Me }) {
   );
   const engine = meta ? "引擎就绪" : "连接中";
   const osv = meta?.osv_db ? "OSV 离线库" : meta?.online ? "OSV 在线" : "离线";
+  const airgap = meta?.airgap && <span className="airgap" title="不访问任何公网主机，仅允许本机和内网地址">严格离线模式</span>;
   return (
     <ThemeContext value={theme}>
       <div className="app">
@@ -198,6 +199,7 @@ function App({ me }: { me: Me }) {
               <i className={`dot ${meta ? "bg-ok" : "bg-critical"}`} />
               {engine} · v{meta?.version ?? "—"} · {osv}
             </span>
+            {airgap}
             <TenantSwitcher />
             {account}
             {themeToggle}
@@ -232,6 +234,7 @@ function App({ me }: { me: Me }) {
                 {id ? <><a href="#/scans">扫描任务</a><em>/</em>扫描结果</> : title}
               </h1>
               <div className="actions">
+                {airgap}
                 <TenantSwitcher />
                 {account}
                 {themeToggle}

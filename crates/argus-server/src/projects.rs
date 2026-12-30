@@ -5,6 +5,7 @@ use crate::db::{hex, Kind};
 use crate::store::{Brief, Scan, ScanState, Status};
 use crate::tenant::Tenant;
 use crate::{bad, find, ApiError, ApiResult, Shared};
+use argus_engine::Category;
 use axum::extract::{Extension, Path as UrlPath};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -67,7 +68,8 @@ pub fn compare(base: &[Brief], current: &[Brief], baseline: String) -> Diff {
         existing,
         fixed: base
             .iter()
-            .filter(|b| !after.contains(b.fingerprint.as_str()))
+            // a later scan cannot tell whether what an auditor found was fixed
+            .filter(|b| b.category != Category::Manual && !after.contains(b.fingerprint.as_str()))
             .cloned()
             .collect(),
     }

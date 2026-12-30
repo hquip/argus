@@ -24,6 +24,7 @@ pub fn identity(settings: &Settings, username: &str, password: &str) -> Result<I
         let options = LdapConnSettings::new()
             .set_conn_timeout(TIMEOUT)
             .set_starttls(config.start_tls);
+        argus_engine::airgap::check_url(&config.url).map_err(|e| e.to_string())?;
         LdapConn::with_settings(options, &config.url).map_err(unreachable)
     };
     let mut conn = connect()?;

@@ -2,15 +2,16 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { AiCard } from "./ai";
 import { api, ticketLabel, CATEGORY_LABEL, SEVERITIES, SEVERITY_LABEL, STATUSES, STATUS_LABEL, type Category, type Dependency, type Evidence, type Finding, type Incremental, type Scan, type Severity, type Status, type Tracker } from "./api";
 import { CodeView, type Mark } from "./code";
-import { DapPanel, Debugger, ProofBadge } from "./debug";
+import { DapPanel, Debugger, ProofBadge, type DebugStart } from "./debug";
 import { useLoad } from "./pages";
 import { useTheme } from "./theme";
 import { Card, Empty, Icon, ReachBadge, SeverityBadge, StateBadge } from "./ui";
 import { useRole } from "./session";
 import { Compliance, WaiverPanel } from "./governance";
 import { PrReviewBar, TicketBatch, TicketPanel, useIntegrations } from "./integrations";
+import { Workbench } from "./workbench";
 
-const KIND_LABEL = { source: "污点源", propagate: "传播", call: "跨函数", sink: "危险点" };
+const KIND_LABEL = { source: "污点源", propagate: "传播", call: "跨函数", sink: "危险点", manual: "取证" };
 
 /** Source text by file, fetched the first time a file is shown. */
 export function useSource(scanId: string, file: string | undefined) {
@@ -114,7 +115,7 @@ function Detail({ scan, finding, trackers, onTriage, onAssessed, dap, onDebug }:
             onChange={(e) => setNote(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && onTriage(finding.status, note)}
           />
-          {finding.trace.length > 0 && !readOnly && (
+          {finding.trace.length > 0 && finding.category !== "manual" && !readOnly && (
             <button className="btn debug-btn" onClick={() => onDebug(finding.fingerprint)}>
               <Icon name="bug" /> 断点调试
             </button>
@@ -153,7 +154,7 @@ function Detail({ scan, finding, trackers, onTriage, onAssessed, dap, onDebug }:
       <div className={`evidence ${finding.trace.length ? "" : "solo"}`}>
         {finding.trace.length > 0 && (
           <div className="flow">
-            <h3>数据流 · {finding.trace.length} 步</h3>
+            <h3>{finding.category === "manual" ? "取证步骤" : "数据流"} · {finding.trace.length} 步</h3>
             <ol>
               {finding.trace.map((t, i) => (
                 <li key={i} className={`k-${t.kind} ${i === step ? "on" : ""}`}>
@@ -469,14 +470,14 @@ export function ScanDetail({ id }: { id: string }) {
   const [baselineError, setBaselineError] = useState("");
   const load = useCallback(() => api.scan(id), [id]);
   const { data: scan, error, reload } = useLoad(load, (s) => s.state === "queued" || s.state === "running");
-  const [tab, setTab] = useState<"findings" | "deps" | "compliance" | "debug">("findings");
-  const [debugging, setDebugging] = useState<string>();
+  const [tab, setTab] = useState<"findings" | "deps" | "compliance" | "debug" | "workbench">("findings");
+  const [debugging, setDebugging] = useState<DebugStart>();
   const [dap, setDap] = useState(false);
   useEffect(() => {
     api.meta().then((m) => setDap(m.dap_enabled)).catch(() => {});
   }, []);
-  const debug = (fingerprint: string) => {
-    setDebugging(fingerprint);
+  const debug = (start: DebugStart) => {
+    setDebugging(start);
     setTab("debug");
   };
   const [hide, setHide] = useState(false);
@@ -570,9 +571,10 @@ export function ScanDetail({ id }: { id: string }) {
             <button className={tab === "findings" ? "on" : ""} onClick={() => setTab("findings")}>发现 <b>{scan.total}</b></button>
             <button className={tab === "deps" ? "on" : ""} onClick={() => setTab("deps")}>依赖 <b>{scan.dependencies?.length ?? 0}</b></button>
             <button className={tab === "compliance" ? "on" : ""} onClick={() => setTab("compliance")}>合规</button>
+            <button className={tab === "workbench" ? "on" : ""} onClick={() => setTab("workbench")}>代码工作台</button>
             <button className={tab === "debug" ? "on" : ""} onClick={() => setTab("debug")}>断点审计</button>
           </div>
-          {tab === "debug" ? <Debugger scan={scan} start={debugging} dap={dap} reload={reload} /> : tab === "compliance" ? <Compliance scanId={scan.id} /> : tab === "findings" ? <Findings scan={scan} trackers={integrations.trackers} reload={reload} hide={hide} setHide={setHide} dap={dap} onDebug={debug} /> : <Dependencies scan={scan} hide={hide} setHide={setHide} />}
+          {tab === "workbench" ? <Workbench scan={scan} reload={reload} onDebug={debug} /> : tab === "debug" ? <Debugger scan={scan} start={debugging} dap={dap} reload={reload} /> : tab === "compliance" ? <Compliance scanId={scan.id} /> : tab === "findings" ? <Findings scan={scan} trackers={integrations.trackers} reload={reload} hide={hide} setHide={setHide} dap={dap} onDebug={debug} /> : <Dependencies scan={scan} hide={hide} setHide={setHide} />}
         </>
       )}
     </div>

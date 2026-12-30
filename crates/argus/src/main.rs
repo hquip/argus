@@ -7,6 +7,9 @@ use std::process::ExitCode;
 #[derive(Parser)]
 #[command(name = "argus", version, about = "Argus 代码审计平台")]
 struct Cli {
+    /// 严格离线模式：不访问任何公网主机，依赖比对只用本地漏洞库
+    #[arg(long, global = true, env = "ARGUS_AIRGAP", value_parser = clap::builder::FalseyValueParser::new())]
+    airgap: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -202,7 +205,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 data_dir: data,
                 allow_paths,
                 allow_hosts,
-                online: !offline,
+                online: !offline && !argus_engine::airgap::enabled(),
                 database_url: database_url.filter(|u| !u.is_empty()),
                 auth,
                 cluster: argus_server::Cluster {
@@ -366,7 +369,11 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
 }
 
 fn main() -> ExitCode {
-    run(Cli::parse().command).unwrap_or_else(|e| {
+    let cli = Cli::parse();
+    if cli.airgap {
+        argus_engine::airgap::enable();
+    }
+    run(cli.command).unwrap_or_else(|e| {
         eprintln!("error: {e}");
         ExitCode::from(2)
     })

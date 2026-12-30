@@ -25,7 +25,7 @@ struct Discovery {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
+    argus_engine::airgap::agent()
         .timeout(Duration::from_secs(10))
         .redirects(0)
         .build()
@@ -38,9 +38,14 @@ fn json(response: Result<ureq::Response, ureq::Error>, what: &str) -> Result<Val
         .ok_or_else(|| format!("身份提供方的{what}请求失败"))
 }
 
+fn reachable(url: &str) -> Result<(), String> {
+    argus_engine::airgap::check_url(url).map_err(|e| e.to_string())
+}
+
 fn discover(settings: &Settings) -> Result<Discovery, String> {
     let issuer = settings.oidc.issuer.trim_end_matches('/');
     let url = format!("{issuer}/.well-known/openid-configuration");
+    reachable(&url)?;
     let document = json(agent().get(&url).call(), "发现文档")?;
     let found: Discovery =
         serde_json::from_value(document).map_err(|_| "发现文档不完整".to_string())?;
@@ -63,6 +68,8 @@ pub fn authorize(
     if !matches!(url.scheme(), "http" | "https") {
         return Err("授权端点无效".into());
     }
+    // the browser is sent there, so it has to be inside the network too
+    reachable(url.as_str())?;
     let scopes = settings.oidc.scopes.trim();
     url.query_pairs_mut()
         .append_pair("response_type", "code")
@@ -103,6 +110,8 @@ pub fn identity(
         ("client_id", oidc.client_id.as_str()),
         ("code_verifier", verifier),
     ];
+    reachable(&discovery.token_endpoint)?;
+    reachable(&discovery.jwks_uri)?;
     let mut request = agent().post(&discovery.token_endpoint);
     if !oidc.client_secret.is_empty() {
         let methods = &discovery.token_endpoint_auth_methods_supported;

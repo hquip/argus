@@ -25,6 +25,7 @@ mod store;
 mod tenant;
 mod time;
 mod waivers;
+mod workbench;
 pub mod worker;
 
 use argus_engine::{sarif, sbom};
@@ -442,7 +443,10 @@ async fn health(State(app): State<Shared>) -> Response {
     } else {
         "local"
     };
-    let body = json!({ "status": if ok { "ok" } else { "degraded" }, "mode": mode });
+    let mut body = json!({ "status": if ok { "ok" } else { "degraded" }, "mode": mode });
+    if argus_engine::airgap::enabled() {
+        body["airgap"] = json!(true);
+    }
     (status, Json(body)).into_response()
 }
 
@@ -459,6 +463,7 @@ async fn workers(
         let count = |state| scans.iter().filter(|s| s.state == state).count();
         return Ok(Json(json!({
             "mode": "local",
+            "airgap": argus_engine::airgap::enabled(),
             "storage": storage,
             "concurrency": LOCAL_CONCURRENCY,
             "workers": [],
@@ -473,6 +478,7 @@ async fn workers(
     let (pending, running) = queue.depth().await?;
     Ok(Json(json!({
         "mode": "distributed",
+        "airgap": argus_engine::airgap::enabled(),
         "storage": storage,
         "concurrency": workers.iter().map(|w| w.concurrency).sum::<usize>(),
         "workers": workers,
@@ -863,6 +869,7 @@ async fn meta(State(app): State<Shared>) -> Json<Value> {
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "online": app.config.online,
+        "airgap": argus_engine::airgap::enabled(),
         "osv_db": app.osv_db().is_some(),
         "dap_enabled": app.config.cluster.dap,
         "allow_paths": app.config.allow_paths,
@@ -956,6 +963,14 @@ fn action_of(method: &Method, path: &str) -> Option<&'static str> {
         p if p.ends_with("/dap-verify") => return None,
         // waivers record each state change themselves
         p if p.starts_with("/api/waivers") || p.ends_with("/waivers") => return None,
+        p if p.ends_with("/findings/manual") => "finding.manual",
+        p if p.ends_with("/bookmarks") => {
+            if delete {
+                "bookmark.delete"
+            } else {
+                "bookmark.add"
+            }
+        }
         "/api/settings/sso" => "settings.sso",
         "/api/settings/osv-db/import" => "osv.import",
         "/api/settings/integrations" => "settings.integrations",
@@ -1119,6 +1134,7 @@ fn assemble(config: Config, queue: Option<Queue>) -> io::Result<(Router, Shared)
         .merge(osv::routes())
         .merge(integrations::routes())
         .merge(debugger::routes())
+        .merge(workbench::routes())
         .merge(runtime::routes())
         .fallback(assets)
         .layer(middleware::from_fn_with_state(app.clone(), guard))

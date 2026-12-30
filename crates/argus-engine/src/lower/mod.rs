@@ -22,10 +22,9 @@ pub fn language_of(path: &str) -> Option<Lang> {
         .find(|l| l.extensions().contains(&ext))
 }
 
-/// `props` are the project's `.properties` entries.
-pub fn lower(path: &str, source: &str, props: &HashMap<String, String>) -> Option<Module> {
+pub fn grammar(path: &str) -> Option<tree_sitter::Language> {
     let lang = language_of(path)?;
-    let grammar: tree_sitter::Language = match lang {
+    Some(match lang {
         Lang::Go => tree_sitter_go::LANGUAGE.into(),
         Lang::Java => tree_sitter_java::LANGUAGE.into(),
         Lang::Python => tree_sitter_python::LANGUAGE.into(),
@@ -40,7 +39,13 @@ pub fn lower(path: &str, source: &str, props: &HashMap<String, String>) -> Optio
         Lang::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
         Lang::Rust => tree_sitter_rust::LANGUAGE.into(),
         Lang::Kotlin => tree_sitter_kotlin_ng::LANGUAGE.into(),
-    };
+    })
+}
+
+/// `props` are the project's `.properties` entries.
+pub fn lower(path: &str, source: &str, props: &HashMap<String, String>) -> Option<Module> {
+    let lang = language_of(path)?;
+    let grammar = grammar(path)?;
     let mut parser = Parser::new();
     parser.set_language(&grammar).ok()?;
     let tree = parser.parse(source, None)?;
