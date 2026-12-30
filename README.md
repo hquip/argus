@@ -227,6 +227,12 @@ cpg.literal.regex("(?i)select .* from")
 - **目标限制**：无论是否启用 `--airgap`，目标只能是本机或私有网段；公网与链路本地地址（含云元数据）被拒绝，只连接校验过的地址，不跟随跳转、不走代理。
 - **注意**：`routes` 为空时测试全部路由；`POST`/`PUT`/`DELETE` 会真实执行。每次最多 40 条路由、400 次请求、约 2 分钟。`authorization` 不保存、不写日志。上报和运行测试需要 Reviewer 角色，并写入审计日志（重复事件不重复记录）。
 
+## 反序列化调用链与跨文件关联
+
+- 扫描目录或上传件中的 `.class` / `jar` / `war`（含内嵌依赖包）会做类层次分析，从反序列化回调（`readObject`、`readResolve`、`hashCode`、`equals`、`toString`、`compareTo`、`InvocationHandler.invoke` 等）追踪到命令执行、JNDI、脚本执行、反射等敏感调用。结果在扫描详情的「反序列化链」页，或 `GET /api/scans/{id}/gadgets`。链是过近似的静态可达性（深度 8、每个虚调用最多 24 个实现），不代表可利用；Argus 不生成利用载荷。
+- 污点分析按类层次分派接口调用，优先 Spring Bean 实现；MyBatis Mapper 接口方法与同名 XML 语句中的 `${}` 相连；常量字符串反射调用按目标方法处理。
+- 带白名单的 `resolveClass` / `ObjectInputFilter` 不再报告反序列化问题，仅黑名单的会单独报告；限定基类的 Jackson `PolymorphicTypeValidator` 同样视为已防护。
+
 ## 严格离线模式
 
 `argus --airgap serve`（`scan`、`argus-worker` 同样支持），或设置 `ARGUS_AIRGAP=true`：

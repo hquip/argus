@@ -329,6 +329,8 @@ struct Engine<'a> {
     sinks: Vec<Sink>,
     sanitizers: Vec<(Lang, String, u64)>,
     by_name: HashMap<(Lang, &'a str), Vec<FuncId>>,
+    ancestors: HashMap<(Lang, &'a str), HashSet<&'a str>>,
+    beans: HashSet<(Lang, &'a str)>,
     summaries: HashMap<FuncId, Summary>,
     findings: BTreeMap<(Vuln, usize, usize), Flow>,
     /// Externally-controlled values stored in object fields, by class.
@@ -403,6 +405,11 @@ fn solve<'a>(modules: &'a [Module], extra: Extra, query: Option<&'a Query>) -> E
         sinks: catalog::sinks().into_iter().chain(extra.sinks).collect(),
         sanitizers: extra.sanitizers,
         by_name,
+        ancestors: ancestors(modules),
+        beans: modules
+            .iter()
+            .flat_map(|m| m.beans.iter().map(move |b| (m.lang, b.as_str())))
+            .collect(),
         summaries: HashMap::new(),
         findings: BTreeMap::new(),
         heap: HashMap::new(),
@@ -436,6 +443,34 @@ fn solve<'a>(modules: &'a [Module], extra: Extra, query: Option<&'a Query>) -> E
         }
     }
     engine
+}
+
+/// Every class or interface each class extends or implements, however indirectly.
+fn ancestors(modules: &[Module]) -> HashMap<(Lang, &str), HashSet<&str>> {
+    let mut direct: HashMap<(Lang, &str), Vec<&str>> = HashMap::new();
+    for m in modules {
+        for (class, supers) in &m.supertypes {
+            direct
+                .entry((m.lang, class.as_str()))
+                .or_default()
+                .extend(supers.iter().map(String::as_str));
+        }
+    }
+    direct
+        .keys()
+        .map(|&(lang, class)| {
+            let mut seen = HashSet::new();
+            let mut queue = vec![class];
+            while let Some(c) = queue.pop() {
+                for &s in direct.get(&(lang, c)).into_iter().flatten() {
+                    if seen.insert(s) {
+                        queue.push(s);
+                    }
+                }
+            }
+            ((lang, class), seen)
+        })
+        .collect()
 }
 
 /// Last path segment of a type, without pointer or slice markers.
@@ -954,17 +989,7 @@ impl<'a> Engine<'a> {
             }
             Some(recv) => {
                 if let Some(ty) = self.type_of(frame, state, recv) {
-                    let ty = base_name(&ty).to_string();
-                    return filter(&|id| {
-                        let Some(class) = func(id).class.as_deref() else {
-                            return false;
-                        };
-                        class == ty
-                            || self.modules[id.0]
-                                .supertypes
-                                .get(class)
-                                .is_some_and(|s| s.contains(&ty))
-                    });
+                    return self.dispatch(lang, base_name(&ty), cands);
                 }
                 if let Expr::Ident(n) = recv {
                     let statics = filter(&|id| func(id).class.as_deref() == Some(n.as_str()));
@@ -984,6 +1009,42 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+    }
+
+    /// Class hierarchy analysis: what a call on a value declared as `ty` may run.
+    fn dispatch(&self, lang: Lang, ty: &str, cands: &[FuncId]) -> Vec<FuncId> {
+        let class = |id: FuncId| self.modules[id.0].funcs[id.1].class.as_deref();
+        let extends = |sub: &str, sup: &str| {
+            self.ancestors
+                .get(&(lang, sub))
+                .is_some_and(|s| s.contains(sup))
+        };
+        let mut found: Vec<FuncId> = cands
+            .iter()
+            .copied()
+            .filter(|&id| class(id).is_some_and(|c| c == ty || extends(c, ty)))
+            .collect();
+        // inherited from a base class or a default method; accessors stay
+        // external, as following them spreads one object's field to all of them
+        let accessor = cands.first().is_some_and(|&id| {
+            let name = &self.modules[id.0].funcs[id.1].name;
+            ["get", "set", "is"].iter().any(|p| name.starts_with(p))
+        });
+        if found.is_empty() && !accessor {
+            found = cands
+                .iter()
+                .copied()
+                .filter(|&id| class(id).is_some_and(|c| extends(ty, c)))
+                .collect();
+        }
+        // what a container injects is one of its beans
+        let bean =
+            |id: FuncId| class(id).is_some_and(|c| c != ty && self.beans.contains(&(lang, c)));
+        if found.iter().any(|&id| bean(id)) {
+            found.retain(|&id| bean(id));
+        }
+        found.truncate(4);
+        found
     }
 
     /// `name` used bare inside a method, when it is a field of that class.
@@ -1867,7 +1928,10 @@ impl<'a> Engine<'a> {
             }
             self.reached(vuln, t);
             let mut t = t.clone();
-            let note = format!("到达危险操作 {what}");
+            let note = match what {
+                "__mybatis_sql()" => "到达危险操作 MyBatis ${} 拼接".to_string(),
+                _ => format!("到达危险操作 {what}"),
+            };
             match t.trace.last_mut() {
                 Some(last) if last.loc == loc && last.kind != StepKind::Source => {
                     last.kind = StepKind::Sink;

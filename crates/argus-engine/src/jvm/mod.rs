@@ -3,6 +3,7 @@
 
 mod classfile;
 mod decompile;
+pub mod gadgets;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,10 +38,13 @@ const RESOURCES: &[&str] = &[
     "txt",
 ];
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Decompiled {
     pub classes: usize,
     pub decompiler: String,
+    /// Deserialization call chains found in the bytecode.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gadgets: Vec<gadgets::Chain>,
 }
 
 fn extension(name: &str) -> String {
@@ -238,6 +242,7 @@ impl Importer {
         let decompiled = Decompiled {
             classes: done,
             decompiler: used.into_iter().collect::<Vec<_>>().join(" + "),
+            ..Default::default()
         };
         (files, (done > 0).then_some(decompiled))
     }

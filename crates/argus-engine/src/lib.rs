@@ -5,10 +5,12 @@ pub mod bench;
 pub mod callgraph;
 pub mod cpg;
 pub mod debug;
+mod deser;
 mod diff;
 mod iac;
 mod ir;
 pub mod jvm;
+pub use jvm::gadgets::{Chain, ChainStep};
 mod lower;
 pub mod nav;
 mod noise;
@@ -151,6 +153,9 @@ pub struct ScanResult {
     pub decompiled_classes: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decompiler_used: Option<String>,
+    /// Deserialization call chains found in the bytecode.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gadgets: Vec<Chain>,
     /// Redacted contents of every file read, when a snapshot was asked for.
     #[serde(skip)]
     pub snapshot: Vec<(String, String)>,
@@ -253,6 +258,21 @@ fn collect(
     let sources = out
         .iter()
         .any(|(p, _)| p.ends_with(".java") || p.ends_with(".kt"));
+    // bytecode is analysed even when sources make decompiling it unnecessary,
+    // dependencies included: that is where most callbacks come from
+    let mut hierarchy = jvm::gadgets::Hierarchy::default();
+    for (rel, name, path) in &binaries {
+        if std::fs::metadata(path).is_ok_and(|m| m.len() <= MAX_TOTAL_BYTES) {
+            if let Ok(data) = std::fs::read(path) {
+                hierarchy.add(if rel.is_empty() { name } else { rel }, &data);
+            }
+        }
+    }
+    let chains = hierarchy.chains();
+    if hierarchy.truncated {
+        warnings.push("字节码超过调用链分析上限，结果不完整".into());
+    }
+    drop(hierarchy);
     if sources && !root.is_file() && !binaries.is_empty() {
         warnings.push(format!(
             "目录中已有 Java/Kotlin 源码，未反编译其中 {} 个 jar/war/class",
@@ -285,7 +305,11 @@ fn collect(
     out.extend(sources);
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out.dedup_by(|a, b| a.0 == b.0);
-    (out, decompiled.or(shipped))
+    let mut decompiled = decompiled.or(shipped);
+    if !chains.is_empty() {
+        decompiled.get_or_insert_default().gadgets = chains;
+    }
+    (out, decompiled)
 }
 
 /// Masks anything in `text` that looks like a credential.
@@ -341,10 +365,7 @@ fn local_go_imports(modules: &mut [crate::ir::Module], files: &[(String, String)
 
 fn taint_findings(files: &[(String, String)], rules: &RuleSet) -> (Vec<Finding>, reach::Program) {
     let props = properties(files);
-    let modules: Vec<_> = files
-        .iter()
-        .filter_map(|(path, text)| lower::lower(path, text, &props).map(|m| (m, text)))
-        .collect();
+    let modules = lower::mybatis::program(files, &props);
     let lines: Vec<Vec<&str>> = modules.iter().map(|(_, t)| t.lines().collect()).collect();
     let mut modules: Vec<_> = modules.into_iter().map(|(m, _)| m).collect();
     local_go_imports(&mut modules, files);
@@ -494,7 +515,8 @@ pub fn scan(root: &Path, options: Options) -> std::io::Result<ScanResult> {
     let (files, decompiled) = collect(root, &mut result.stats, &mut result.warnings);
     if let Some(d) = decompiled {
         result.decompiled_classes = d.classes;
-        result.decompiler_used = Some(d.decompiler);
+        result.decompiler_used = Some(d.decompiler).filter(|d| !d.is_empty());
+        result.gadgets = d.gadgets;
     }
     result.stats.files = files.len();
     for (path, text) in &files {
@@ -527,6 +549,7 @@ pub fn scan(root: &Path, options: Options) -> std::io::Result<ScanResult> {
     );
     result.dependencies = dependencies;
     findings.extend(dependency_findings);
+    deser::apply(&files, &mut findings);
     findings.retain(|f| !rules.disabled.contains(&f.rule_id));
     // a traced flow says more than a line pattern for the same weakness
     let class = |cwe: &str| match cwe {

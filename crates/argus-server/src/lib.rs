@@ -819,6 +819,17 @@ async fn export_sarif(
         .into_response())
 }
 
+async fn gadgets(
+    Extension(t): Extension<Arc<Tenant>>,
+    UrlPath(id): UrlPath<String>,
+) -> ApiResult<Json<Value>> {
+    let scan = find(&t, &id)?;
+    if scan.state != ScanState::Done {
+        return Err(bad("扫描尚未完成"));
+    }
+    Ok(Json(json!({ "chains": t.store.result(&id)?.gadgets })))
+}
+
 fn export_sbom(t: &Tenant, id: &str, spdx: bool) -> ApiResult<Response> {
     let scan = find(t, id)?;
     if scan.state != ScanState::Done {
@@ -1142,6 +1153,7 @@ fn assemble(config: Config, queue: Option<Queue>) -> io::Result<(Router, Shared)
         .route("/api/scans/{id}/source", get(source))
         .route("/api/scans/{id}/triage", put(triage))
         .route("/api/scans/{id}/sarif", get(export_sarif))
+        .route("/api/scans/{id}/gadgets", get(gadgets))
         .route("/api/scans/{id}/sbom.cdx.json", get(export_cyclonedx))
         .route("/api/scans/{id}/sbom.spdx.json", get(export_spdx))
         .merge(auth::routes())

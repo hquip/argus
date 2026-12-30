@@ -54,9 +54,9 @@ pub struct Chain {
 impl Graph {
     pub fn new(files: &[(String, String)]) -> Graph {
         let props = crate::properties(files);
-        let modules: Vec<_> = files
-            .iter()
-            .filter_map(|(path, text)| lower::lower(path, text, &props))
+        let modules: Vec<_> = lower::mybatis::program(files, &props)
+            .into_iter()
+            .map(|(module, _)| module)
             .collect();
         let graph = taint::analyze(&modules, taint::Extra::default()).graph;
         let mut ids = Vec::new();

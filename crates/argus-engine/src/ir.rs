@@ -1,6 +1,6 @@
 //! Language-independent intermediate representation consumed by the taint engine.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Lang {
@@ -77,7 +77,7 @@ impl Lang {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Expr {
     Ident(String),
     Field(Box<Expr>, String),
@@ -95,7 +95,7 @@ pub enum Expr {
     Closure(Box<Func>),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Call {
     pub recv: Option<Expr>,
     pub name: String,
@@ -104,7 +104,7 @@ pub struct Call {
     pub is_new: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Stmt {
     Assign {
         targets: Vec<Expr>,
@@ -131,7 +131,7 @@ pub enum Stmt {
     },
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Param {
     pub name: String,
     pub ty: Option<String>,
@@ -140,7 +140,7 @@ pub struct Param {
     pub line: usize,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Func {
     pub name: String,
     pub class: Option<String>,
@@ -159,10 +159,16 @@ pub struct Module {
     /// Local alias -> canonical import path (`exec` -> `os/exec`).
     pub imports: HashMap<String, String>,
     pub funcs: Vec<Func>,
+    /// Methods declared without a body; calls to them stay external.
+    pub declarations: Vec<Func>,
     /// (class, field) -> declared type.
     pub fields: HashMap<(String, String), String>,
     /// class -> implemented interfaces / base classes.
     pub supertypes: HashMap<String, Vec<String>>,
+    /// Classes a Spring container instantiates and injects.
+    pub beans: HashSet<String>,
+    /// (mapper class, method) -> (`@Param` name, parameter).
+    pub sql_aliases: HashMap<(String, String), Vec<(String, String)>>,
     /// Weak algorithms chosen through a constant: (line, pattern rule id).
     pub weak: Vec<(usize, &'static str)>,
 }

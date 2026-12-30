@@ -303,7 +303,6 @@
   owasp: 'A08:2021'
   languages: [java, kotlin]
   pattern: 'new\s+ObjectInputStream\s*\('
-  unless-file: 'ObjectInputFilter|resolveClass'
   remediation: '避免反序列化不可信数据或设置 ObjectInputFilter。'
 
 - id: pattern/spel-parser

@@ -16,6 +16,7 @@ import { EvidencePanel } from "./evidence";
 import { FindingForm, reveal, Workbench } from "./workbench";
 import { AuditChecklist } from "./checklist";
 import { DynamicVerification } from "./dynamic";
+import { Gadgets } from "./gadgets";
 
 const KIND_LABEL = { source: "污点源", propagate: "传播", call: "跨函数", sink: "危险点", manual: "取证" };
 
@@ -544,7 +545,7 @@ export function ScanDetail({ id }: { id: string }) {
   const [baselineError, setBaselineError] = useState("");
   const load = useCallback(() => api.scan(id), [id]);
   const { data: scan, error, reload } = useLoad(load, (s) => s.state === "queued" || s.state === "running");
-  const [tab, setTab] = useState<"findings" | "deps" | "compliance" | "debug" | "workbench" | "checklist" | "dynamic">("findings");
+  const [tab, setTab] = useState<"findings" | "deps" | "compliance" | "debug" | "workbench" | "checklist" | "dynamic" | "gadgets">("findings");
   const [debugging, setDebugging] = useState<DebugStart>();
   const [dap, setDap] = useState(false);
   useEffect(() => {
@@ -649,9 +650,10 @@ export function ScanDetail({ id }: { id: string }) {
             <button className={tab === "workbench" ? "on" : ""} onClick={() => setTab("workbench")}>代码工作台</button>
             <button className={tab === "checklist" ? "on" : ""} onClick={() => setTab("checklist")}>审计清单</button>
             <button className={tab === "dynamic" ? "on" : ""} onClick={() => setTab("dynamic")}>动态验证 / IAST</button>
+            <button className={tab === "gadgets" ? "on" : ""} onClick={() => setTab("gadgets")}>反序列化链</button>
             <button className={tab === "debug" ? "on" : ""} onClick={() => setTab("debug")}>断点审计</button>
           </div>
-          {tab === "dynamic" ? <DynamicVerification scan={scan} onObserved={reload} onOpen={(file, line) => { reveal(scan.id, { file, line }); setTab("workbench"); }} /> : tab === "checklist" ? <AuditChecklist scanId={scan.id} onOpen={(file, line) => { reveal(scan.id, { file, line }); setTab("workbench"); }} /> : tab === "workbench" ? <Workbench scan={scan} reload={reload} onDebug={debug} /> : tab === "debug" ? <Debugger scan={scan} start={debugging} dap={dap} reload={reload} /> : tab === "compliance" ? <Compliance scanId={scan.id} /> : tab === "findings" ? <Findings scan={scan} trackers={integrations.trackers} reload={reload} hide={hide} setHide={setHide} dap={dap} onDebug={debug} /> : <Dependencies scan={scan} hide={hide} setHide={setHide} />}
+          {tab === "gadgets" ? <Gadgets scanId={scan.id} /> : tab === "dynamic" ? <DynamicVerification scan={scan} onObserved={reload} onOpen={(file, line) => { reveal(scan.id, { file, line }); setTab("workbench"); }} /> : tab === "checklist" ? <AuditChecklist scanId={scan.id} onOpen={(file, line) => { reveal(scan.id, { file, line }); setTab("workbench"); }} /> : tab === "workbench" ? <Workbench scan={scan} reload={reload} onDebug={debug} /> : tab === "debug" ? <Debugger scan={scan} start={debugging} dap={dap} reload={reload} /> : tab === "compliance" ? <Compliance scanId={scan.id} /> : tab === "findings" ? <Findings scan={scan} trackers={integrations.trackers} reload={reload} hide={hide} setHide={setHide} dap={dap} onDebug={debug} /> : <Dependencies scan={scan} hide={hide} setHide={setHide} />}
         </>
       )}
     </div>

@@ -7,6 +7,7 @@ mod guard;
 mod java;
 mod java_const;
 mod js;
+pub mod mybatis;
 mod python;
 
 use crate::ir::{Expr, Lang, Module, Stmt};
@@ -56,13 +57,17 @@ pub fn lower(path: &str, source: &str, props: &HashMap<String, String>) -> Optio
         depth: 0,
         props,
         consts: Default::default(),
+        reflect: Default::default(),
         module: Module {
             path: path.to_string(),
             lang,
             imports: Default::default(),
             funcs: Vec::new(),
+            declarations: Vec::new(),
             fields: Default::default(),
             supertypes: Default::default(),
+            beans: Default::default(),
+            sql_aliases: Default::default(),
             weak: Vec::new(),
         },
     };
@@ -84,6 +89,8 @@ pub(crate) struct Ctx<'s> {
     pub props: &'s HashMap<String, String>,
     /// Constant locals of the Java method being lowered.
     pub consts: HashMap<String, java_const::Const>,
+    /// Java locals holding a `Class` or `Method` named by constants.
+    pub reflect: HashMap<String, (String, Option<String>)>,
 }
 
 impl<'s> Ctx<'s> {

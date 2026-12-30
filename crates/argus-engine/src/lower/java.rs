@@ -1,6 +1,7 @@
 use super::java_const::{self, Const};
 use super::*;
 use crate::ir::{Call, Func, Param};
+use std::collections::HashMap;
 
 const BOUND: &[&str] = &[
     "RequestParam",
@@ -60,6 +61,13 @@ fn walk(ctx: &mut Ctx, n: Node, class: Option<&str>) {
                     }
                 }
                 ctx.module.supertypes.insert(name.clone(), supers);
+                let bean = annotations(c).any(|a| {
+                    ctx.field_text(a, "name")
+                        .is_some_and(|n| BEANS.contains(&n.as_str()))
+                });
+                if bean {
+                    ctx.module.beans.insert(name.clone());
+                }
                 if let Some(body) = c.child_by_field_name("body") {
                     walk(ctx, body, Some(&name));
                 }
@@ -81,9 +89,11 @@ fn walk(ctx: &mut Ctx, n: Node, class: Option<&str>) {
             "method_declaration" | "constructor_declaration" => {
                 if c.child_by_field_name("body").is_none() {
                     mybatis(ctx, c, class);
+                    interface_method(ctx, c, class);
                 }
                 if let Some(body) = c.child_by_field_name("body") {
                     ctx.consts = java_const::locals(ctx, c);
+                    ctx.reflect = reflected(ctx, c);
                     let mut out = Vec::new();
                     stmts(ctx, body, &mut out);
                     let f = Func {
@@ -102,6 +112,110 @@ fn walk(ctx: &mut Ctx, n: Node, class: Option<&str>) {
         }
     }
     ctx.leave();
+}
+
+const BEANS: &[&str] = &[
+    "Service",
+    "Component",
+    "Repository",
+    "Controller",
+    "RestController",
+];
+
+/// A method without a body, kept so calls through the interface have a target.
+fn interface_method(ctx: &mut Ctx, method: Node, class: Option<&str>) {
+    let name = ctx.field_text(method, "name").unwrap_or_default();
+    let params = params(ctx, method);
+    let Some(list) = method.child_by_field_name("parameters") else {
+        return;
+    };
+    let aliases: Vec<(String, String)> = named(list)
+        .into_iter()
+        .zip(&params)
+        .filter_map(|(node, param)| {
+            let alias = annotations(node)
+                .find(|a| ctx.field_text(*a, "name").as_deref() == Some("Param"))?;
+            let alias = ctx.text(alias).split('"').nth(1)?.to_string();
+            Some((alias, param.name.clone()))
+        })
+        .collect();
+    if let (Some(class), false) = (class, aliases.is_empty()) {
+        ctx.module
+            .sql_aliases
+            .insert((class.to_string(), name.clone()), aliases);
+    }
+    let ret_type = ctx.field_text(method, "type").map(|t| base_type(&t));
+    ctx.module.declarations.push(Func {
+        name,
+        class: class.map(str::to_string),
+        params,
+        body: Vec::new(),
+        line: line(method),
+        ret_type,
+        entry: false,
+    });
+}
+
+/// Locals bound to `Class.forName("x.Y")`, `Y.class` or `getMethod("run")` on one.
+fn reflected(ctx: &Ctx, method: Node) -> HashMap<String, (String, Option<String>)> {
+    let mut found = HashMap::new();
+    let mut declarators = Vec::new();
+    let mut queue = vec![method];
+    while let Some(n) = queue.pop() {
+        if n.kind() == "variable_declarator" {
+            declarators.push(n);
+        }
+        queue.extend(named(n));
+    }
+    declarators.sort_by_key(|n| n.start_byte());
+    for d in declarators {
+        let (Some(name), Some(value)) = (ctx.field_text(d, "name"), d.child_by_field_name("value"))
+        else {
+            continue;
+        };
+        if let Some(target) = reflection(ctx, &found, value) {
+            found.insert(name, target);
+        }
+    }
+    found
+}
+
+/// The (class, method) a reflective expression names through constants.
+fn reflection(
+    ctx: &Ctx,
+    locals: &HashMap<String, (String, Option<String>)>,
+    n: Node,
+) -> Option<(String, Option<String>)> {
+    let first_string = |n: Node| {
+        let first = *named(n.child_by_field_name("arguments")?).first()?;
+        match java_const::eval(ctx, &ctx.consts, first, 0)? {
+            Const::Str(s) => Some(s),
+            _ => None,
+        }
+    };
+    match n.kind() {
+        "identifier" => locals.get(ctx.text(n)).cloned(),
+        "class_literal" => {
+            let class = base_type(ctx.text(n).strip_suffix(".class")?);
+            Some((class, None))
+        }
+        "method_invocation" => {
+            let name = ctx.field_text(n, "name")?;
+            let object = n.child_by_field_name("object")?;
+            match name.as_str() {
+                "forName" if ctx.text(object).ends_with("Class") => {
+                    let class = first_string(n)?;
+                    Some((class.rsplit(['.', '$']).next()?.to_string(), None))
+                }
+                "getMethod" | "getDeclaredMethod" => {
+                    let (class, _) = reflection(ctx, locals, object)?;
+                    Some((class, Some(first_string(n)?)))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 const HANDLERS: &[&str] = &[
@@ -484,14 +598,33 @@ fn expr(ctx: &mut Ctx, n: Node) -> Expr {
         }
         "method_invocation" => {
             weak_algorithm(ctx, n);
-            let recv = n.child_by_field_name("object").map(|c| expr(ctx, c));
-            Expr::Call(Box::new(Call {
+            let object = n.child_by_field_name("object");
+            let recv = object.map(|c| expr(ctx, c));
+            let name = ctx.field_text(n, "name").unwrap_or_default();
+            let target = (name == "invoke")
+                .then(|| reflection(ctx, &ctx.reflect, object?))
+                .flatten();
+            let args = args(ctx, n);
+            let direct = target.and_then(|(class, method)| {
+                Some(Expr::Call(Box::new(Call {
+                    recv: Some(Expr::Ident(class)),
+                    name: method?,
+                    args: args.iter().skip(1).cloned().collect(),
+                    line: line(n),
+                    is_new: false,
+                })))
+            });
+            let call = Expr::Call(Box::new(Call {
                 recv,
-                name: ctx.field_text(n, "name").unwrap_or_default(),
-                args: args(ctx, n),
+                name,
+                args,
                 line: line(n),
                 is_new: false,
-            }))
+            }));
+            match direct {
+                Some(direct) => Expr::Union(vec![call, direct]),
+                None => call,
+            }
         }
         "object_creation_expression" => Expr::Call(Box::new(Call {
             recv: None,

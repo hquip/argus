@@ -690,7 +690,17 @@ export interface ManualFinding {
   evidence: string[];
 }
 
+export type GadgetChain = {
+  entry: string;
+  sink: string;
+  category: string;
+  severity: Severity;
+  steps: { class: string; method: string; origin: string }[];
+  remediation: string;
+};
+
 export const api = {
+  gadgets: (scan: string) => request<{ chains: GadgetChain[] }>(`/api/scans/${scan}/gadgets`),
   files: (scan: string) => request<string[]>(`/api/scans/${scan}/files`),
   file: (scan: string, path: string) => request<{ content: string }>(`/api/scans/${scan}/file?${new URLSearchParams({ path })}`),
   search: (scan: string, q: { q: string; regex: boolean; case_sensitive: boolean; path_glob: string }) =>
