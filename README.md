@@ -19,6 +19,8 @@ cargo build --release
 打开控制台后点击「新建扫描」，支持 Git 地址、上传 zip/tar 压缩包、服务器本地目录和内置演示项目。
 Docker Compose 下本地目录扫描读取 `/workspace`（默认挂载 `./examples`，用 `ARGUS_WORKSPACE` 修改）。
 
+内网或涉密环境用 `argus --airgap serve` 启动，禁止一切公网访问（见[严格离线模式](#严格离线模式)）。
+
 ## 命令行
 
 ```bash
@@ -168,6 +170,24 @@ Docker Compose 中 `ARGUS_OSV_DB` 是容器内路径（如挂载目录下的 `/w
 - 点击标识符查看定义、引用与调用者。基于 tree-sitter 语法树按名称匹配，不做类型解析，同名符号会一并列出。
 - 书签与笔记按项目保存；手工发现保存在当次扫描中，进入发现列表、质量门禁、合规映射、SARIF、审计报告和工单，并记入审计日志。重新扫描不会带过去。
 - “从此行启动污点断点”跳转到断点审计。
+
+## CPG 查询与 AI 审计
+
+`代码工作台` 的 **CPG 查询** 在内存中为扫描源码构建代码属性图（AST、控制流、数据/控制依赖、调用图），全部离线。内置 SQL 注入、命令注入、未鉴权接口、反序列化、SSRF 五个预设，也可以直接写链式查询：
+
+```
+cpg.method.name("run").caller
+cpg.call.name("exec").argument.reachableBy(cpg.parameter)
+cpg.route.unauthenticated
+cpg.literal.regex("(?i)select .* from")
+```
+
+- 起点：`method` `call` `parameter` `literal` `identifier` `route` `file` `returns` `control` `source`（客户端输入）。
+- 步骤：`name` `code` `regex` `inFile` `caller` `callSite` `callee` `call` `argument(n)` `parameter` `method` `controlledBy` `unauthenticated` `authenticated` `reachableBy(...)`。`name` 需完整匹配，其余为部分匹配。
+- 接口：`GET /api/scans/{id}/cpg/stats`、`POST /api/scans/{id}/cpg/query`（`{"query": "..."}`）。
+- 图查询按变量名做过程内数据依赖，经已解析的调用边跨函数，不区分字段、不识别净化函数；需要更精确的结论以污点扫描结果为准。
+
+右侧栏的 **AI 审计**（`POST /api/scans/{id}/workbench/ai-audit`）把所选代码、路由鉴权状态和调用上下游发给「设置 / AI 配置」中的模型（OpenAI 兼容接口，如内网 Ollama、vLLM），支持解释逻辑、鉴权/越权排查、验证 PoC 三种模式，可一键转为手工发现。发送前按密钥规则脱敏；`--airgap` 下只允许本机和内网地址。
 
 ## 严格离线模式
 

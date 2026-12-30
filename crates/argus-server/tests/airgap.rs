@@ -130,4 +130,32 @@ async fn strict_offline_mode() {
         error["error"].as_str().unwrap().contains("严格离线模式"),
         "{error}"
     );
+
+    // AI audit: a model on this network is called, a public one is refused
+    let body = json!({ "source": "demo" });
+    let (_, scan) = call(&app, "POST", "/api/scans", Some(body)).await;
+    let base = format!("/api/scans/{}", scan["id"].as_str().unwrap());
+    let mut files = Value::Null;
+    for _ in 0..200 {
+        if call(&app, "GET", &base, None).await.1["state"] == "done" {
+            files = call(&app, "GET", &format!("{base}/files"), None).await.1;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let audit = format!("{base}/workbench/ai-audit");
+    let selection = json!({ "file": files[0], "start_line": 1, "end_line": 2, "mode": "explain" });
+    for (url, expected) in [
+        ("http://8.8.8.8/v1", "严格离线模式"),
+        ("https://api.openai.com/v1", "严格离线模式"),
+        (&format!("{}/v1", intranet()), "不是 OpenAI 兼容格式"),
+    ] {
+        let settings = json!({ "base_url": url, "model": "m", "enabled": true, "timeout": 5 });
+        let (status, body) = call(&app, "PUT", "/api/settings/ai", Some(settings)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = call(&app, "POST", &audit, Some(selection.clone())).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{url}: {body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains(expected), "{url}: {error}");
+    }
 }

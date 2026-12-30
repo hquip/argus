@@ -306,12 +306,28 @@ fn stmts(ctx: &mut Ctx, n: Node, out: &mut Vec<Stmt>) {
             if let Some(c) = n.child_by_field_name("condition") {
                 out.push(Stmt::Expr(expr(ctx, c)));
             }
-            let then = block(ctx, n.child_by_field_name("consequence"));
+            let mut then = block(ctx, n.child_by_field_name("consequence"));
+            let condition = n.child_by_field_name("condition").map(|c| ctx.text(c));
+            then.splice(
+                0..0,
+                condition.and_then(super::fold).map_or_else(
+                    || condition.map(super::guard::checked).unwrap_or_default(),
+                    |_| Vec::new(),
+                ),
+            );
             let alt = n.child_by_field_name("alternative");
-            let exhaustive = alt.is_some();
+            let mut exhaustive = alt.is_some();
             let mut branches = vec![then];
             if exhaustive {
                 branches.push(block(ctx, alt));
+            }
+            match condition.and_then(super::fold) {
+                Some(true) => {
+                    branches.truncate(1);
+                    exhaustive = true;
+                }
+                Some(false) => branches[0].clear(),
+                None => {}
             }
             out.push(branch(branches, exhaustive));
             if let (Some(c), Some(t)) = (
@@ -455,6 +471,19 @@ fn expr(ctx: &mut Ctx, n: Node) -> Expr {
                 union(parts)
             } else {
                 Expr::List(vec![])
+            }
+        }
+        "subscript_expression"
+            if n.child_by_field_name("index")
+                .is_some_and(|k| k.kind() == "string") =>
+        {
+            let base = n.child_by_field_name("object").map(|c| expr(ctx, c));
+            let key = n
+                .child_by_field_name("index")
+                .and_then(|k| super::key_of(ctx.text(k)));
+            match (base, key) {
+                (Some(b), Some(key)) => Expr::Field(Box::new(b), key),
+                (b, _) => union(b.into_iter().collect()),
             }
         }
         _ => union(named(n).into_iter().map(|c| expr(ctx, c)).collect()),

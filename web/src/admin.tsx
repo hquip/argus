@@ -141,7 +141,7 @@ export function ChangePassword() {
 const ACTION_LABEL: Record<string, string> = {
   login: "登录", "login.failed": "登录失败", logout: "退出", "scan.create": "发起扫描", "scan.completed": "扫描完成",
   "scan.failed": "扫描失败", "scan.delete": "删除扫描", triage: "处理发现", "ai.triage": "AI 研判", "rule.edit": "修改规则",
-  "rule.delete": "删除规则", "rule.import": "导入规则", "checklist.update": "审计清单", "finding.retest": "复测", "settings.ai": "AI 配置", "settings.gate": "门禁策略", "settings.webhooks": "Webhook 配置",
+  "rule.delete": "删除规则", "rule.import": "导入规则", "checklist.update": "审计清单", "finding.retest": "复测", "ai.audit": "AI 审计", "settings.ai": "AI 配置", "settings.gate": "门禁策略", "settings.webhooks": "Webhook 配置",
   "webhook.notify": "发送通知", "user.bootstrap": "初始化管理员", "user.create": "创建用户", "user.update": "修改用户",
   "user.delete": "删除用户", "user.password": "修改口令", "baseline.set": "设置基线", "baseline.clear": "取消基线",
   "waiver.requested": "申请豁免", "waiver.approved": "批准豁免", "waiver.rejected": "驳回豁免", "waiver.expired": "豁免过期",

@@ -1,6 +1,7 @@
 //! Tree-sitter parsing and lowering into [`crate::ir`].
 
 mod clike;
+mod fold;
 mod go;
 mod guard;
 mod java;
@@ -9,6 +10,7 @@ mod js;
 mod python;
 
 use crate::ir::{Expr, Lang, Module, Stmt};
+pub(crate) use fold::fold;
 use std::collections::HashMap;
 use tree_sitter::{Node, Parser};
 
@@ -127,6 +129,14 @@ pub(crate) fn branch(branches: Vec<Vec<Stmt>>, exhaustive: bool) -> Stmt {
         branches,
         exhaustive,
     }
+}
+
+/// The member named by a literal key, as in `m["id"]`.
+pub(crate) fn key_of(key: &str) -> Option<String> {
+    let inner = key
+        .strip_prefix(['"', '\''])
+        .and_then(|k| k.strip_suffix(['"', '\'']))?;
+    (!inner.contains(['"', '\'', '$', '{', '\0'])).then(|| format!("[{inner}]"))
 }
 
 pub(crate) fn strip_quotes(s: &str) -> String {

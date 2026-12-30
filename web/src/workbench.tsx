@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { api, CATEGORY_LABEL, SEVERITIES, SEVERITY_LABEL, type Bookmark, type CallChain, type CodeSymbol, type Finding, type MatchKind, type Navigation, type Scan, type SearchHits, type Severity } from "./api";
 import { CodeView, type Reader } from "./code";
+import { AiAuditPanel, CpgPanel } from "./cpg";
 import type { DebugStart } from "./debug";
 import { EvidencePanel } from "./evidence";
 import { FileIcon, FileTree } from "./filetree";
@@ -223,7 +224,9 @@ export function Workbench({ scan, reload, onDebug }: { scan: Scan; reload: () =>
   const [sources, setSources] = useState<Record<string, string>>({});
   const [view, setView] = useState<View>(() => views.get(scan.id) ?? EMPTY);
   const [left, setLeft] = useState<"files" | "search" | "symbols">("files");
-  const [right, setRight] = useState<"marks" | "nav" | "chain">("marks");
+  const [right, setRight] = useState<"marks" | "nav" | "chain" | "ai">("marks");
+  const [graph, setGraph] = useState(false);
+  const [graphed, setGraphed] = useState(false);
   const [closed, setClosed] = useState(new Set<string>());
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
   const [word, setWord] = useState("");
@@ -412,6 +415,7 @@ export function Workbench({ scan, reload, onDebug }: { scan: Scan; reload: () =>
           <button className={`btn ${split ? "on" : ""}`} aria-pressed={!!split} disabled={!active} onClick={() => setView((v) => ({ ...v, split: v.split ? undefined : { file: v.active, line: v.selected[0] } }))}>分屏</button>
           <i />
           <button className={`btn ${routing ? "on" : ""}`} aria-pressed={routing} onClick={() => { setRouted(true); setRouting((r) => !r); }}>路由入口</button>
+          <button className={`btn ${graph ? "on" : ""}`} aria-pressed={graph} title="代码属性图查询" onClick={() => { setGraphed(true); setGraph((g) => !g); }}>CPG 查询</button>
           <button className="btn" title="快速打开文件 (Ctrl/⌘+P)" onClick={() => setPicking(true)}>打开文件</button>
           <button className="btn" disabled={!active || readOnly} onClick={() => { setNotice(""); setRecording(true); }}>记录发现</button>
           <button className="btn primary" disabled={!active || readOnly} title="从此行启动污点断点" aria-label="从此行启动污点断点" onClick={() => onDebug({ file: active, line: selected[0] })}><Icon name="bug" /> 断点</button>
@@ -443,15 +447,20 @@ export function Workbench({ scan, reload, onDebug }: { scan: Scan; reload: () =>
             </div>
           )}
         </div>}
+        <div hidden={!graph} className="cpg-dock">{graphed && <CpgPanel scan={scan.id} version={scan.findings} canQuery={!readOnly} onJump={(p) => { setRouting(false); jump(p); }} onClose={() => setGraph(false)} />}</div>
       </div>
 
       <div className="pane wb-right">
         <div className="wb-switch">
-          <button className={right === "marks" ? "on" : ""} onClick={() => setRight("marks")}>书签与笔记 · {bookmarks.length}</button>
-          <button className={right === "nav" ? "on" : ""} onClick={() => setRight("nav")}>代码导航</button>
+          <button className={right === "marks" ? "on" : ""} title="书签与笔记" onClick={() => setRight("marks")}>书签 · {bookmarks.length}</button>
+          <button className={right === "nav" ? "on" : ""} title="代码导航" onClick={() => setRight("nav")}>导航</button>
           <button className={right === "chain" ? "on" : ""} onClick={() => setRight("chain")}>调用链</button>
+          <button className={right === "ai" ? "on" : ""} onClick={() => setRight("ai")}>AI 审计</button>
         </div>
-        {right === "marks" ? (
+        <div hidden={right !== "ai"}>
+          <AiAuditPanel scan={scan.id} file={active} range={selected} symbol={word} readOnly={readOnly} onSaved={(f) => { setNotice(`已记录手工发现「${f.title}」，已计入发现列表、质量门禁与报告`); reload(); }} />
+        </div>
+        {right === "ai" ? null : right === "marks" ? (
           <>
             {active && !readOnly && (
               <form className="wb-pin" onSubmit={pin}>

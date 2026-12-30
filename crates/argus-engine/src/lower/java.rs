@@ -376,7 +376,10 @@ fn stmts(ctx: &mut Ctx, n: Node, out: &mut Vec<Stmt>) {
             if let Some(c) = n.child_by_field_name("condition") {
                 out.push(Stmt::Expr(expr(ctx, c)));
             }
-            let then = block(ctx, n.child_by_field_name("consequence"));
+            let mut then = block(ctx, n.child_by_field_name("consequence"));
+            if let Some(c) = n.child_by_field_name("condition") {
+                then.splice(0..0, super::guard::checked(ctx.text(c)));
+            }
             let alt = n.child_by_field_name("alternative");
             let exhaustive = alt.is_some();
             let mut branches = vec![then];

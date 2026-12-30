@@ -4,6 +4,7 @@ mod ai;
 mod auth;
 mod checklist;
 mod compliance;
+mod cpg;
 pub mod dap;
 mod dashboard;
 mod db;
@@ -949,6 +950,8 @@ fn action_of(method: &Method, path: &str) -> Option<&'static str> {
         p if p.starts_with("/api/debug/") || p.ends_with("/debug/sessions") => return None,
         // runtime verification records its outcome
         p if p.ends_with("/dap-verify") => return None,
+        p if p.ends_with("/cpg/query") => return None,
+        p if p.ends_with("/workbench/ai-audit") => "ai.audit",
         // waivers record each state change themselves
         p if p.starts_with("/api/waivers") || p.ends_with("/waivers") => return None,
         p if p.ends_with("/findings/manual") => "finding.manual",
@@ -1135,6 +1138,7 @@ fn assemble(config: Config, queue: Option<Queue>) -> io::Result<(Router, Shared)
         .merge(integrations::routes())
         .merge(debugger::routes())
         .merge(workbench::routes())
+        .merge(cpg::routes())
         .merge(checklist::routes())
         .merge(retest::routes())
         .merge(dashboard::routes())

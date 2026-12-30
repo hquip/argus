@@ -462,6 +462,51 @@ export interface Meta {
   allow_paths: string[];
 }
 
+export interface GraphNode {
+  id: number;
+  kind: string;
+  name: string;
+  file: string;
+  line: number;
+  snippet: string;
+  method: string;
+  detail: string;
+}
+export interface GraphQueryResult {
+  matches: GraphNode[];
+  paths: number[][];
+  nodes: GraphNode[];
+  edges: { from: number; to: number; kind: "ddg" | "call" | "return"; label: string }[];
+  total: number;
+  truncated: boolean;
+}
+export interface GraphStats {
+  files: number;
+  nodes: Record<string, number>;
+  edges: Record<string, number>;
+  presets: { id: string; label: string; query: string }[];
+  truncated: boolean;
+}
+export type AuditMode = "explain" | "authz_logic" | "poc";
+export interface AiAudit {
+  mode: AuditMode;
+  model: string;
+  content: string;
+  context: {
+    methods: { name: string; file: string; line: number }[];
+    routes: { name: string; auth: string; file: string; line: number }[];
+    callers: { name: string; file: string; line: number }[];
+    callees: { name: string; file: string; line: number }[];
+  };
+}
+
+export const cpgApi = {
+  stats: (scan: string) => request<GraphStats>(`/api/scans/${scan}/cpg/stats`),
+  query: (scan: string, query: string) => request<GraphQueryResult>(`/api/scans/${scan}/cpg/query`, { method: "POST", body: JSON.stringify({ query }) }),
+  audit: (scan: string, body: { file: string; start_line: number; end_line: number; symbol: string; mode: AuditMode }) =>
+    request<AiAudit>(`/api/scans/${scan}/workbench/ai-audit`, { method: "POST", body: JSON.stringify(body) }),
+};
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   headers.set("X-Argus", "1");

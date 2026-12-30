@@ -3,6 +3,7 @@
 pub mod airgap;
 pub mod bench;
 pub mod callgraph;
+pub mod cpg;
 pub mod debug;
 mod diff;
 mod iac;

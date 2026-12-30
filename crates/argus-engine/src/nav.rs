@@ -173,7 +173,7 @@ pub struct Navigation {
     pub truncated: bool,
 }
 
-fn kind_of(node: Node) -> Option<&'static str> {
+pub(crate) fn kind_of(node: Node) -> Option<&'static str> {
     let kind = node.kind();
     let function = [
         "function_declaration",
@@ -231,13 +231,13 @@ fn kind_of(node: Node) -> Option<&'static str> {
     None
 }
 
-fn is_name(node: Node) -> bool {
+pub(crate) fn is_name(node: Node) -> bool {
     let kind = node.kind();
     node.child_count() == 0 && (kind.ends_with("identifier") || matches!(kind, "name" | "constant"))
 }
 
 /// The identifier that names a definition.
-fn name_node(node: Node) -> Option<Node> {
+pub(crate) fn name_node(node: Node) -> Option<Node> {
     if let Some(name) = node.child_by_field_name("name") {
         return Some(name);
     }

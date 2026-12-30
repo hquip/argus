@@ -71,7 +71,7 @@ pub(crate) fn routes() -> Router<Shared> {
 }
 
 /// Reads the scan's sources off the async threads and hands them to `use_them`.
-async fn with_sources<T: Send + 'static>(
+pub(crate) async fn with_sources<T: Send + 'static>(
     app: Shared,
     t: Arc<Tenant>,
     id: String,

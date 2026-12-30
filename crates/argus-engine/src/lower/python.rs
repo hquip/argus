@@ -191,6 +191,13 @@ fn targets(ctx: &mut Ctx, n: Node) -> Vec<Expr> {
     }
 }
 
+fn literal_key(ctx: &Ctx, n: Node, field: &str) -> Option<String> {
+    let key = n.child_by_field_name(field)?;
+    (key.kind() == "string")
+        .then(|| super::key_of(ctx.text(key)))
+        .flatten()
+}
+
 fn stmts(ctx: &mut Ctx, n: Node, out: &mut Vec<Stmt>) {
     if !ctx.enter() {
         ctx.leave();
@@ -219,10 +226,22 @@ fn stmts(ctx: &mut Ctx, n: Node, out: &mut Vec<Stmt>) {
             if let Some(c) = n.child_by_field_name("condition") {
                 out.push(Stmt::Expr(expr(ctx, c)));
             }
-            let mut branches = vec![block(ctx, n.child_by_field_name("consequence"))];
+            let condition = n.child_by_field_name("condition").map(|c| ctx.text(c));
+            let constant = condition.and_then(super::fold);
+            let mut then = block(ctx, n.child_by_field_name("consequence"));
+            then.splice(
+                0..0,
+                condition.map(super::guard::checked).unwrap_or_default(),
+            );
+            if constant == Some(false) {
+                then.clear();
+            }
+            let mut branches = vec![then];
             let mut exhaustive = false;
             for c in named(n) {
-                if c.kind() == "elif_clause" {
+                if constant == Some(true) {
+                    exhaustive = true;
+                } else if c.kind() == "elif_clause" {
                     branches.push(block(ctx, c.child_by_field_name("consequence")));
                 } else if c.kind() == "else_clause" {
                     exhaustive = true;
@@ -351,6 +370,23 @@ fn expr(ctx: &mut Ctx, n: Node) -> Expr {
         "integer" | "float" | "true" | "false" | "none" => Expr::Lit(ctx.text(n).to_string()),
         "comparison_operator" | "not_operator" => {
             Expr::List(named(n).into_iter().map(|_| Expr::List(vec![])).collect())
+        }
+        "subscript" if literal_key(ctx, n, "subscript").is_some() => {
+            let base = n.child_by_field_name("value").map(|c| expr(ctx, c));
+            match (base, literal_key(ctx, n, "subscript")) {
+                (Some(b), Some(key)) => Expr::Field(Box::new(b), key),
+                _ => Expr::Lit(String::new()),
+            }
+        }
+        "pair" if literal_key(ctx, n, "key").is_some() => {
+            let value = n
+                .child_by_field_name("value")
+                .map(|v| expr(ctx, v))
+                .unwrap_or(Expr::Lit(String::new()));
+            Expr::Kw(
+                ctx.field_text(n, "key").unwrap_or_default(),
+                Box::new(value),
+            )
         }
         _ => union(named(n).into_iter().map(|c| expr(ctx, c)).collect()),
     };

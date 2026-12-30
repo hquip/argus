@@ -111,6 +111,14 @@ impl Graph {
         }
     }
 
+    /// Every resolved call: (file, line of the call, callee file, callee line).
+    pub(crate) fn links(&self) -> impl Iterator<Item = (&str, usize, &str, usize)> {
+        self.edges.iter().map(|&(from, to, at)| {
+            let (from, to) = (&self.funcs[from], &self.funcs[to]);
+            (from.file.as_str(), at, to.file.as_str(), to.line)
+        })
+    }
+
     /// Functions called `name` that the call on `file:line` resolves to, as
     /// (file, line) of their definitions.
     pub fn targets(&self, file: &str, line: usize, name: &str) -> Vec<(&str, usize)> {

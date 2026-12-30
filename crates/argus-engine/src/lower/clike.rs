@@ -488,7 +488,28 @@ fn stmts(ctx: &mut Ctx, n: Node, out: &mut Vec<Stmt>) {
                 }
             }
             has_else |= branches.len() > 1;
+            let text = condition.map(|c| ctx.text(c));
+            match text.and_then(super::fold) {
+                Some(true) => {
+                    branches.truncate(1);
+                    has_else = true;
+                }
+                Some(false) if !branches.is_empty() => branches[0].clear(),
+                _ => {
+                    if let Some(then) = branches.first_mut() {
+                        then.splice(0..0, text.map(super::guard::checked).unwrap_or_default());
+                    }
+                }
+            }
             out.push(branch(branches, has_else));
+            // `if not check: bail` guards what follows
+            if let (Some(c), Some(t)) = (
+                condition,
+                n.child_by_field_name("consequence")
+                    .or_else(|| n.child_by_field_name("body")),
+            ) {
+                out.extend(super::guard::guard(ctx.text(c), ctx.text(t)));
+            }
         }
         "switch_statement" | "switch_expression" | "match_expression" | "when_expression" => {
             let mut branches = Vec::new();
@@ -740,12 +761,21 @@ fn expr(ctx: &mut Ctx, n: Node) -> Expr {
                 None => Expr::Ident(name),
             }
         }
-        "subscript_expression" | "element_access_expression" | "index_expression" => n
-            .child_by_field_name("expression")
-            .or_else(|| n.child_by_field_name("argument"))
-            .or_else(|| named(n).first().copied())
-            .map(|c| expr(ctx, c))
-            .unwrap_or_else(lit),
+        "subscript_expression" | "element_access_expression" | "index_expression" => {
+            let parts = named(n);
+            let base = n
+                .child_by_field_name("expression")
+                .or_else(|| n.child_by_field_name("argument"))
+                .or_else(|| parts.first().copied())
+                .map(|c| expr(ctx, c));
+            let key = parts
+                .get(1)
+                .and_then(|k| super::key_of(ctx.text(*k).trim_matches(['[', ']'])));
+            match (base, key) {
+                (Some(b), Some(key)) => Expr::Field(Box::new(b), key),
+                (b, _) => b.unwrap_or_else(lit),
+            }
+        }
         "call_expression"
         | "function_call_expression"
         | "invocation_expression"

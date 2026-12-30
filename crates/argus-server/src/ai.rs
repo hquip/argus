@@ -483,6 +483,31 @@ fn enabled(t: &Tenant) -> ApiResult<Settings> {
     Ok(settings)
 }
 
+/// One free-form exchange with the configured model: (model, reply).
+pub(crate) async fn ask(
+    app: &Shared,
+    t: &Tenant,
+    system: &'static str,
+    user: String,
+) -> ApiResult<(String, String)> {
+    let settings = enabled(t)?;
+    let model = settings.model.clone();
+    let reply = blocking(app, move || {
+        chat(
+            &settings,
+            json!([
+                { "role": "system", "content": system },
+                { "role": "user", "content": user },
+            ]),
+        )
+    })
+    .await?
+    .map_err(|f| upstream(f.message))?;
+    // reasoning models put their draft first
+    let reply = reply.rsplit("</think>").next().unwrap_or_default().trim();
+    Ok((model, reply.chars().take(32_000).collect()))
+}
+
 fn result_of(t: &Tenant, id: &str) -> ApiResult<ScanResult> {
     find(t, id)?;
     t.store.result(id).map_err(|e| match e.kind() {

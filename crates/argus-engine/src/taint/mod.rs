@@ -14,6 +14,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 const MAX_ROUNDS: usize = 6;
 const MAX_TRACE: usize = 24;
 const MAX_TAINTS: usize = 8;
+/// Field accesses followed from a parameter.
+const MAX_PATH: usize = 4;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Loc {
@@ -47,6 +49,8 @@ enum Origin {
 #[derive(Clone, Debug)]
 struct Taint {
     origin: Origin,
+    /// For a parameter: the fields read from it, `\0`-separated.
+    path: String,
     /// Vulnerability classes already neutralised along this path.
     cleared: u64,
     trace: Vec<Step>,
@@ -57,7 +61,10 @@ type Val = Vec<Taint>;
 fn merge(into: &mut Val, other: Val) {
     for t in other {
         let room = into.len() < MAX_TAINTS;
-        match into.iter_mut().find(|x| x.origin == t.origin) {
+        match into
+            .iter_mut()
+            .find(|x| x.origin == t.origin && x.path == t.path)
+        {
             Some(x) => {
                 // a path on which less was sanitised wins
                 if x.cleared & !t.cleared != 0 {
@@ -73,6 +80,57 @@ fn merge(into: &mut Val, other: Val) {
 
 /// Set on a path that has been canonicalized, so that a prefix check holds.
 const NORMALIZED: u64 = 1 << 15;
+
+/// `a.b.c` as its variable and the members read from it.
+fn access_path(e: &Expr) -> Option<(&str, Vec<&str>)> {
+    match e {
+        Expr::Ident(n) => Some((n, Vec::new())),
+        Expr::Field(base, name) => {
+            let (root, mut parts) = access_path(base)?;
+            parts.push(name);
+            Some((root, parts))
+        }
+        _ => None,
+    }
+}
+
+/// The value an object literal gives the first member of `path`.
+fn literal_member<'e>(e: &'e Expr, path: &str) -> Option<&'e Expr> {
+    let member = path.split('\0').next().filter(|m| !m.is_empty())?;
+    let (Expr::Union(parts) | Expr::List(parts)) = e else {
+        return None;
+    };
+    let mut found = None;
+    for part in parts {
+        let Expr::Kw(key, value) = part else {
+            return None;
+        };
+        if key.trim_matches(['"', '\'']) == member {
+            found = Some(&**value);
+        }
+    }
+    found
+}
+
+/// Key of the slot holding one member of a variable.
+fn slot(root: &str, parts: &[&str]) -> String {
+    parts
+        .iter()
+        .fold(root.to_string(), |key, part| key + "\0." + part)
+}
+
+/// The value of `key`, or of the nearest object it is a member of.
+fn inherited(vars: &HashMap<String, Val>, mut key: &str) -> Val {
+    loop {
+        if let Some(v) = vars.get(key) {
+            return v.clone();
+        }
+        match key.rsplit_once('\0') {
+            Some((parent, _)) => key = parent,
+            None => return Val::new(),
+        }
+    }
+}
 
 fn qualified(func: &Func) -> String {
     match &func.class {
@@ -99,6 +157,7 @@ fn step(mut t: Taint, loc: Loc, func: &Func, kind: StepKind, note: String) -> Ta
 #[derive(Clone)]
 struct SinkHit {
     param: usize,
+    path: String,
     vuln: Vuln,
     cleared: u64,
     trace: Vec<Step>,
@@ -113,7 +172,7 @@ struct Summary {
 }
 
 impl Summary {
-    fn shape(&self) -> (Vec<(Origin2, u64)>, usize) {
+    fn shape(&self) -> (Vec<(Origin2, u64, &str)>, usize) {
         let ret = self
             .ret
             .iter()
@@ -122,7 +181,7 @@ impl Summary {
                     Origin::Source(m, l) => (0, m, l),
                     Origin::Param(i) => (1, i, 0),
                 };
-                (o, t.cleared)
+                (o, t.cleared, t.path.as_str())
             })
             .collect();
         (ret, self.sinks.len() + (self.writes.len() << 16))
@@ -166,7 +225,39 @@ struct State {
 }
 
 impl State {
-    fn join(&mut self, other: State) {
+    /// Replaces a variable, members included.
+    fn set(&mut self, name: &str, val: Val) {
+        let prefix = format!("{name}\0");
+        self.vars.retain(|k, _| !k.starts_with(&prefix));
+        self.vars.insert(name.to_string(), val);
+    }
+
+    /// Adds to a variable and every member of it: which one changed is unknown.
+    fn spread(&mut self, name: &str, val: Val) {
+        let prefix = format!("{name}\0");
+        for (k, v) in &mut self.vars {
+            if k.starts_with(&prefix) {
+                merge(v, val.clone());
+            }
+        }
+        merge(self.vars.entry(name.to_string()).or_default(), val);
+    }
+
+    fn join(&mut self, mut other: State) {
+        // a member written on one path keeps its object's value on the other
+        let members: BTreeSet<String> = self
+            .vars
+            .keys()
+            .chain(other.vars.keys())
+            .filter(|k| k.contains("\0."))
+            .cloned()
+            .collect();
+        for k in members {
+            let mine = inherited(&self.vars, &k);
+            let theirs = inherited(&other.vars, &k);
+            self.vars.insert(k.clone(), mine);
+            other.vars.insert(k, theirs);
+        }
         for (k, v) in other.vars {
             merge(self.vars.entry(k).or_default(), v);
         }
@@ -325,6 +416,7 @@ impl<'a> Engine<'a> {
             let taint = match &p.source {
                 Some(desc) => Taint {
                     origin: Origin::Source(module, p.line),
+                    path: String::new(),
                     cleared: 0,
                     trace: vec![Step {
                         loc,
@@ -335,6 +427,7 @@ impl<'a> Engine<'a> {
                 },
                 None => Taint {
                     origin: Origin::Param(i),
+                    path: String::new(),
                     cleared: 0,
                     trace: vec![],
                 },
@@ -431,6 +524,12 @@ impl<'a> Engine<'a> {
                     let package = values
                         .first()
                         .and_then(|v| self.package_of(frame, state, v));
+                    let members = match values.first() {
+                        Some(v) if values.len() == 1 && targets.len() == 1 => {
+                            self.members(frame, state, v)
+                        }
+                        _ => Vec::new(),
+                    };
                     match target {
                         Expr::Ident(name) if name != "_" => {
                             state.lists.remove(name);
@@ -465,8 +564,27 @@ impl<'a> Engine<'a> {
                             }
                             if *augment {
                                 merge(state.vars.entry(name.clone()).or_default(), val);
-                            } else {
+                            } else if members.is_empty() {
                                 state.vars.insert(name.clone(), val);
+                            } else {
+                                // an object built or copied member by member
+                                state.vars.insert(name.clone(), Val::new());
+                                for (member, v) in members {
+                                    let v = v
+                                        .into_iter()
+                                        .map(|t| {
+                                            let note = format!("污点传递到变量 {name}");
+                                            step(
+                                                t,
+                                                loc.clone(),
+                                                frame.func,
+                                                StepKind::Propagate,
+                                                note,
+                                            )
+                                        })
+                                        .collect();
+                                    state.vars.insert(format!("{name}{member}"), v);
+                                }
                             }
                         }
                         Expr::Ident(_) => {}
@@ -495,8 +613,24 @@ impl<'a> Engine<'a> {
                                     }
                                 }
                             }
-                            if let Some(root) = root_ident(other) {
-                                merge(state.vars.entry(root.to_string()).or_default(), val);
+                            match access_path(other) {
+                                Some((root, parts))
+                                    if state.vars.contains_key(root)
+                                        || self.own_field(frame, state, root).is_none() =>
+                                {
+                                    state.vars.entry(root.to_string()).or_default();
+                                    let key = slot(root, &parts);
+                                    let mut val = val;
+                                    if *augment {
+                                        merge(&mut val, inherited(&state.vars, &key));
+                                    }
+                                    state.set(&key, val);
+                                }
+                                _ => {
+                                    if let Some(root) = root_ident(other) {
+                                        state.spread(root, val);
+                                    }
+                                }
                             }
                         }
                     }
@@ -740,11 +874,125 @@ impl<'a> Engine<'a> {
                 }
                 Origin::Param(i) => {
                     let writes = &mut frame.summary.writes;
-                    if !writes.iter().any(|w| w.0 == i && w.1 == key) {
+                    if !writes
+                        .iter()
+                        .any(|w| w.0 == i && w.1 == key && w.2.path == t.path)
+                    {
                         writes.push((i, key.clone(), t.clone()));
                     }
                 }
             }
+        }
+    }
+
+    /// The members of an object literal or of a copied object, as slot suffixes.
+    fn members(
+        &mut self,
+        frame: &mut Frame<'a>,
+        state: &mut State,
+        e: &Expr,
+    ) -> Vec<(String, Val)> {
+        let parts = match e {
+            Expr::Kw(..) => std::slice::from_ref(e),
+            Expr::Union(parts) | Expr::List(parts) => parts,
+            Expr::Ident(source) => {
+                let prefix = format!("{source}\0.");
+                if !state.vars.keys().any(|k| k.starts_with(&prefix)) {
+                    return Vec::new();
+                }
+                return state
+                    .vars
+                    .iter()
+                    .filter(|(k, _)| k.starts_with(&prefix))
+                    .map(|(k, v)| (k[source.len()..].to_string(), v.clone()))
+                    .collect();
+            }
+            _ => return Vec::new(),
+        };
+        if parts.is_empty() || !parts.iter().all(|p| matches!(p, Expr::Kw(..))) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for part in parts {
+            if let Expr::Kw(key, value) = part {
+                let key = key.trim_matches(['"', '\'']);
+                let val = self.eval(frame, state, value);
+                out.push((format!("\0.{key}"), val.clone()));
+                out.push((format!("\0.[{key}]"), val));
+            }
+        }
+        out
+    }
+
+    /// Reads `base.name`, keeping members of one object apart.
+    fn member(&mut self, frame: &mut Frame<'a>, state: &mut State, e: &Expr) -> Val {
+        let Expr::Field(base, name) = e else {
+            return self.eval(frame, state, e);
+        };
+        let local = access_path(e).filter(|(root, _)| state.vars.contains_key(*root));
+        let precise = local.as_ref().is_some_and(|(root, _)| {
+            let prefix = format!("{root}\0.");
+            state.vars.keys().any(|k| k.starts_with(&prefix))
+        });
+        let mut out = match &local {
+            Some((root, parts)) if precise => {
+                let key = slot(root, parts);
+                let value = inherited(&state.vars, &key);
+                self.whole(state, &key, value)
+            }
+            _ => self.eval(frame, state, base),
+        };
+        if let Some((_, parts)) = &local {
+            // a parameter's member: the caller knows which part of the argument it is
+            for t in &mut out {
+                if matches!(t.origin, Origin::Param(_)) && !precise {
+                    let depth = t.path.split('\0').filter(|p| !p.is_empty()).count();
+                    if let Some(last) = parts.last().filter(|_| depth < MAX_PATH) {
+                        if !t.path.is_empty() {
+                            t.path.push('\0');
+                        }
+                        t.path.push_str(last);
+                    }
+                }
+            }
+        }
+        if let Some(class) = self.type_of(frame, state, base) {
+            let lang = self.modules[frame.module].lang;
+            let key = (lang, base_name(&class).to_string(), name.clone());
+            if let Some(stored) = self.heap.get(&key) {
+                merge(&mut out, stored.clone());
+            }
+        }
+        out
+    }
+
+    /// The part of an argument a callee reads through its parameter.
+    fn argument(
+        &mut self,
+        frame: &mut Frame<'a>,
+        state: &mut State,
+        call: &Call,
+        args: &[Val],
+        (param, path): (usize, &str),
+    ) -> Val {
+        let Some(whole) = args.get(param) else {
+            return Val::new();
+        };
+        let arg = call.args.get(param);
+        match arg.and_then(access_path) {
+            Some((root, parts)) if !path.is_empty() && state.vars.contains_key(root) => {
+                let e = parts
+                    .into_iter()
+                    .chain(path.split('\0'))
+                    .fold(Expr::Ident(root.to_string()), |base, part| {
+                        Expr::Field(Box::new(base), part.to_string())
+                    });
+                self.member(frame, state, &e)
+            }
+            _ => match arg.and_then(|a| literal_member(a, path)) {
+                Some(value) => self.eval(frame, state, value),
+                None => whole.clone(),
+            },
         }
     }
 
@@ -912,6 +1160,7 @@ impl<'a> Engine<'a> {
     fn source(&self, frame: &Frame<'a>, desc: &str) -> Val {
         vec![Taint {
             origin: Origin::Source(frame.module, frame.line),
+            path: String::new(),
             cleared: 0,
             trace: vec![Step {
                 loc: Loc {
@@ -994,15 +1243,7 @@ impl<'a> Engine<'a> {
                     let desc = format!("{}.{name}", self.path_of(frame.module, base));
                     return self.source(frame, &desc);
                 }
-                let mut out = self.eval(frame, state, base);
-                if let Some(class) = self.type_of(frame, state, base) {
-                    let lang = self.modules[frame.module].lang;
-                    let key = (lang, base_name(&class).to_string(), name.clone());
-                    if let Some(stored) = self.heap.get(&key) {
-                        merge(&mut out, stored.clone());
-                    }
-                }
-                out
+                self.member(frame, state, e)
             }
             Expr::Lit(_) => vec![],
             Expr::Kw(_, v) => self.eval(frame, state, v),
@@ -1075,7 +1316,7 @@ impl<'a> Engine<'a> {
                 catalog::Input::Writes(from, to) => {
                     for a in call.args.iter().take(to).skip(from) {
                         if let Some(root) = root_ident(a) {
-                            state.vars.insert(root.to_string(), source.clone());
+                            state.set(root, source.clone());
                         }
                     }
                     return source;
@@ -1097,7 +1338,7 @@ impl<'a> Engine<'a> {
                         StepKind::Propagate,
                         note,
                     );
-                    merge(state.vars.entry(root.to_string()).or_default(), vec![t]);
+                    state.spread(root, vec![t]);
                 }
             }
         }
@@ -1114,7 +1355,7 @@ impl<'a> Engine<'a> {
                 for a in &call.args {
                     if let Expr::Addr(inner) = a {
                         if let Some(root) = root_ident(inner) {
-                            state.vars.insert(root.to_string(), source.clone());
+                            state.set(root, source.clone());
                         }
                     }
                 }
@@ -1135,7 +1376,7 @@ impl<'a> Engine<'a> {
             for a in &call.args {
                 if let Expr::Addr(inner) = a {
                     if let Some(root) = root_ident(inner) {
-                        merge(state.vars.entry(root.to_string()).or_default(), out.clone());
+                        state.spread(root, out.clone());
                     }
                 }
             }
@@ -1144,7 +1385,7 @@ impl<'a> Engine<'a> {
                 "append" | "add" | "addAll" | "put" | "push" | "insert" | "WriteString" | "extend"
             ) {
                 if let Some(root) = call.recv.as_ref().and_then(root_ident) {
-                    merge(state.vars.entry(root.to_string()).or_default(), out.clone());
+                    state.spread(root, out.clone());
                 }
             }
         } else {
@@ -1159,14 +1400,8 @@ impl<'a> Engine<'a> {
                     continue;
                 };
                 for (param, key, stored) in summary.writes {
-                    for t in args.get(param).into_iter().flatten() {
-                        let mut t = step(
-                            t.clone(),
-                            loc.clone(),
-                            frame.func,
-                            StepKind::Call,
-                            note.clone(),
-                        );
+                    for t in self.argument(frame, state, call, &args, (param, &stored.path)) {
+                        let mut t = step(t, loc.clone(), frame.func, StepKind::Call, note.clone());
                         t.trace.extend(stored.trace.iter().cloned());
                         t.trace.truncate(MAX_TRACE);
                         t.cleared |= stored.cleared;
@@ -1174,20 +1409,11 @@ impl<'a> Engine<'a> {
                     }
                 }
                 for hit in summary.sinks {
-                    let Some(arg) = args.get(hit.param) else {
-                        continue;
-                    };
-                    for t in arg {
+                    for t in self.argument(frame, state, call, &args, (hit.param, &hit.path)) {
                         if (t.cleared | hit.cleared) & hit.vuln.bit() != 0 {
                             continue;
                         }
-                        let mut t = step(
-                            t.clone(),
-                            loc.clone(),
-                            frame.func,
-                            StepKind::Call,
-                            note.clone(),
-                        );
+                        let mut t = step(t, loc.clone(), frame.func, StepKind::Call, note.clone());
                         t.trace.extend(hit.trace.iter().cloned());
                         t.trace.truncate(MAX_TRACE);
                         self.record(frame, hit.vuln, t);
@@ -1201,14 +1427,9 @@ impl<'a> Engine<'a> {
                             merge(&mut out, vec![t]);
                         }
                         Origin::Param(i) => {
-                            for t in args.get(i).into_iter().flatten() {
-                                let mut t = step(
-                                    t.clone(),
-                                    loc.clone(),
-                                    frame.func,
-                                    StepKind::Call,
-                                    note.clone(),
-                                );
+                            for t in self.argument(frame, state, call, &args, (i, &r.path)) {
+                                let mut t =
+                                    step(t, loc.clone(), frame.func, StepKind::Call, note.clone());
                                 t.trace.extend(r.trace.iter().cloned());
                                 t.trace.truncate(MAX_TRACE);
                                 t.cleared |= r.cleared;
@@ -1394,12 +1615,14 @@ impl<'a> Engine<'a> {
                 let end = t.trace.last().map(|s| s.loc.clone());
                 let dup = frame.summary.sinks.iter().any(|h| {
                     h.param == param
+                        && h.path == t.path
                         && h.vuln == vuln
                         && h.trace.last().map(|s| s.loc.clone()) == end
                 });
                 if !dup {
                     frame.summary.sinks.push(SinkHit {
                         param,
+                        path: t.path,
                         vuln,
                         cleared: t.cleared,
                         trace: t.trace,

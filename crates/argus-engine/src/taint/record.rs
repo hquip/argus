@@ -68,6 +68,7 @@ pub(crate) fn record(
         let taint = match &p.source {
             Some(desc) => Taint {
                 origin: Origin::Source(entry.0, p.line),
+                path: String::new(),
                 cleared: 0,
                 trace: vec![Step {
                     loc: Loc {
@@ -81,6 +82,7 @@ pub(crate) fn record(
             },
             None => Taint {
                 origin: Origin::Param(i),
+                path: String::new(),
                 cleared: 0,
                 trace: vec![],
             },
@@ -256,6 +258,7 @@ impl<'a> Engine<'a> {
                     continue;
                 }
                 *val = vec![Taint {
+                    path: String::new(),
                     origin: Origin::Source(*module, line),
                     cleared: 0,
                     trace: vec![Step {
