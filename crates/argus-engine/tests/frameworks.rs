@@ -153,3 +153,27 @@ fn flask_and_fastapi() {
         ],
     );
 }
+
+#[test]
+fn jdk_http_server() {
+    let dir = std::env::temp_dir().join(format!("argus-httpexchange-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("Ping.java"),
+        r#"import com.sun.net.httpserver.HttpExchange;
+
+class Ping {
+    void handle(HttpExchange exchange) throws Exception {
+        String host = exchange.getRequestURI().getQuery();
+        Runtime.getRuntime().exec("ping " + host);
+        Runtime.getRuntime().exec("echo " + exchange.getRequestMethod());
+    }
+}
+"#,
+    )
+    .unwrap();
+    let r = scan(&dir, Options::default()).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let want = ("command-injection".to_string(), "Ping.java".to_string(), 6);
+    assert_eq!(flows(&r), BTreeSet::from([want]));
+}

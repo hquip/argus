@@ -953,7 +953,12 @@ pub fn normalizes_path(lang: Lang, path: &str, callee: &str) -> bool {
 pub fn is_request_type(lang: Lang, ty: &str) -> bool {
     let list: &[&str] = match lang {
         Lang::Go => &["http.Request", "gin.Context", "echo.Context", "fiber.Ctx"],
-        Lang::Java => &["HttpServletRequest", "ServletRequest", "WebRequest"],
+        Lang::Java => &[
+            "HttpServletRequest",
+            "ServletRequest",
+            "WebRequest",
+            "HttpExchange",
+        ],
         Lang::Php => &["Request"],
         Lang::CSharp => &["HttpRequest"],
         Lang::Rust => &["HttpRequest"],
@@ -972,6 +977,10 @@ pub fn is_safe_request_member(name: &str) -> bool {
             | "Context"
             | "context"
             | "getMethod"
+            | "getRequestMethod"
+            | "getResponseBody"
+            | "getResponseHeaders"
+            | "getLocalAddress"
             | "getContextPath"
             | "getSession"
             | "getAttribute"

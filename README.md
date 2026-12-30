@@ -141,7 +141,7 @@ Docker Compose 中 `ARGUS_OSV_DB` 是容器内路径（如挂载目录下的 `/w
 并可手动净化或污染某个变量来验证修复方案。也可以从任意文件、行和变量开始。
 重放按语句顺序走过所有分支（标注「条件分支内」），循环只走一次，调用深度最多 8 层；会话保存在服务进程内存中。
 
-**动态验证（DAP）**默认关闭，需以 `ARGUS_DAP_ENABLED=true` 启动。服务端连接到你已启动的调试适配器，
+**动态验证（DAP）**默认关闭，需以 `ARGUS_DAP_ENABLED=true` 启动。服务端连接到你已启动的调试适配器（Java 直连 JVM 的 JDWP 端口），
 在发现项所在行下断点，可选地发送一次 HTTP 请求触发，并记录命中时的调用栈与局部变量。被调试程序需由你自行启动：
 
 | 预设 | 启动方式 | 填写的端口 |
@@ -149,12 +149,15 @@ Docker Compose 中 `ARGUS_OSV_DB` 是容器内路径（如挂载目录下的 `/w
 | Python | `python -m debugpy --listen 127.0.0.1:5678 app.py` | 5678 |
 | Go | `dlv exec ./app --headless --accept-multiclient --continue --listen=127.0.0.1:2345`（编译时加 `-gcflags=all=-N -l`） | 2345 |
 | Node.js | `node --inspect=127.0.0.1:9229 app.js`，另起 js-debug 的 `node dapDebugServer.js 8123 127.0.0.1` | 8123 |
-| Java | JVM 开启 JDWP，前面需要一个 DAP 适配器（如 java-debug）；未经实测 | 适配器端口 |
+| Java | `javac -g` 编译，`java -agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:5005 …` 启动；Argus 直连 JDWP，无需适配器 | 5005 |
 
+- Java 按类的包名和源文件名匹配断点（包目录须与源码目录一致），含请求时才加载的类；只读取变量，不在目标 JVM 中调用任何方法。
+  JDWP 同一时间只接受一个调试器，验证前请断开 IDE。不带 `-g` 时能命中但读不到局部变量。
+  如需改走 java-debug 一类的 DAP 适配器（未经实测），端口填适配器端口，附加参数填 `{"adapter":"dap","hostName":"127.0.0.1","port":5005}`。
 - 只有填写了「攻击标记」且它出现在命中时的变量中，才能说明请求数据到达了该行；不填标记时只证明该行被执行到。
 - 开启后，审计员及以上角色可让服务端连接任意主机端口并发送 HTTP 请求，请只在可信网络和测试环境中启用。
 - 名称像密码、令牌的变量值和识别出的密钥会被遮盖，但实时变量仍可能包含业务敏感数据。
-- 测试：`ARGUS_TEST_PYTHON`（装有 debugpy、flask）、`ARGUS_TEST_JS_DEBUG`、`ARGUS_TEST_DLV` 未设置时对应用例直接通过。
+- 测试：`ARGUS_TEST_PYTHON`（装有 debugpy、flask）、`ARGUS_TEST_JS_DEBUG`、`ARGUS_TEST_DLV`、`ARGUS_TEST_JAVA`（JDK 的 `bin` 目录）未设置时对应用例直接通过。
 
 ## 增量扫描
 

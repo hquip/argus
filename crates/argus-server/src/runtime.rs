@@ -1,9 +1,10 @@
 //! Runtime verification: stop a running program on a finding's sink through its
-//! debug adapter and keep what it held there as evidence.
+//! debugger and keep what it held there as evidence.
 
 use crate::auth::Actor;
 use crate::dap::{self, Client, Preset, StackFrame, Stop, Variable};
 use crate::db::Kind;
+use crate::jdwp;
 use crate::store::{now, ScanState};
 use crate::tenant::Tenant;
 use crate::{bad, find, projects, ApiError, ApiResult, Shared};
@@ -49,6 +50,12 @@ struct Request {
     trigger: Option<Trigger>,
     #[serde(default)]
     timeout_secs: Option<u64>,
+}
+
+impl Request {
+    fn timeout(&self) -> Duration {
+        Duration::from_secs(self.timeout_secs.unwrap_or(20).clamp(3, 120))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -186,15 +193,62 @@ struct Attempt {
     response: Option<mpsc::Receiver<String>>,
 }
 
+/// Keeps the stop as evidence and says whether it is the one looked for.
+fn keep(request: &Request, stop: Stop, attempt: &mut Attempt) -> bool {
+    let matched = request
+        .marker
+        .as_deref()
+        .is_none_or(|m| stop.variables.iter().any(|v| v.value.contains(m)));
+    attempt.hit = Some(Hit { stop, matched });
+    matched
+}
+
+/// Breaks in a JVM through its own debug port, with no adapter in between.
+fn probe_jvm(
+    request: &Request,
+    source: &str,
+    line: usize,
+    attempt: &mut Attempt,
+) -> io::Result<()> {
+    let timeout = request.timeout();
+    let deadline = Instant::now() + timeout;
+    let mut session = jdwp::Session::attach(&request.host, request.port, source, line, deadline)?;
+    attempt.response = request.trigger.clone().map(|t| fire(t, timeout));
+    let outcome = loop {
+        let thread = match session.next_hit(deadline) {
+            Ok(thread) => thread,
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => break Ok(()),
+            Err(e) => break Err(e),
+        };
+        match session.snapshot(thread, deadline) {
+            Ok(stop) => {
+                if keep(request, stop, attempt) {
+                    break Ok(());
+                }
+            }
+            Err(e) => break Err(e),
+        }
+        if let Err(e) = session.resume(thread, deadline) {
+            break Err(e);
+        }
+    };
+    // a class loaded by the request itself is only armed while waiting
+    attempt.verified = session.armed();
+    outcome
+}
+
 /// Attaches, waits on the breakpoint and detaches again.
 fn probe(request: &Request, source: &str, line: usize, attempt: &mut Attempt) -> io::Result<()> {
-    let seconds = request.timeout_secs.unwrap_or(20).clamp(3, 120);
-    let timeout = Duration::from_secs(seconds);
-    let deadline = Instant::now() + timeout;
-    let connect = || Client::tcp(&request.host, request.port, Duration::from_secs(5));
     let preset = request.preset;
     let mut arguments = preset.attach();
     arguments.extend(request.attach.clone());
+    let through_adapter = arguments.remove("adapter").is_some_and(|a| a == "dap");
+    if preset == Preset::Java && !through_adapter {
+        return probe_jvm(request, source, line, attempt);
+    }
+    let timeout = request.timeout();
+    let deadline = Instant::now() + timeout;
+    let connect = || Client::tcp(&request.host, request.port, Duration::from_secs(5));
     let mut client = connect()?;
     attempt.verified = client.configure(
         preset.adapter_id(),
@@ -236,12 +290,7 @@ fn probe(request: &Request, source: &str, line: usize, attempt: &mut Attempt) ->
         if stopped["reason"] == "breakpoint" {
             match client.snapshot(id, deadline) {
                 Ok(stop) => {
-                    let matched = request
-                        .marker
-                        .as_deref()
-                        .is_none_or(|m| stop.variables.iter().any(|v| v.value.contains(m)));
-                    attempt.hit = Some(Hit { stop, matched });
-                    if matched {
+                    if keep(request, stop, attempt) {
                         break Ok(());
                     }
                 }
@@ -300,6 +349,8 @@ fn run(request: &Request, mut proof: Proof) -> Proof {
                 proof.status = Outcome::NotHit;
                 proof.message = if attempt.verified {
                     "等待超时，断点未被执行到".into()
+                } else if request.preset == Preset::Java {
+                    "等待超时；该行所在的类未加载或行号不匹配，请检查触发请求与源码根目录".into()
                 } else {
                     "等待超时；调试器未确认该断点，请检查源码根目录".into()
                 };

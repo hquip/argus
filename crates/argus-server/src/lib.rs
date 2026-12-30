@@ -9,6 +9,7 @@ mod debugger;
 mod hooks;
 mod intake;
 mod integrations;
+mod jdwp;
 pub mod objects;
 mod osv;
 pub mod pgtls;

@@ -11,10 +11,10 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 const MAX_MESSAGE: usize = 8 * 1024 * 1024;
-const MAX_FRAMES: u64 = 30;
-const MAX_VARIABLES: usize = 100;
-const MAX_CHILDREN: usize = 20;
-const MAX_VALUE: usize = 2000;
+pub(crate) const MAX_FRAMES: u64 = 30;
+pub(crate) const MAX_VARIABLES: usize = 100;
+pub(crate) const MAX_CHILDREN: usize = 20;
+pub(crate) const MAX_VALUE: usize = 2000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -25,7 +25,8 @@ pub enum Preset {
     Go,
     /// vscode-js-debug's `dapDebugServer.js`.
     Node,
-    /// A DAP adapter in front of JDWP (java-debug).
+    /// The JVM's own JDWP port; `"adapter": "dap"` in the attach arguments
+    /// goes through a DAP adapter such as java-debug instead.
     Java,
 }
 

@@ -545,3 +545,183 @@ func main() {
         assert!(get(&format!("http://127.0.0.1:{web}/?host=ok")).contains("ok"));
     }
 }
+
+const JAVA_SERVER: &str = r#"package shop;
+
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+
+public class Server {
+    public static void main(String[] args) throws IOException {
+        InetSocketAddress address = new InetSocketAddress("127.0.0.1", Integer.parseInt(args[0]));
+        HttpServer server = HttpServer.create(address, 0);
+        server.createContext("/ping", Server::ping);
+        server.start();
+    }
+
+    static void ping(HttpExchange exchange) throws IOException {
+        String query = exchange.getRequestURI().getQuery();
+        String host = query.substring(query.indexOf('=') + 1);
+        byte[] out = new Pinger().run(host);
+        exchange.sendResponseHeaders(200, out.length);
+        exchange.getResponseBody().write(out);
+        exchange.close();
+    }
+}
+"#;
+
+const JAVA_PINGER: &str = r#"package shop;
+
+import java.io.IOException;
+
+class Pinger {
+    private final String shell = "sh";
+
+    byte[] run(String host) throws IOException {
+        StringBuilder log = new StringBuilder("ping ").append(host);
+        String[] argv = {shell, "-c", "echo " + host};
+        Process process = Runtime.getRuntime().exec(argv);
+        return process.getInputStream().readAllBytes();
+    }
+}
+"#;
+
+const JAVA_SINK_LINE: u64 = 11;
+
+/// The Java preset: the JVM's own JDWP port, including a class that is only
+/// loaded by the request that hits it.
+#[tokio::test(flavor = "multi_thread")]
+async fn jdwp_verification_of_a_java_program() {
+    // the JDK's `bin` directory
+    let Ok(jdk) = std::env::var("ARGUS_TEST_JAVA") else {
+        return;
+    };
+    let jdk = PathBuf::from(jdk);
+    let root = temp("java");
+    let source = root.join("src");
+    std::fs::create_dir(source.join("shop")).unwrap();
+    std::fs::write(source.join("shop/Server.java"), JAVA_SERVER).unwrap();
+    std::fs::write(source.join("shop/Pinger.java"), JAVA_PINGER).unwrap();
+    let start = |classes: &str, debug: &str| {
+        let built = Command::new(jdk.join("javac"))
+            .args([debug, "-d"])
+            .arg(root.join(classes))
+            .args(["shop/Server.java", "shop/Pinger.java"])
+            .current_dir(&source)
+            .status()
+            .unwrap();
+        assert!(built.success());
+        let (jdwp, web) = (free_port(), free_port());
+        let target = Process(
+            Command::new(jdk.join("java"))
+                .arg(format!(
+                    "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:{jdwp}"
+                ))
+                .arg("-cp")
+                .arg(root.join(classes))
+                .args(["shop.Server", &web.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        // probing the JDWP port would consume the handshake, so only the web one
+        listening(web);
+        (target, jdwp, format!("http://127.0.0.1:{web}"))
+    };
+    let (_target, jdwp, base) = start("classes", "-g");
+
+    let app = server(&root, true);
+    let body = json!({ "source": "path", "value": source });
+    let (_, reply) = call(&app, "POST", "/api/scans", Some(body)).await;
+    let id = reply["id"].as_str().unwrap().to_string();
+    let mut finding = Value::Null;
+    for _ in 0..600 {
+        let (_, scan) = call(&app, "GET", &format!("/api/scans/{id}"), None).await;
+        if scan["state"] == "done" {
+            finding = scan["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["rule_id"] == "taint/command-injection")
+                .expect("command injection finding")
+                .clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(finding["file"], "shop/Pinger.java");
+    assert_eq!(finding["line"], JAVA_SINK_LINE);
+    let verify = format!(
+        "/api/scans/{id}/findings/{}/dap-verify",
+        finding["fingerprint"].as_str().unwrap()
+    );
+    let request = json!({
+        "host": "127.0.0.1", "port": jdwp, "preset": "java", "source_root": source,
+        "marker": "ARGUS_JAVA_MARK", "timeout_secs": 30,
+        "trigger": { "url": format!("{base}/ping?host=ARGUS_JAVA_MARK%3Bid") }
+    });
+    // the class is loaded by the first request, and already there for the second
+    for _ in 0..2 {
+        let (status, proof) = call(&app, "POST", &verify, Some(request.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{proof}");
+        println!("{}", serde_json::to_string_pretty(&proof).unwrap());
+        assert_eq!(proof["status"], "verified_exploitable", "{proof}");
+        assert_eq!(proof["frames"][0]["function"], "shop.Pinger.run");
+        assert_eq!(proof["frames"][0]["line"], JAVA_SINK_LINE);
+        assert_eq!(proof["frames"][0]["file"], proof["source"]);
+        assert_eq!(proof["frames"][1]["function"], "shop.Server.ping");
+        let value = |name: &str| {
+            proof["variables"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["name"] == name)
+                .map(|v| v["value"].as_str().unwrap().to_string())
+        };
+        assert_eq!(value("host").unwrap(), "\"ARGUS_JAVA_MARK;id\"");
+        assert_eq!(value("log").unwrap(), "\"ping ARGUS_JAVA_MARK;id\"");
+        assert_eq!(value("argv").unwrap(), "java.lang.String[3]");
+        assert_eq!(value("argv[2]").unwrap(), "\"echo ARGUS_JAVA_MARK;id\"");
+        assert_eq!(value("this.shell").unwrap(), "\"sh\"");
+        assert_eq!(proof["response"], "HTTP 200", "{proof}");
+        assert!(get(&format!("{base}/ping?host=ok")).contains("ok"));
+    }
+
+    // the line runs, but not with our payload
+    let mut other = request.clone();
+    other["timeout_secs"] = json!(5);
+    other["trigger"] = json!({ "url": format!("{base}/ping?host=harmless") });
+    let (_, proof) = call(&app, "POST", &verify, Some(other)).await;
+    assert_eq!(proof["status"], "not_hit", "{proof}");
+    assert!(proof["variables"].to_string().contains("harmless"));
+
+    let mut idle = request.clone();
+    idle["timeout_secs"] = json!(3);
+    idle["trigger"] = json!({ "url": format!("{base}/nothing") });
+    let (_, proof) = call(&app, "POST", &verify, Some(idle)).await;
+    assert_eq!(proof["status"], "not_hit", "{proof}");
+    assert_eq!(proof["message"], "等待超时，断点未被执行到", "{proof}");
+
+    let mut wrong = request.clone();
+    wrong["port"] = json!(base.rsplit(':').next().unwrap().parse::<u16>().unwrap());
+    let (_, proof) = call(&app, "POST", &verify, Some(wrong)).await;
+    assert_eq!(proof["status"], "error", "{proof}");
+    assert!(proof["message"].as_str().unwrap().contains("JDWP"));
+
+    // without `-g` there are no local variables to look for the marker in
+    let (_bare, jdwp, base) = start("bare", "-g:source,lines");
+    let mut stripped = request;
+    stripped["port"] = json!(jdwp);
+    stripped["timeout_secs"] = json!(5);
+    stripped["trigger"] = json!({ "url": format!("{base}/ping?host=ARGUS_JAVA_MARK") });
+    let (_, proof) = call(&app, "POST", &verify, Some(stripped)).await;
+    assert_eq!(proof["frames"][0]["line"], JAVA_SINK_LINE, "{proof}");
+    assert!(
+        proof["variables"].to_string().contains("javac -g"),
+        "{proof}"
+    );
+    assert_eq!(get(&format!("{base}/ping?host=ok")), "ok\n");
+}

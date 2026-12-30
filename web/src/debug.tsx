@@ -19,7 +19,7 @@ const PRESETS: Record<DapPreset, { label: string; port: number; hint: string }> 
   python: { label: "Python (debugpy)", port: 5678, hint: "python -m debugpy --listen 127.0.0.1:5678 app.py" },
   go: { label: "Go (Delve)", port: 2345, hint: "dlv exec ./app --headless --accept-multiclient --continue --listen=127.0.0.1:2345" },
   node: { label: "Node.js (js-debug)", port: 8123, hint: "node --inspect=127.0.0.1:9229 app.js，并运行 node dapDebugServer.js 8123 127.0.0.1" },
-  java: { label: "Java (JDWP + DAP 适配器)", port: 4711, hint: "JVM 开启 JDWP（默认 5005），端口填写位于其前面的 DAP 适配器" },
+  java: { label: "Java (JDWP 直连)", port: 5005, hint: "javac -g 编译后，java -agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:5005 启动；端口即 JDWP 端口" },
 };
 const PROOF = { verified_exploitable: "运行时已实锤", not_hit: "未命中", error: "验证失败" };
 
