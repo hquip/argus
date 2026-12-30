@@ -28,6 +28,7 @@ mod time;
 mod waivers;
 mod workbench;
 pub mod worker;
+pub mod workspace;
 
 use argus_engine::{sarif, sbom};
 use auth::{Actor, AuditDetail};
@@ -507,11 +508,11 @@ async fn upload(
             .unwrap_or_default()
             .to_string();
         let lower = name.to_lowercase();
-        if ![".zip", ".tar.gz", ".tgz", ".tar"]
+        if ![".zip", ".tar.gz", ".tgz", ".tar", ".jar", ".war", ".class"]
             .iter()
             .any(|e| lower.ends_with(e))
         {
-            return Err(bad("仅支持 .zip、.tar.gz、.tgz、.tar"));
+            return Err(bad(intake::UNSUPPORTED));
         }
         let data = field
             .bytes()
@@ -544,6 +545,7 @@ fn summary(scan: &Scan, triage: &HashMap<String, store::Triage>) -> Value {
         "duration_ms": scan.duration_ms, "total": scan.briefs.len(),
         "incremental": scan.incremental, "commit": scan.commit,
         "worker": scan.worker, "stage": scan.stage, "pr": scan.pr,
+        "decompiled_classes": scan.decompiled_classes, "decompiler_used": scan.decompiler_used,
         "active": severity, "status": status,
     })
 }
@@ -983,6 +985,7 @@ fn action_of(method: &Method, path: &str) -> Option<&'static str> {
                 "bookmark.add"
             }
         }
+        "/api/workspace/import" => "workspace.import",
         "/api/settings/sso" => "settings.sso",
         "/api/settings/osv-db/import" => "osv.import",
         "/api/settings/integrations" => "settings.integrations",
@@ -1148,6 +1151,7 @@ fn assemble(config: Config, queue: Option<Queue>) -> io::Result<(Router, Shared)
         .merge(debugger::routes())
         .merge(workbench::routes())
         .merge(evidence::routes())
+        .merge(workspace::routes())
         .merge(runtime::routes())
         .fallback(assets)
         .layer(middleware::from_fn_with_state(app.clone(), guard))

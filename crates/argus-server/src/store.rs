@@ -88,6 +88,11 @@ pub struct Scan {
     pub stage: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr: Option<PrRef>,
+    /// Set when the sources were reconstructed from bytecode.
+    #[serde(default)]
+    pub decompiled_classes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decompiler_used: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -189,6 +194,8 @@ pub fn complete(s: &mut Scan, result: &ScanResult) {
     s.lines = result.stats.lines;
     s.duration_ms = result.stats.duration_ms;
     s.incremental = result.incremental.clone();
+    s.decompiled_classes = result.decompiled_classes;
+    s.decompiler_used = result.decompiler_used.clone();
 }
 
 fn pending(scan: &Scan) -> bool {
@@ -269,6 +276,8 @@ impl Store {
             worker: None,
             stage: None,
             pr: None,
+            decompiled_classes: 0,
+            decompiler_used: None,
         };
         self.db.save(Kind::Scans, &scan.id, &scan)?;
         self.lock().scans.insert(scan.id.clone(), scan.clone());
@@ -321,6 +330,17 @@ impl Store {
             s.commit = commit;
             complete(s, result);
         })
+    }
+
+    /// Puts an imported scan in place of the one just created for it.
+    pub fn restore(&self, scan: &Scan, result: &ScanResult) -> io::Result<()> {
+        let mut inner = self.lock();
+        self.db.save(Kind::Results, &scan.id, result)?;
+        let mut scan = scan.clone();
+        scan.briefs = result.findings.iter().map(brief).collect();
+        self.db.save(Kind::Scans, &scan.id, &scan)?;
+        inner.scans.insert(scan.id.clone(), scan);
+        Ok(())
     }
 
     /// A "fixed" finding that is still there goes back to review.

@@ -6,8 +6,7 @@ use postgres::config::SslMode as Negotiate;
 use postgres::{Client, NoTls};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -133,8 +132,8 @@ enum Backend {
 
 struct Core {
     backend: Backend,
-    /// Sequence number and hash of the newest audit entry of each tenant.
-    heads: Mutex<HashMap<String, (u64, String)>>,
+    /// Serializes audit appends within this process.
+    appending: Mutex<()>,
 }
 
 /// The records of one tenant; users, sessions and tenants are the same from every handle.
@@ -352,7 +351,7 @@ impl Db {
         Ok(Db {
             core: Arc::new(Core {
                 backend,
-                heads: Mutex::new(HashMap::new()),
+                appending: Mutex::new(()),
             }),
             tenant: DEFAULT_TENANT.into(),
         })
@@ -588,15 +587,26 @@ impl Db {
         target: &str,
         detail: &str,
     ) -> io::Result<()> {
-        let mut heads = self.core.heads.lock().unwrap_or_else(|e| e.into_inner());
-        let head = match heads.get(&self.tenant) {
-            Some(head) => head.clone(),
-            None => self
-                .audit()?
-                .pop()
-                .map(|last| (last.seq, last.hash))
-                .unwrap_or_default(),
+        let _appending = self
+            .core
+            .appending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // `argus workspace` appends from a second process, so the newest
+        // entry is read back every time, under a lock for the file store
+        let _locked = match &self.core.backend {
+            Backend::File(dir) => {
+                let path = self.dir(dir, Kind::Scans).join("audit.lock");
+                let file = std::fs::File::options()
+                    .create(true)
+                    .append(true)
+                    .open(path)?;
+                file.lock()?;
+                Some(file)
+            }
+            Backend::Postgres(_) => None,
         };
+        let head = self.audit_head()?;
         let mut entry = AuditEntry {
             seq: head.0 + 1,
             at: now(),
@@ -629,8 +639,42 @@ impl Db {
                 })?;
             }
         }
-        heads.insert(self.tenant.clone(), (entry.seq, entry.hash));
         Ok(())
+    }
+
+    /// Sequence number and hash of the newest audit entry.
+    fn audit_head(&self) -> io::Result<(u64, String)> {
+        let line = match &self.core.backend {
+            Backend::File(dir) => {
+                match std::fs::File::open(self.dir(dir, Kind::Scans).join("audit.jsonl")) {
+                    Ok(mut file) => {
+                        let len = file.seek(SeekFrom::End(0))?;
+                        file.seek(SeekFrom::Start(len.saturating_sub(64 * 1024)))?;
+                        let mut tail = Vec::new();
+                        file.read_to_end(&mut tail)?;
+                        let tail = String::from_utf8_lossy(&tail);
+                        tail.lines().next_back().map(str::to_string)
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(e),
+                }
+            }
+            Backend::Postgres(jobs) => {
+                let tenant = self.tenant.clone();
+                Self::query(jobs, move |c| {
+                    let sql = "SELECT body::text FROM audit_logs WHERE tenant_id = $1 \
+                               ORDER BY seq DESC LIMIT 1";
+                    Ok(c.query_opt(sql, &[&tenant])?.map(|r| r.get(0)))
+                })?
+            }
+        };
+        match line {
+            Some(line) => {
+                let last: AuditEntry = serde_json::from_str(&line)?;
+                Ok((last.seq, last.hash))
+            }
+            None => Ok(Default::default()),
+        }
     }
 
     /// Oldest first.

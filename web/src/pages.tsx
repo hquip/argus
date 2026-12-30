@@ -105,7 +105,7 @@ export function ScanTable({ scans, onDelete }: { scans: Scan[]; onDelete?: (s: S
             <td>
               <a href={`#/scans/${s.id}`} className="project">{s.project}</a>
               {s.incremental && <span className="chip inc">增量</span>}
-              <small>{{ git: "Git 仓库", upload: "压缩包", path: "本地目录", demo: "演示项目" }[s.source]}</small>
+              <small>{{ git: "Git 仓库", upload: "压缩包", path: "本地目录", demo: "演示项目", import: "工作区导入" }[s.source]}</small>
             </td>
             <td>
               <StateBadge state={s.state} />

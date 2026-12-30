@@ -3,6 +3,7 @@ import { api, CATEGORY_LABEL, SEVERITIES, SEVERITY_LABEL, type Bookmark, type Ca
 import { CodeView, type Reader } from "./code";
 import type { DebugStart } from "./debug";
 import { EvidencePanel } from "./evidence";
+import { FileIcon, FileTree } from "./filetree";
 import { useRole } from "./session";
 import { ChainView, FilePicker, matchTag, RouteTable } from "./panorama";
 import { Icon, SeverityBadge } from "./ui";
@@ -42,78 +43,11 @@ function travel(v: View, step: number): View {
 /** Open files per scan, kept while the other tabs of the scan are shown. */
 const views = new Map<string, View>();
 
-interface Folder {
-  folders: Map<string, Folder>;
-  files: { name: string; path: string }[];
-  findings: number;
-  bookmarks: number;
-}
-
-const folder = (): Folder => ({ folders: new Map(), files: [], findings: 0, bookmarks: 0 });
-
-function tree(paths: string[], findings: Map<string, number>, bookmarks: Map<string, number>) {
-  const root = folder();
-  for (const path of paths) {
-    const parts = path.split("/");
-    let at = root;
-    for (const part of parts.slice(0, -1)) {
-      let next = at.folders.get(part);
-      if (!next) at.folders.set(part, (next = folder()));
-      at = next;
-      at.findings += findings.get(path) ?? 0;
-      at.bookmarks += bookmarks.get(path) ?? 0;
-    }
-    at.files.push({ name: parts[parts.length - 1], path });
-  }
-  return root;
-}
-
 const count = (items: { file: string }[]) => {
   const out = new Map<string, number>();
   for (const i of items) out.set(i.file, (out.get(i.file) ?? 0) + 1);
   return out;
 };
-
-function Counts({ findings, bookmarks }: { findings?: number; bookmarks?: number }) {
-  return (
-    <>
-      {!!findings && <b className="wb-count" title="发现项">{findings}</b>}
-      {!!bookmarks && <b className="wb-count marked" title="书签">{bookmarks}</b>}
-    </>
-  );
-}
-
-type TreeProps = { at: Folder; prefix: string; closed: Set<string>; toggle: (dir: string) => void; active: string; open: (path: string) => void; findings: Map<string, number>; bookmarks: Map<string, number> };
-
-function Tree(props: TreeProps) {
-  const { at, prefix, closed, toggle, active, open, findings, bookmarks } = props;
-  return (
-    <ul className="wb-tree">
-      {[...at.folders].sort(([a], [b]) => a.localeCompare(b)).map(([name, inner]) => {
-        const dir = `${prefix}${name}/`;
-        const shut = closed.has(dir);
-        return (
-          <li key={dir}>
-            <button className="wb-dir" aria-expanded={!shut} title={dir} onClick={() => toggle(dir)}>
-              <i>{shut ? "▸" : "▾"}</i>
-              <span>{name}</span>
-              <Counts findings={inner.findings} bookmarks={inner.bookmarks} />
-            </button>
-            {!shut && <Tree {...props} at={inner} prefix={dir} />}
-          </li>
-        );
-      })}
-      {at.files.sort((a, b) => a.name.localeCompare(b.name)).map((f) => (
-        <li key={f.path}>
-          <button className={`wb-file ${f.path === active ? "on" : ""}`} title={f.path} onClick={() => open(f.path)}>
-            <span>{f.name}</span>
-            <Counts findings={findings.get(f.path)} bookmarks={bookmarks.get(f.path)} />
-          </button>
-        </li>
-      ))}
-    </ul>
-  );
-}
 
 function Search({ scan, onJump }: { scan: string; onJump: (to: Place) => void }) {
   const [q, setQ] = useState("");
@@ -285,7 +219,6 @@ export function Workbench({ scan, reload, onDebug }: { scan: Scan; reload: () =>
   const [view, setView] = useState<View>(() => views.get(scan.id) ?? EMPTY);
   const [left, setLeft] = useState<"files" | "search" | "symbols">("files");
   const [right, setRight] = useState<"marks" | "nav" | "chain">("marks");
-  const [filter, setFilter] = useState("");
   const [closed, setClosed] = useState(new Set<string>());
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
   const [word, setWord] = useState("");
@@ -385,9 +318,6 @@ export function Workbench({ scan, reload, onDebug }: { scan: Scan; reload: () =>
 
   const findingCounts = useMemo(() => count(scan.findings ?? []), [scan.findings]);
   const bookmarkCounts = useMemo(() => count(bookmarks), [bookmarks]);
-  const shown = filter ? files.filter((f) => f.toLowerCase().includes(filter.toLowerCase())) : files;
-  const root = tree(shown, findingCounts, bookmarkCounts);
-
   const badges: Reader["badges"] = new Map();
   for (const f of findings) {
     if (f.file !== active) continue;
@@ -447,21 +377,7 @@ export function Workbench({ scan, reload, onDebug }: { scan: Scan; reload: () =>
           <button className={left === "symbols" ? "on" : ""} onClick={() => setLeft("symbols")}>符号</button>
         </div>
         <div hidden={left !== "files"}>
-          <input className="file-filter" value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="快速过滤文件" aria-label="快速过滤文件" />
-          <Tree
-            at={root}
-            prefix=""
-            closed={filter ? new Set() : closed}
-            toggle={(dir) => setClosed((c) => {
-              const next = new Set(c);
-              if (!next.delete(dir)) next.add(dir);
-              return next;
-            })}
-            active={active}
-            open={(path) => jump({ file: path, line: 1 })}
-            findings={findingCounts}
-            bookmarks={bookmarkCounts}
-          />
+          <FileTree files={files} active={active} open={(path) => jump({ file: path, line: 1 })} findings={findingCounts} bookmarks={bookmarkCounts} closed={closed} setClosed={setClosed} />
         </div>
         <div hidden={left !== "search"} ref={searchBox}>
           <Search scan={scan.id} onJump={jump} />
@@ -473,7 +389,7 @@ export function Workbench({ scan, reload, onDebug }: { scan: Scan; reload: () =>
         <div className="wb-tabs" role="tablist">
           {tabs.map((t) => (
             <span key={t} className={t === active ? "on" : ""}>
-              <button role="tab" aria-selected={t === active} title={t} onClick={() => jump({ file: t, line: 1 })}>{t.split("/").pop()}</button>
+              <button role="tab" aria-selected={t === active} title={t} onClick={() => jump({ file: t, line: 1 })}><FileIcon name={t} />{t.split("/").pop()}</button>
               <button className="wb-close" aria-label={`关闭 ${t}`} onClick={() => close(t)}>×</button>
             </span>
           ))}
@@ -481,16 +397,19 @@ export function Workbench({ scan, reload, onDebug }: { scan: Scan; reload: () =>
         <div className="wb-toolbar">
           <button className="btn" aria-label="后退" title="后退 (Alt+←)" disabled={view.at <= 0} onClick={() => setView((v) => travel(v, -1))}>←</button>
           <button className="btn" aria-label="前进" title="前进 (Alt+→)" disabled={view.at >= view.history.length - 1} onClick={() => setView((v) => travel(v, 1))}>→</button>
-          <span className="mono muted" title={active}>{active || "未打开文件"}{active && ` · ${range}`}</span>
-          <button className="btn" disabled={!word} title="先在代码中点击一个标识符 (F12)" onClick={() => navigate(word, selected[0], true)}>转到定义</button>
+          <span className="mono muted" title={active}>{active ? `${active.split("/").pop()} · ${range}` : "未打开文件"}</span>
+          {!!scan.decompiled_classes && <b className="chip decompiled" title={`${scan.decompiled_classes} 个 class，由 ${scan.decompiler_used} 还原`}>反编译源码</b>}
+          <i />
+          <button className="btn" disabled={!word} title="转到定义 (F12)：先在代码中点击一个标识符" onClick={() => navigate(word, selected[0], true)}>转到定义</button>
           <button className="btn" disabled={!word} title="先在代码中点击一个标识符" onClick={() => navigate(word, selected[0], false)}>查找引用</button>
-          <button className="btn" disabled={!active} onClick={() => { setRight("nav"); api.symbols(scan.id, active).then(setOutline).catch(fail); }}>文件大纲</button>
+          <button className="btn" disabled={!active} title="文件大纲" onClick={() => { setRight("nav"); api.symbols(scan.id, active).then(setOutline).catch(fail); }}>大纲</button>
           <button className="btn" disabled={!active} title="所点标识符或所在函数的调用链" onClick={() => trace(word, selected[0], depth)}>调用链</button>
           <button className={`btn ${split ? "on" : ""}`} aria-pressed={!!split} disabled={!active} onClick={() => setView((v) => ({ ...v, split: v.split ? undefined : { file: v.active, line: v.selected[0] } }))}>分屏</button>
+          <i />
           <button className={`btn ${routing ? "on" : ""}`} aria-pressed={routing} onClick={() => { setRouted(true); setRouting((r) => !r); }}>路由入口</button>
           <button className="btn" title="快速打开文件 (Ctrl/⌘+P)" onClick={() => setPicking(true)}>打开文件</button>
           <button className="btn" disabled={!active || readOnly} onClick={() => { setNotice(""); setRecording(true); }}>记录发现</button>
-          <button className="btn primary" disabled={!active || readOnly} onClick={() => onDebug({ file: active, line: selected[0] })}><Icon name="bug" /> 从此行启动污点断点</button>
+          <button className="btn primary" disabled={!active || readOnly} title="从此行启动污点断点" aria-label="从此行启动污点断点" onClick={() => onDebug({ file: active, line: selected[0] })}><Icon name="bug" /> 断点</button>
         </div>
         {error && <div className="alert">{error}</div>}
         {notice && <div className="alert warn" role="status">{notice}</div>}

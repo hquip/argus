@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 const MAX_UNPACKED: u64 = 256 * 1024 * 1024;
 const MAX_ENTRIES: usize = 20_000;
+pub const UNSUPPORTED: &str = "仅支持 .zip、.tar.gz、.tgz、.tar、.jar、.war、.class";
 const CLONE_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(rust_embed::RustEmbed)]
@@ -168,8 +169,8 @@ pub fn head_commit(repo: &Path) -> Option<String> {
 /// Resolves a local path and requires it to sit under one of the allowed roots.
 pub fn local_path(value: &str, allowed: &[PathBuf]) -> io::Result<PathBuf> {
     let path = std::fs::canonicalize(value).map_err(|_| invalid("路径不存在"))?;
-    if !path.is_dir() {
-        return Err(invalid("路径不是目录"));
+    if !(path.is_dir() || path.is_file() && argus_engine::jvm::accepts(&path)) {
+        return Err(invalid("路径不是目录或 jar/war/class/zip 文件"));
     }
     if !allowed.iter().any(|root| path.starts_with(root)) {
         return Err(invalid(
@@ -229,12 +230,17 @@ impl Budget {
 }
 
 /// Unpacks `.zip`, `.tar.gz`/`.tgz` or `.tar`. Links inside archives are ignored.
+/// Java binaries are stored as they are, for the scan to decompile.
 pub fn unpack(filename: &str, data: &[u8], dest: &Path) -> io::Result<()> {
     let name = filename.to_lowercase();
     let mut budget = Budget {
         bytes: 0,
         entries: 0,
     };
+    if [".jar", ".war", ".class"].iter().any(|e| name.ends_with(e)) {
+        let path = safe_join(dest, Path::new(filename))?;
+        return budget.write(&path, &mut io::Cursor::new(data));
+    }
     if name.ends_with(".zip") {
         let mut zip = zip::ZipArchive::new(io::Cursor::new(data))
             .map_err(|e| invalid(format!("无法读取 zip：{e}")))?;
@@ -256,7 +262,7 @@ pub fn unpack(filename: &str, data: &[u8], dest: &Path) -> io::Result<()> {
     } else if name.ends_with(".tar") {
         Box::new(data)
     } else {
-        return Err(invalid("仅支持 .zip、.tar.gz、.tgz、.tar"));
+        return Err(invalid(UNSUPPORTED));
     };
     let mut archive = tar::Archive::new(reader);
     for entry in archive.entries()? {

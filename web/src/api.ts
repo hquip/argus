@@ -316,6 +316,8 @@ export interface WorkerStatus {
 }
 
 export interface Scan {
+  decompiled_classes?: number;
+  decompiler_used?: string | null;
   incremental?: Incremental | null;
   pr?: PrRef | null;
   commit?: string | null;
@@ -416,6 +418,24 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
   const text = response.status === 204 ? "" : await response.text();
   return (text ? JSON.parse(text) : undefined) as T;
+}
+
+export interface MergeCount {
+  added: number;
+  updated: number;
+  skipped: number;
+}
+
+export interface ImportSummary {
+  mode: "new" | "merge";
+  scan_id: string;
+  project: string;
+  findings: MergeCount;
+  triage: MergeCount;
+  bookmarks: MergeCount;
+  evidence: MergeCount;
+  waivers: MergeCount;
+  notes: string[];
 }
 
 export interface SearchHits {
@@ -610,6 +630,8 @@ export const api = {
     form.append("file", file);
     return request<Scan>("/api/uploads", { method: "POST", body: form });
   },
+  importWorkspace: (file: File, target?: string) =>
+    request<ImportSummary>(`/api/workspace/import?${target ? `mode=merge&target=${target}` : "mode=new"}`, { method: "POST", body: file }),
   source: (id: string, path: string) =>
     request<{ content: string }>(`/api/scans/${id}/source?path=${encodeURIComponent(path)}`),
   rules: () => request<{ rules: Rule[] }>("/api/rules"),

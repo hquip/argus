@@ -1,5 +1,6 @@
 use argus_engine::{bench, osvdb, sarif, sbom, Options, Severity};
-use clap::{Parser, Subcommand, ValueEnum};
+use argus_server::workspace;
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -53,7 +54,7 @@ enum Command {
         #[command(subcommand)]
         command: OsvCommand,
     },
-    /// 在命令行扫描目录
+    /// 在命令行扫描目录，或 jar/war/class/zip 文件
     Scan {
         path: PathBuf,
         #[arg(long, value_enum, default_value = "text")]
@@ -84,6 +85,11 @@ enum Command {
         #[arg(long, requires = "incremental")]
         diff_only: bool,
     },
+    /// 离线导出、导入审计工作区（与服务共用数据目录；导入时请先停止服务）
+    Workspace {
+        #[command(subcommand)]
+        command: WorkspaceCommand,
+    },
     /// 用 OWASP Benchmark 测试集给引擎打分
     Benchmark {
         /// BenchmarkJava 仓库目录
@@ -95,6 +101,95 @@ enum Command {
         #[arg(long)]
         json: Option<PathBuf>,
     },
+}
+
+#[derive(Args)]
+struct Records {
+    /// 数据目录
+    #[arg(long, env = "ARGUS_DATA", default_value = "argus-data")]
+    data: PathBuf,
+    /// PostgreSQL 连接串；不设置时读写数据目录
+    #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
+    database_url: Option<String>,
+    /// 租户 id
+    #[arg(long)]
+    tenant: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum WorkspaceCommand {
+    /// 把一次扫描及其审计记录打包为 zip
+    Export {
+        scan_id: String,
+        #[arg(long, short)]
+        output: PathBuf,
+        /// 不打包源码快照
+        #[arg(long)]
+        no_source: bool,
+        #[command(flatten)]
+        records: Records,
+    },
+    /// 还原为新扫描，或合并到已有扫描
+    Import {
+        file: PathBuf,
+        #[arg(long, value_enum)]
+        mode: ImportMode,
+        /// merge 模式的目标扫描 id
+        #[arg(long, required_if_eq("mode", "merge"))]
+        target_scan: Option<String>,
+        #[command(flatten)]
+        records: Records,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ImportMode {
+    New,
+    Merge,
+}
+
+fn workspace_command(command: WorkspaceCommand) -> Result<(), Box<dyn std::error::Error>> {
+    match command {
+        WorkspaceCommand::Export {
+            scan_id,
+            output,
+            no_source,
+            records,
+        } => {
+            let bundle = workspace::export_offline(
+                &records.data,
+                records.database_url.as_deref().filter(|u| !u.is_empty()),
+                records.tenant.as_deref(),
+                &scan_id,
+                !no_source,
+            )?;
+            std::fs::write(&output, bundle)?;
+            println!("已导出工作区: {}", output.display());
+        }
+        WorkspaceCommand::Import {
+            file,
+            mode,
+            target_scan,
+            records,
+        } => {
+            if std::fs::metadata(&file)?.len() > workspace::MAX_BUNDLE as u64 {
+                return Err("工作区文件超过 256 MB".into());
+            }
+            let mode = match (mode, &target_scan) {
+                (ImportMode::Merge, Some(target)) => workspace::Mode::Merge(target),
+                _ => workspace::Mode::New,
+            };
+            let summary = workspace::import_offline(
+                &records.data,
+                records.database_url.as_deref().filter(|u| !u.is_empty()),
+                records.tenant.as_deref(),
+                std::fs::read(&file)?,
+                mode,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -220,6 +315,10 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
             tokio::runtime::Runtime::new()?.block_on(argus_server::serve(config))?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Workspace { command } => {
+            workspace_command(command)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Osv { command } => {
             osv(command)?;
             Ok(ExitCode::SUCCESS)
@@ -289,6 +388,12 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
                         result.stats.lines,
                         result.stats.duration_ms
                     ));
+                    if let Some(tool) = &result.decompiler_used {
+                        out.push_str(&format!(
+                            "\n反编译源码: {} 个 class（{tool}），行号与原始源码不一致",
+                            result.decompiled_classes
+                        ));
+                    }
                     out
                 }
             };

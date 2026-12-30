@@ -211,15 +211,33 @@
   .wb-switch { display: flex; gap: 4px; margin-bottom: 8px; }
   .wb-switch button { padding: 3px 8px; border-radius: 6px; font-size: 12px; color: var(--muted); border: 1px solid transparent; }
   .wb-switch button.on { border-color: var(--line-2); color: var(--text); font-weight: 600; }
-  .wb-tree { list-style: none; margin: 0; padding: 0; }
-  .wb-tree .wb-tree { padding-left: 12px; }
-  .wb-tree button { display: flex; align-items: center; gap: 5px; width: 100%; padding: 2px 4px; border-radius: 4px; font: 12px var(--mono); text-align: left; }
-  .wb-tree button > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .wb-tree button:hover, .wb-tree button.on { background: var(--line); }
-  .wb-tree i { font-style: normal; width: 10px; color: var(--muted); }
-  .wb-tree .wb-file { padding-left: 19px; }
-  .wb-count { font-size: 10px; line-height: 15px; min-width: 16px; padding: 0 4px; border-radius: 8px; text-align: center; background: rgba(198, 40, 40, .16); color: var(--critical); }
-  .wb-count.marked { background: rgba(37, 99, 235, .18); color: #3b82f6; }
+  .ft-head { display: flex; align-items: center; gap: 2px; margin: 0 0 6px; font-size: 12.5px; }
+  .ft-head > span { margin: 0 auto 0 4px; font-size: 11.5px; }
+  .ft-tool { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 5px; color: var(--muted); }
+  .ft-tool:hover:not(:disabled) { background: var(--line); color: var(--text); }
+  .ft-tool:disabled { opacity: .4; }
+  .ft .file-filter { width: 100%; margin-bottom: 6px; font-size: 12px; }
+  .wb-tree, .wb-tree ul { list-style: none; margin: 0; padding: 0; }
+  .ft-children { position: relative; }
+  .ft-children::before { content: ""; position: absolute; top: 0; bottom: 0; left: var(--guide); width: 1px; background: var(--line); pointer-events: none; z-index: 1; }
+  .ft-row { display: flex; align-items: center; gap: 4px; width: max-content; min-width: 100%; height: 22px; padding-right: 8px; border-radius: 6px; font-size: 13px; text-align: left; color: var(--text); white-space: nowrap; }
+  .ft-row > span { flex: 1; }
+  .ft-row > svg { flex-shrink: 0; }
+  .ft-row:hover { background: var(--ft-hover); }
+  .ft-row.on { background: var(--ft-selected); }
+  .ft-chevron, .ft-folder { color: var(--muted); }
+  .ft-count { font-weight: 400; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .ft-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--critical); opacity: .7; }
+  .ft-mark { color: var(--accent-2); }
+  .ft-icon { flex-shrink: 0; }
+  .ft-icon rect { fill: color-mix(in srgb, currentColor 14%, transparent); stroke: currentColor; stroke-width: 1; }
+  .ft-icon text { fill: currentColor; font-weight: 700; font-family: system-ui, sans-serif; }
+  .ft-blue { color: var(--ft-blue); } .ft-cyan { color: var(--ft-cyan); } .ft-green { color: var(--ft-green); } .ft-amber { color: var(--ft-amber); }
+  .ft-orange { color: var(--ft-orange); } .ft-red { color: var(--ft-red); } .ft-purple { color: var(--ft-purple); } .ft-gray { color: var(--muted); }
+  .chip.decompiled { font-weight: 600; font-size: 11px; white-space: nowrap; color: var(--accent-2); border-color: currentColor; }
+  .import-summary table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  .import-summary th, .import-summary td { text-align: left; padding: 3px 8px; border-bottom: 1px solid var(--line); }
+  .import-summary p { margin: 6px 0 0; font-size: 12px; overflow-wrap: anywhere; }
   .wb-search { display: flex; flex-wrap: wrap; gap: 6px; font-size: 12px; }
   .wb-search input:not([type="checkbox"]) { width: 100%; }
   .wb-note { font-size: 12px; margin: 8px 0; padding: 0 2px; }
@@ -232,10 +250,16 @@
   .wb-tabs { display: flex; overflow-x: auto; border-bottom: 1px solid var(--line); min-height: 33px; flex-shrink: 0; }
   .wb-tabs > span { display: inline-flex; align-items: center; border-right: 1px solid var(--line); border-bottom: 2px solid transparent; color: var(--muted); }
   .wb-tabs > span.on { border-bottom-color: var(--text); color: var(--text); }
-  .wb-tabs button { padding: 6px 4px 6px 10px; font: 12px var(--mono); white-space: nowrap; }
+  .wb-tabs button { display: inline-flex; align-items: center; gap: 5px; padding: 6px 4px 6px 10px; font-size: 12.5px; white-space: nowrap; }
   .wb-tabs .wb-close { padding: 6px 8px; font-size: 14px; }
-  .wb-toolbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 8px 10px; border-bottom: 1px solid var(--line); }
-  .wb-toolbar > span { margin-right: auto; font-size: 12px; overflow-wrap: anywhere; }
+  .wb-toolbar { display: flex; gap: 2px; align-items: center; height: 38px; flex-shrink: 0; padding: 0 8px; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: thin; }
+  .wb-toolbar > * { flex-shrink: 0; white-space: nowrap; }
+  .wb-toolbar > span { flex: 1 1 0; min-width: 0; margin: 0 6px; font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
+  .wb-toolbar > i { width: 1px; height: 18px; margin: 0 4px; background: var(--line); }
+  .wb-toolbar .btn:not(.primary) { padding: 3px 7px; font-size: 12px; border-color: transparent; background: none; }
+  .wb-toolbar .btn:not(.primary):hover:not(:disabled) { background: var(--ft-hover); }
+  .wb-toolbar .btn.on:not(.primary) { background: var(--ft-selected); }
+  .wb-toolbar .btn.primary { padding: 3px 9px; font-size: 12px; margin-left: 4px; }
   .wb-center .alert { margin: 8px 10px; }
   .wb-center .viewer { flex: 1; align-self: stretch; position: static; min-height: 0; display: flex; flex-direction: column; border: 0; border-radius: 0; }
   .wb-center .code { flex: 1; min-height: 0; max-height: none; }
@@ -281,7 +305,7 @@
 }
 
 :root[data-theme] {
-  .wb-toolbar .btn.on { border-color: var(--accent, var(--text)); background: var(--panel-2); }
+  .wb-toolbar .btn.on:not(.primary) { border-color: var(--accent, var(--text)); background: var(--panel-2); }
   .wb-panes { flex: 1; display: grid; min-height: 0; min-width: 0; grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
   .wb-center > div:not([class]):not([hidden]) { flex: 1; min-height: 0; overflow: auto; }
   .wb-panes.split { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }

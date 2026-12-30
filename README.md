@@ -187,6 +187,31 @@ Docker Compose 中 `ARGUS_OSV_DB` 是容器内路径（如挂载目录下的 `/w
 - **手工发现维护**：`PUT`/`DELETE /api/scans/{id}/findings/manual/{fp}`。启用登录时删除需要管理员。
 - **证据截图**：发现详情与工作台中可上传 PNG/JPEG/GIF/WebP（单张 5 MB，每个发现 10 张），存于本地或 S3，并以 data URI 内嵌到 HTML 报告。
 
+## 反编译审计
+
+`argus scan`、本地目录扫描和网页上传都接受 `.jar`、`.war`、`.class`，以及包含它们的 `.zip`。字节码在本机还原为 `.java` 后走完整分析流程（污点、路由、代码工作台、书签、手工发现、断点审计），扫描详情会显示 `反编译源码`。
+
+反编译器按以下顺序选用：
+
+1. `ARGUS_DECOMPILER_JAR` 指向的 CFR 或 Vineflower（需要 `java`）
+2. `PATH` 中的 `cfr` / `vineflower`，或 `/usr/share/java/{cfr,vineflower}.jar`
+3. 内置反编译器（纯 Rust，不需要 JDK）
+4. 仅当内置反编译器无法解析时用 `javap`，得到字节码清单而非 Java 源码
+
+限制：行号与原始源码不一致；内置反编译器不保证输出可编译（泛型丢失，复杂控制流以注释呈现）；`lib/` 下的依赖 JAR 不反编译；目录中已有 Java/Kotlin 源码时不反编译其中的产物。
+
+## 离线工作区打包交接
+
+在扫描详情页点 `导出工作区` 下载 `.zip`（扫描与发现、研判、豁免、书签笔记、证据截图，可选源码快照）。在另一台 Argus 上用 `新建扫描 → 导入工作区` 还原为新扫描，或在扫描详情页 `导入工作区` 合并另一位审计员的成果。
+
+```sh
+argus workspace export <scan_id> -o audit.zip [--no-source] --data argus-data
+argus workspace import audit.zip --mode new --data argus-data
+argus workspace import audit.zip --mode merge --target-scan <scan_id> --data argus-data
+```
+
+命令行导入直接写数据目录，请先停止服务（运行中的服务缓存了记录）。合并只追加不覆盖：相同记录跳过；备注与书签笔记以 `[导入]` 追加；研判结论冲突时保留现有结论并在摘要中列出。非管理员导入的已批准豁免回到待审批。AI 研判意见、工单链接、运行时验证记录和基线标记不随包导出。压缩包未加密。
+
 ## 增量扫描
 
 CLI 用 `--incremental --base <ref>`，API 在 `POST /api/scans` 里传 `base_ref`（别名 `base_commit`）、`head_ref`（仅 Git 仓库）、

@@ -1,6 +1,6 @@
 import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { api, ROLE_LABEL, type Me, type Meta, type Scan } from "./api";
+import { api, ROLE_LABEL, type Me, type Meta } from "./api";
 import { ChangePassword } from "./admin";
 import { TenantSwitcher } from "./governance";
 import { Login } from "./login";
@@ -21,6 +21,7 @@ const SOURCES = [
   { id: "upload", label: "上传压缩包", icon: "upload" },
   { id: "path", label: "本地目录", icon: "folder" },
   { id: "demo", label: "演示项目", icon: "flask" },
+  { id: "workspace", label: "导入工作区", icon: "scans" },
 ] as const;
 
 function NewScan({ meta, onClose }: { meta?: Meta; onClose: () => void }) {
@@ -35,7 +36,7 @@ function NewScan({ meta, onClose }: { meta?: Meta; onClose: () => void }) {
   const [diffOnly, setDiffOnly] = useState(false);
   const diffable = source === "git" || source === "path";
   const range = diffable && incremental ? { base_ref: base.trim(), head_ref: source === "git" && head.trim() ? head.trim() : undefined, diff_only: diffOnly } : undefined;
-  const ready = (source === "demo" || (source === "upload" ? !!file : !!value.trim())) && (!range || !!range.base_ref);
+  const ready = (source === "demo" || (source === "upload" || source === "workspace" ? !!file : !!value.trim())) && (!range || !!range.base_ref);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -43,9 +44,11 @@ function NewScan({ meta, onClose }: { meta?: Meta; onClose: () => void }) {
     setBusy(true);
     setError("");
     try {
-      const scan: Scan = source === "upload" ? await api.upload(file!) : await api.create(source, value, range);
+      const id = source === "workspace"
+        ? (await api.importWorkspace(file!)).scan_id
+        : (source === "upload" ? await api.upload(file!) : await api.create(source, value, range)).id;
       onClose();
-      location.hash = `#/scans/${scan.id}`;
+      location.hash = `#/scans/${id}`;
     } catch (err) {
       setError((err as Error).message);
       setBusy(false);
@@ -61,7 +64,7 @@ function NewScan({ meta, onClose }: { meta?: Meta; onClose: () => void }) {
         </header>
         <div className="sources">
           {SOURCES.map((s) => (
-            <button type="button" key={s.id} className={source === s.id ? "on" : ""} onClick={() => { setSource(s.id); setValue(""); setError(""); }}>
+            <button type="button" key={s.id} className={source === s.id ? "on" : ""} onClick={() => { setSource(s.id); setValue(""); setFile(undefined); setError(""); }}>
               <Icon name={s.icon} size={20} />
               {s.label}
             </button>
@@ -76,7 +79,7 @@ function NewScan({ meta, onClose }: { meta?: Meta; onClose: () => void }) {
         )}
         {source === "path" && (
           <label className="field">
-            服务器上的目录
+            服务器上的目录或 jar / war / class / zip 文件
             <input autoFocus value={value} onChange={(e) => setValue(e.target.value)} placeholder={meta?.allow_paths[0] ?? "/path/to/project"} />
             <small>仅允许扫描：{meta?.allow_paths.join("、") || "（未配置）"}</small>
           </label>
@@ -91,9 +94,17 @@ function NewScan({ meta, onClose }: { meta?: Meta; onClose: () => void }) {
             }}
           >
             <Icon name="upload" size={26} />
-            <b>{file ? file.name : "拖入或点击选择压缩包"}</b>
-            <small>.zip / .tar.gz / .tar，最大 64 MB</small>
-            <input type="file" accept=".zip,.tar,.gz,.tgz" onChange={(e) => setFile(e.target.files?.[0])} />
+            <b>{file ? file.name : "拖入或点击选择压缩包或 Java 产物"}</b>
+            <small>.zip / .tar.gz / .tar / .jar / .war / .class，最大 64 MB；字节码会自动反编译</small>
+            <input type="file" accept=".zip,.tar,.gz,.tgz,.jar,.war,.class" onChange={(e) => setFile(e.target.files?.[0])} />
+          </label>
+        )}
+        {source === "workspace" && (
+          <label className="drop">
+            <Icon name="upload" size={26} />
+            <b>{file ? file.name : "选择导出的工作区 .zip"}</b>
+            <small>还原为一次新扫描，无需重新扫描。合并到已有扫描请在扫描详情页操作。</small>
+            <input type="file" accept=".zip" onChange={(e) => setFile(e.target.files?.[0])} />
           </label>
         )}
         {source === "demo" && (
@@ -131,9 +142,9 @@ function NewScan({ meta, onClose }: { meta?: Meta; onClose: () => void }) {
         {error && <div className="alert">{error}</div>}
         <footer>
           <small className="muted">
-            {meta?.osv_db ? "依赖漏洞使用本地离线库匹配" : meta?.online ? "依赖名称与版本会发送至 api.osv.dev 查询漏洞" : "离线模式：不访问外部服务"}
+            {source === "workspace" ? "导入在本机完成，不重新扫描" : meta?.osv_db ? "依赖漏洞使用本地离线库匹配" : meta?.online ? "依赖名称与版本会发送至 api.osv.dev 查询漏洞" : "离线模式：不访问外部服务"}
           </small>
-          <button className="btn primary" disabled={!ready || busy}>{busy ? "提交中…" : "开始扫描"}</button>
+          <button className="btn primary" disabled={!ready || busy}>{busy ? "提交中…" : source === "workspace" ? "导入" : "开始扫描"}</button>
         </footer>
       </form>
     </div>

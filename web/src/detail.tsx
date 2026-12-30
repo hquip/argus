@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { WorkspaceExport, WorkspaceMerge } from "./workspace";
 import { AiCard } from "./ai";
 import { api, ticketLabel, CATEGORY_LABEL, SEVERITIES, SEVERITY_LABEL, STATUSES, STATUS_LABEL, type Category, type Dependency, type Evidence, type Finding, type Incremental, type Scan, type Severity, type Status, type Tracker } from "./api";
 import { CodeView, type Mark } from "./code";
@@ -547,6 +548,9 @@ export function ScanDetail({ id }: { id: string }) {
           <h2>{scan.project}</h2>
           <p>
             <StateBadge state={scan.state} />
+            {!!scan.decompiled_classes && (
+              <b className="chip decompiled" title={`${scan.decompiled_classes} 个 class，由 ${scan.decompiler_used} 还原`}>反编译源码</b>
+            )}
             {scan.state === "done" && (
               <span>
                 {scan.files} 个文件 · {scan.lines.toLocaleString()} 行 · {Object.keys(scan.languages).join("、")} · 用时 {(scan.duration_ms / 1000).toFixed(2)} 秒
@@ -565,6 +569,8 @@ export function ScanDetail({ id }: { id: string }) {
           </button>
         )}
         {scan.state === "done" && role !== "viewer" && <TicketBatch scan={scan} trackers={integrations.trackers} onChange={reload} />}
+        {scan.state === "done" && <WorkspaceExport scan={scan} />}
+        {scan.state === "done" && role !== "viewer" && <WorkspaceMerge scan={scan} onDone={reload} />}
         {scan.state === "done" && (
           <a className="btn" href={`/api/scans/${scan.id}/sarif`} download>
             <Icon name="download" /> 导出 SARIF

@@ -2,6 +2,7 @@
     --bg: #ffffff; --panel: #ffffff; --panel-2: #f3f4f6; --subtle: #f8f9fa; --line: #e5e7eb; --line-2: #d1d5db;
     --text: #111827; --muted: #6b7280; --accent: #111827; --accent-2: #0969da;
     --critical: #c62828; --high: #d9660b; --medium: #b58900; --low: #4b7bb5; --ok: #1a7f37;
+    --ft-hover: #f0f1f4; --ft-selected: #d4e2ff; --ft-blue: #3574f0; --ft-cyan: #0e8ea8; --ft-green: #208a3c; --ft-amber: #a46704; --ft-orange: #c4570f; --ft-red: #cf3b3b; --ft-purple: #834df0;
     --mono: ui-monospace, "JetBrains Mono", "SF Mono", Menlo, Consolas, "Noto Sans Mono CJK SC", monospace;
     color-scheme: light;
     font: 13.5px/1.55 Inter, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
@@ -193,7 +194,7 @@
   .overlay { position: fixed; inset: 0; background: rgba(17, 24, 39, .35); display: grid; place-items: center; padding: 20px; z-index: 10; }
   .modal { width: min(560px, 100%); background: var(--panel); border: 1px solid var(--line-2); border-radius: 10px; padding: 20px; display: grid; gap: 16px; }
   .modal header, .modal footer { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
-  .sources { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  .sources { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; }
   .sources button { display: grid; justify-items: center; gap: 6px; padding: 12px 6px; border: 1px solid var(--line); border-radius: 10px; color: var(--muted); }
   .sources button.on { border-color: var(--text); color: var(--text); background: var(--subtle); }
   .field { display: grid; gap: 6px; font-weight: 500; }

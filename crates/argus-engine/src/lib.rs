@@ -7,6 +7,7 @@ pub mod debug;
 mod diff;
 mod iac;
 mod ir;
+pub mod jvm;
 mod lower;
 pub mod nav;
 pub mod osvdb;
@@ -138,6 +139,11 @@ pub struct ScanResult {
     pub files: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incremental: Option<Incremental>,
+    /// Classes read from bytecode, and what turned them into source.
+    #[serde(default)]
+    pub decompiled_classes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decompiler_used: Option<String>,
     /// Redacted contents of every file read, when a snapshot was asked for.
     #[serde(skip)]
     pub snapshot: Vec<(String, String)>,
@@ -160,13 +166,25 @@ pub struct Options {
 
 /// The files a scan of `root` would read.
 pub fn source_files(root: &Path) -> Vec<(String, String)> {
-    collect(root, &mut Stats::default(), &mut Vec::new())
+    let (mut files, decompiled) = collect(root, &mut Stats::default(), &mut Vec::new());
+    if let Some(meta) = decompiled.and_then(|d| serde_json::to_string(&d).ok()) {
+        files.push((jvm::MARKER.into(), meta));
+    }
+    files
 }
 
 /// Reads scannable text files under `root`. Symlinks are never followed.
-fn collect(root: &Path, stats: &mut Stats, warnings: &mut Vec<String>) -> Vec<(String, String)> {
+/// Bytecode and archives are turned into Java sources, described by the second value.
+fn collect(
+    root: &Path,
+    stats: &mut Stats,
+    warnings: &mut Vec<String>,
+) -> (Vec<(String, String)>, Option<jvm::Decompiled>) {
     let mut out = Vec::new();
     let mut total = 0;
+    let mut importer = jvm::Importer::default();
+    let mut binaries = Vec::new();
+    let mut shipped = None;
     let walker = walkdir::WalkDir::new(root)
         .follow_links(false)
         .sort_by_file_name()
@@ -181,6 +199,16 @@ fn collect(root: &Path, stats: &mut Stats, warnings: &mut Vec<String>) -> Vec<(S
             continue;
         }
         let name = entry.file_name().to_string_lossy();
+        let rel = entry
+            .path()
+            .strip_prefix(root)
+            .unwrap_or(entry.path())
+            .to_string_lossy()
+            .replace('\\', "/");
+        if jvm::is_binary(&name) || (rel.is_empty() && jvm::accepts(root)) {
+            binaries.push((rel, name.into_owned(), entry.into_path()));
+            continue;
+        }
         let lock = matches!(name.as_ref(), "package-lock.json" | "Cargo.lock");
         let limit = if lock {
             MAX_FILE_BYTES * 16
@@ -204,16 +232,49 @@ fn collect(root: &Path, stats: &mut Stats, warnings: &mut Vec<String>) -> Vec<(S
             stats.skipped += 1;
             continue;
         }
+        if rel == jvm::MARKER {
+            shipped = serde_json::from_str(&text).ok();
+            continue;
+        }
         total += text.len() as u64;
-        let rel = entry
-            .path()
-            .strip_prefix(root)
-            .unwrap_or(entry.path())
-            .to_string_lossy()
-            .replace('\\', "/");
         out.push((rel, text));
     }
-    out
+    let sources = out
+        .iter()
+        .any(|(p, _)| p.ends_with(".java") || p.ends_with(".kt"));
+    if sources && !root.is_file() && !binaries.is_empty() {
+        warnings.push(format!(
+            "目录中已有 Java/Kotlin 源码，未反编译其中 {} 个 jar/war/class",
+            binaries.len()
+        ));
+        binaries.clear();
+    }
+    let library = |rel: &str| rel.split('/').any(|p| p == "lib" || p == "libs");
+    let own = binaries.iter().any(|(rel, ..)| !library(rel));
+    for (rel, name, path) in binaries {
+        if own && library(&rel) {
+            importer.skip_library();
+            continue;
+        }
+        let small = std::fs::metadata(&path).is_ok_and(|m| m.len() <= MAX_TOTAL_BYTES);
+        match std::fs::read(&path).ok().filter(|_| small) {
+            Some(data) => importer.add(&rel, &name, data),
+            None => stats.skipped += 1,
+        }
+    }
+    for (path, data) in std::mem::take(&mut importer.resources) {
+        match String::from_utf8(data) {
+            Ok(text) if !text.contains('\0') && !text.lines().any(|l| l.len() > 5000) => {
+                out.push((path, text))
+            }
+            _ => stats.skipped += 1,
+        }
+    }
+    let (sources, decompiled) = importer.decompile(warnings);
+    out.extend(sources);
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.dedup_by(|a, b| a.0 == b.0);
+    (out, decompiled.or(shipped))
 }
 
 /// Masks anything in `text` that looks like a credential.
@@ -409,15 +470,19 @@ fn fingerprint(findings: &mut [Finding]) {
 }
 
 pub fn scan(root: &Path, options: Options) -> std::io::Result<ScanResult> {
-    if !root.is_dir() {
+    if !root.is_dir() && !(root.is_file() && jvm::accepts(root)) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            "扫描目标不是目录",
+            "扫描目标不是目录或 jar/war/class/zip 文件",
         ));
     }
     let started = Instant::now();
     let mut result = ScanResult::default();
-    let files = collect(root, &mut result.stats, &mut result.warnings);
+    let (files, decompiled) = collect(root, &mut result.stats, &mut result.warnings);
+    if let Some(d) = decompiled {
+        result.decompiled_classes = d.classes;
+        result.decompiler_used = Some(d.decompiler);
+    }
     result.stats.files = files.len();
     for (path, text) in &files {
         let lines = text.lines().count();

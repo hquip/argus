@@ -19,8 +19,8 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 
-const MAX_IMAGE: usize = 5 * 1024 * 1024;
-const MAX_PER_FINDING: usize = 10;
+pub(crate) const MAX_IMAGE: usize = 5 * 1024 * 1024;
+pub(crate) const MAX_PER_FINDING: usize = 10;
 
 pub(crate) fn routes() -> Router<Shared> {
     Router::new()
@@ -37,7 +37,7 @@ pub(crate) fn routes() -> Router<Shared> {
 }
 
 /// The image type its first bytes declare. SVG is left out: it can script.
-fn kind_of(data: &[u8]) -> Option<&'static str> {
+pub(crate) fn kind_of(data: &[u8]) -> Option<&'static str> {
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
     } else if data.starts_with(&[0xff, 0xd8, 0xff]) {
