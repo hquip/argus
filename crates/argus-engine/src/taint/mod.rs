@@ -4,6 +4,8 @@
 //! value) and summaries are re-applied at call sites until they stop changing.
 
 pub mod catalog;
+mod record;
+pub(crate) use record::record;
 
 use crate::ir::{Call, Expr, Func, Lang, Module, Stmt};
 use catalog::{Args, Matcher, Sink, Vuln};
@@ -205,6 +207,7 @@ struct Engine<'a> {
     heap: HashMap<FieldKey, Val>,
     graph: CallGraph,
     classes: HashSet<(Lang, &'a str)>,
+    recorder: Option<record::Recorder>,
 }
 
 struct Frame<'a> {
@@ -223,6 +226,14 @@ pub struct Extra {
 }
 
 pub fn analyze(modules: &[Module], extra: Extra) -> Analysis {
+    let engine = solve(modules, extra);
+    Analysis {
+        flows: engine.findings.into_values().collect(),
+        graph: engine.graph,
+    }
+}
+
+fn solve(modules: &[Module], extra: Extra) -> Engine<'_> {
     let mut by_name: HashMap<(Lang, &str), Vec<FuncId>> = HashMap::new();
     for (m, module) in modules.iter().enumerate() {
         for (f, func) in module.funcs.iter().enumerate() {
@@ -249,6 +260,7 @@ pub fn analyze(modules: &[Module], extra: Extra) -> Analysis {
                     .filter_map(move |f| Some((m.lang, f.class.as_deref()?)))
             })
             .collect(),
+        recorder: None,
     };
     for _ in 0..MAX_ROUNDS {
         let mut changed = false;
@@ -266,10 +278,7 @@ pub fn analyze(modules: &[Module], extra: Extra) -> Analysis {
             break;
         }
     }
-    Analysis {
-        flows: engine.findings.into_values().collect(),
-        graph: engine.graph,
-    }
+    engine
 }
 
 /// Last path segment of a type, without pointer or slice markers.
@@ -341,6 +350,16 @@ impl<'a> Engine<'a> {
     }
 
     fn stmt(&mut self, frame: &mut Frame<'a>, state: &mut State, stmt: &Stmt) {
+        if self.recorder.is_some() {
+            self.pause(frame, state, stmt);
+            self.execute(frame, state, stmt);
+            self.resume(frame, state, stmt);
+        } else {
+            self.execute(frame, state, stmt);
+        }
+    }
+
+    fn execute(&mut self, frame: &mut Frame<'a>, state: &mut State, stmt: &Stmt) {
         match stmt {
             Stmt::Guard {
                 var,
@@ -489,7 +508,9 @@ impl<'a> Engine<'a> {
                 let mut joined: Option<State> = (!exhaustive).then(|| base.clone());
                 for b in branches {
                     let mut s = base.clone();
+                    self.in_branch(1);
                     self.block(frame, &mut s, b);
+                    self.in_branch(-1);
                     // a branch that returns does not flow into what follows
                     if matches!(b.last(), Some(Stmt::Return(..))) {
                         continue;
@@ -503,10 +524,17 @@ impl<'a> Engine<'a> {
             }
             Stmt::Loop(body) => {
                 // twice, so that values carried between iterations are seen
-                for _ in 0..2 {
+                let mut recorder = None;
+                for pass in 0..2 {
+                    if pass == 1 {
+                        recorder = self.recorder.take();
+                    }
                     let mut s = state.clone();
                     self.block(frame, &mut s, body);
                     state.join(s);
+                }
+                if recorder.is_some() {
+                    self.recorder = recorder;
                 }
             }
         }
@@ -1121,6 +1149,7 @@ impl<'a> Engine<'a> {
                 line: call.line,
             };
             let note = format!("传入函数 {}()", call.name);
+            self.enter(frame, call, targets[0], &args);
             for id in targets {
                 let Some(summary) = self.summaries.get(&id).cloned() else {
                     continue;
@@ -1326,6 +1355,7 @@ impl<'a> Engine<'a> {
             if t.cleared & vuln.bit() != 0 {
                 continue;
             }
+            self.reached(vuln, t);
             let mut t = t.clone();
             let note = format!("到达危险操作 {what}");
             match t.trace.last_mut() {

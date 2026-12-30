@@ -3,7 +3,9 @@
 mod ai;
 mod auth;
 mod compliance;
+pub mod dap;
 mod db;
+mod debugger;
 mod hooks;
 mod intake;
 mod integrations;
@@ -15,6 +17,7 @@ mod projects;
 pub mod queue;
 mod registry;
 mod report;
+mod runtime;
 pub mod secrets;
 mod sso;
 mod store;
@@ -83,6 +86,8 @@ pub struct Cluster {
     pub s3: Option<objects::S3Config>,
     /// Encrypts stored credentials; they are kept in plain text without it.
     pub master_key: Option<String>,
+    /// Allows attaching to running programs for runtime verification.
+    pub dap: bool,
     /// Offline OSV bundle; dependencies are then matched without network access.
     pub osv_db: Option<PathBuf>,
 }
@@ -94,6 +99,7 @@ impl Default for Cluster {
             nats_prefix: "argus".into(),
             s3: None,
             master_key: None,
+            dap: false,
             osv_db: None,
         }
     }
@@ -120,6 +126,8 @@ struct App {
     workers: Semaphore,
     objects: Objects,
     queue: Option<Queue>,
+    debugs: debugger::Sessions,
+    probes: Arc<Semaphore>,
 }
 
 type Shared = Arc<App>;
@@ -621,6 +629,7 @@ async fn get_scan(
         let result = t.store.result(&id)?;
         let opinions = t.ai.opinions(&id);
         let tickets = integrations::linked(&t, &scan.project)?;
+        let proofs = runtime::proofs(&t, &scan.project)?;
         let exemptions = waivers::all(&t)?;
         let findings: Vec<Value> = result
             .findings
@@ -632,6 +641,7 @@ async fn get_scan(
                 v["note"] = json!(t.note);
                 v["ai"] = json!(opinions.get(&f.fingerprint));
                 v["linked_tickets"] = json!(tickets.get(&f.fingerprint));
+                v["runtime_proof"] = json!(proofs.get(&f.fingerprint));
                 v["waiver"] =
                     waivers::label(&exemptions, &scan.project, &f.fingerprint, &f.rule_id);
                 v
@@ -853,6 +863,7 @@ async fn meta(State(app): State<Shared>) -> Json<Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "online": app.config.online,
         "osv_db": app.osv_db().is_some(),
+        "dap_enabled": app.config.cluster.dap,
         "allow_paths": app.config.allow_paths,
     }))
 }
@@ -938,6 +949,10 @@ fn action_of(method: &Method, path: &str) -> Option<&'static str> {
     let delete = *method == Method::DELETE;
     Some(match path {
         "/api/rules/test" | "/api/settings/ai/test" | "/api/auth/tenant" => return None,
+        // debugging changes nothing that is kept
+        p if p.starts_with("/api/debug/") || p.ends_with("/debug/sessions") => return None,
+        // runtime verification records its outcome
+        p if p.ends_with("/dap-verify") => return None,
         // waivers record each state change themselves
         p if p.starts_with("/api/waivers") || p.ends_with("/waivers") => return None,
         "/api/settings/sso" => "settings.sso",
@@ -1071,6 +1086,8 @@ fn assemble(config: Config, queue: Option<Queue>) -> io::Result<(Router, Shared)
         workers: Semaphore::new(LOCAL_CONCURRENCY),
         objects,
         queue,
+        debugs: Default::default(),
+        probes: Arc::new(Semaphore::new(1)),
     });
     let router = Router::new()
         .route("/api/meta", get(meta))
@@ -1100,6 +1117,8 @@ fn assemble(config: Config, queue: Option<Queue>) -> io::Result<(Router, Shared)
         .merge(compliance::routes())
         .merge(osv::routes())
         .merge(integrations::routes())
+        .merge(debugger::routes())
+        .merge(runtime::routes())
         .fallback(assets)
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app.clone());

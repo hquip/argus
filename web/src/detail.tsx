@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { AiCard } from "./ai";
 import { api, ticketLabel, CATEGORY_LABEL, SEVERITIES, SEVERITY_LABEL, STATUSES, STATUS_LABEL, type Category, type Dependency, type Evidence, type Finding, type Incremental, type Scan, type Severity, type Status, type Tracker } from "./api";
 import { CodeView, type Mark } from "./code";
+import { DapPanel, Debugger, ProofBadge } from "./debug";
 import { useLoad } from "./pages";
 import { useTheme } from "./theme";
 import { Card, Empty, Icon, ReachBadge, SeverityBadge, StateBadge } from "./ui";
@@ -12,7 +13,7 @@ import { PrReviewBar, TicketBatch, TicketPanel, useIntegrations } from "./integr
 const KIND_LABEL = { source: "污点源", propagate: "传播", call: "跨函数", sink: "危险点" };
 
 /** Source text by file, fetched the first time a file is shown. */
-function useSource(scanId: string, file: string | undefined) {
+export function useSource(scanId: string, file: string | undefined) {
   const [sources, setSources] = useState<Record<string, string>>({});
   useEffect(() => {
     if (!file || sources[file] !== undefined) return;
@@ -51,7 +52,10 @@ function CallChain({ steps, onOpen }: { steps: Evidence[]; onOpen: (e: Evidence)
   );
 }
 
-function Detail({ scan, finding, trackers, onTriage, onAssessed }: { scan: Scan; finding: Finding; trackers: Tracker[]; onTriage: (status: Status, note: string) => void; onAssessed: () => void }) {
+type Runtime = { dap: boolean; onDebug: (fingerprint: string) => void };
+
+function Detail({ scan, finding, trackers, onTriage, onAssessed, dap, onDebug }: { scan: Scan; finding: Finding; trackers: Tracker[]; onTriage: (status: Status, note: string) => void; onAssessed: () => void } & Runtime) {
+  const code = finding.category === "taint" || finding.category === "pattern";
   const readOnly = useRole() === "viewer";
   const [asking, setAsking] = useState(false);
   const [aiError, setAiError] = useState("");
@@ -91,6 +95,7 @@ function Detail({ scan, finding, trackers, onTriage, onAssessed }: { scan: Scan;
           <span className="chip">{finding.cwe}</span>
           <span className="chip">OWASP {finding.owasp}</span>
           {finding.incremental && <span className="chip inc">增量</span>}
+          {finding.runtime_proof && <ProofBadge proof={finding.runtime_proof} />}
         </div>
         <h2>{finding.title}</h2>
         <p>{finding.message}</p>
@@ -109,6 +114,11 @@ function Detail({ scan, finding, trackers, onTriage, onAssessed }: { scan: Scan;
             onChange={(e) => setNote(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && onTriage(finding.status, note)}
           />
+          {finding.trace.length > 0 && !readOnly && (
+            <button className="btn debug-btn" onClick={() => onDebug(finding.fingerprint)}>
+              <Icon name="bug" /> 断点调试
+            </button>
+          )}
           <button className="btn ai-btn" disabled={asking || readOnly} onClick={assess}>
             <Icon name="ai" /> {asking ? "研判中…" : finding.ai ? "重新研判" : "AI 研判"}
           </button>
@@ -186,6 +196,8 @@ function Detail({ scan, finding, trackers, onTriage, onAssessed }: { scan: Scan;
         </div>
       </div>
 
+      {code && <DapPanel scan={scan} finding={finding} enabled={dap} onChange={onAssessed} />}
+
       <div className="fix">
         <h3>修复建议</h3>
         <p>{finding.remediation}</p>
@@ -206,7 +218,7 @@ function HideUnreachable({ hide, setHide, count }: ReachFilter & { count: number
   );
 }
 
-function Findings({ scan, trackers, reload, hide, setHide }: { scan: Scan; trackers: Tracker[]; reload: () => void } & ReachFilter) {
+function Findings({ scan, trackers, reload, hide, setHide, dap, onDebug }: { scan: Scan; trackers: Tracker[]; reload: () => void } & ReachFilter & Runtime) {
   const all = scan.findings ?? [];
   const [severity, setSeverity] = useState<Severity | "">("");
   const [category, setCategory] = useState<Category | "">("");
@@ -303,6 +315,7 @@ function Findings({ scan, trackers, reload, hide, setHide }: { scan: Scan; track
                 {f.diff === "new" && <span className="tag diff-new">新增</span>}
                 {f.incremental && <span className="tag inc">增量</span>}
                 {f.reachability && <ReachBadge value={f.reachability} />}
+                {f.runtime_proof?.status === "verified_exploitable" && <span className="tag proof-tag">实测命中</span>}
                 {f.waiver && <span className={`waiver-state ws-${f.waiver.status}`}>{f.waiver.status === "approved" ? "已豁免" : "待审批"}</span>}
                 {f.linked_tickets?.map((t) => <span key={t.provider} className="tag ticket-tag">{ticketLabel(t)}</span>)}
                 {f.status !== "open" && <span className={`tag st-${f.status}`}>{STATUS_LABEL[f.status]}</span>}
@@ -311,7 +324,7 @@ function Findings({ scan, trackers, reload, hide, setHide }: { scan: Scan; track
           ))}
           {!shown.length && <Empty>{all.length ? "没有符合筛选条件的问题" : "未发现问题"}</Empty>}
         </div>
-        {current ? <Detail key={current.fingerprint} scan={scan} finding={current} trackers={trackers} onTriage={(s, n) => triage(current, s, n)} onAssessed={reload} /> : <div className="detail" />}
+        {current ? <Detail key={current.fingerprint} scan={scan} finding={current} trackers={trackers} onTriage={(s, n) => triage(current, s, n)} onAssessed={reload} dap={dap} onDebug={onDebug} /> : <div className="detail" />}
       </div>
     </>
   );
@@ -456,7 +469,16 @@ export function ScanDetail({ id }: { id: string }) {
   const [baselineError, setBaselineError] = useState("");
   const load = useCallback(() => api.scan(id), [id]);
   const { data: scan, error, reload } = useLoad(load, (s) => s.state === "queued" || s.state === "running");
-  const [tab, setTab] = useState<"findings" | "deps" | "compliance">("findings");
+  const [tab, setTab] = useState<"findings" | "deps" | "compliance" | "debug">("findings");
+  const [debugging, setDebugging] = useState<string>();
+  const [dap, setDap] = useState(false);
+  useEffect(() => {
+    api.meta().then((m) => setDap(m.dap_enabled)).catch(() => {});
+  }, []);
+  const debug = (fingerprint: string) => {
+    setDebugging(fingerprint);
+    setTab("debug");
+  };
   const [hide, setHide] = useState(false);
   const [batching, setBatching] = useState(false);
   const [batch, setBatch] = useState<{ error: boolean; text: string }>();
@@ -548,8 +570,9 @@ export function ScanDetail({ id }: { id: string }) {
             <button className={tab === "findings" ? "on" : ""} onClick={() => setTab("findings")}>发现 <b>{scan.total}</b></button>
             <button className={tab === "deps" ? "on" : ""} onClick={() => setTab("deps")}>依赖 <b>{scan.dependencies?.length ?? 0}</b></button>
             <button className={tab === "compliance" ? "on" : ""} onClick={() => setTab("compliance")}>合规</button>
+            <button className={tab === "debug" ? "on" : ""} onClick={() => setTab("debug")}>断点审计</button>
           </div>
-          {tab === "compliance" ? <Compliance scanId={scan.id} /> : tab === "findings" ? <Findings scan={scan} trackers={integrations.trackers} reload={reload} hide={hide} setHide={setHide} /> : <Dependencies scan={scan} hide={hide} setHide={setHide} />}
+          {tab === "debug" ? <Debugger scan={scan} start={debugging} dap={dap} reload={reload} /> : tab === "compliance" ? <Compliance scanId={scan.id} /> : tab === "findings" ? <Findings scan={scan} trackers={integrations.trackers} reload={reload} hide={hide} setHide={setHide} dap={dap} onDebug={debug} /> : <Dependencies scan={scan} hide={hide} setHide={setHide} />}
         </>
       )}
     </div>

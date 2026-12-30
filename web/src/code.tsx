@@ -44,7 +44,12 @@ const render = (tokens: Token[]): ReactNode =>
 
 export type Mark = { line: number; kind: string; step: number };
 
-export function CodeView({ source, marks, focus }: { source: string; marks: Mark[]; focus: number }) {
+export type Dot = { kind: string; enabled: boolean };
+
+/** With `onGutter`, line numbers are buttons that set and clear breakpoints. */
+export type Gutter = { dots: Map<number, Dot>; current?: number; onGutter: (line: number) => void };
+
+export function CodeView({ source, marks, focus, gutter }: { source: string; marks: Mark[]; focus: number; gutter?: Gutter }) {
   const box = useRef<HTMLDivElement>(null);
   const lines = highlight(source);
   useEffect(() => {
@@ -57,9 +62,16 @@ export function CodeView({ source, marks, focus }: { source: string; marks: Mark
         {lines.map((tokens, i) => {
           const here = marks.filter((m) => m.line === i + 1);
           const mark = here.find((m) => m.kind === "sink") ?? here[0];
+          const dot = gutter?.dots.get(i + 1);
           return (
-            <div key={i} data-line={i + 1} className={`code-line ${mark ? `mark mark-${mark.kind}` : ""} ${focus === i + 1 ? "focus" : ""}`}>
-              <span className="gutter">{i + 1}</span>
+            <div key={i} data-line={i + 1} className={`code-line ${mark ? `mark mark-${mark.kind}` : ""} ${focus === i + 1 ? "focus" : ""} ${gutter?.current === i + 1 ? "exec" : ""}`}>
+              {gutter ? (
+                <button type="button" className={`gutter ${dot ? `bp bp-${dot.kind} ${dot.enabled ? "" : "off"}` : ""}`} aria-label={`第 ${i + 1} 行断点`} aria-pressed={!!dot} onClick={() => gutter.onGutter(i + 1)}>
+                  {i + 1}
+                </button>
+              ) : (
+                <span className="gutter">{i + 1}</span>
+              )}
               <span className="pin">{mark && mark.step > 0 ? <b>{mark.step}</b> : null}</span>
               <code>{render(tokens)}</code>
             </div>

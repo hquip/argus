@@ -39,7 +39,76 @@ export interface Finding {
   status: Status;
   note: string;
   waiver?: { id: string; status: WaiverState; scope: WaiverScope; expires_at: number } | null;
+  runtime_proof?: RuntimeProof | null;
 }
+
+export type DapPreset = "python" | "go" | "node" | "java";
+
+export interface RuntimeProof {
+  status: "verified_exploitable" | "not_hit" | "error";
+  message: string;
+  checked_at: number;
+  checked_by: string;
+  preset: DapPreset;
+  endpoint: string;
+  source: string;
+  line: number;
+  marker: string | null;
+  thread: string;
+  frames: { function: string; file: string; line: number }[];
+  variables: { name: string; value: string; type: string }[];
+  response: string | null;
+}
+
+export interface DapRequest {
+  host: string;
+  port: number;
+  preset: DapPreset;
+  source_root: string;
+  attach?: Record<string, unknown>;
+  marker?: string;
+  trigger?: { url: string; method: string; headers: Record<string, string>; body?: string };
+}
+
+export type BreakpointKind = "source" | "watch" | "sink" | "sanitizer";
+
+export interface Breakpoint {
+  id: number;
+  file: string;
+  line: number;
+  kind: BreakpointKind;
+  variable: string | null;
+  enabled: boolean;
+  hits: number;
+  reachable: boolean;
+}
+
+export interface DebugLocation {
+  file: string;
+  line: number;
+  function: string;
+}
+
+export interface DebugSession {
+  id: string;
+  entry: { file: string; line: number };
+  location: DebugLocation & { kind: "entry" | "statement" };
+  position: number;
+  total: number;
+  finished: boolean;
+  frames: DebugLocation[];
+  variables: { name: string; status: "tainted" | "partial" | "sanitized" | "clean"; origin: string; guard: string }[];
+  in_branch: boolean;
+  alert: string | null;
+  breakpoints: Breakpoint[];
+  history: DebugLocation[];
+}
+
+export type DebugAction = "continue" | "step_over" | "step_into" | "step_out" | "step_back" | "restart";
+
+export type BreakpointChange =
+  | { action: "add"; file: string; line: number; kind: BreakpointKind; variable?: string }
+  | { action: "remove" | "toggle"; id: number };
 
 export type Tracker = "jira" | "zentao";
 export type PrProvider = "github" | "gitlab";
@@ -329,6 +398,7 @@ export interface Meta {
   version: string;
   online: boolean;
   osv_db: boolean;
+  dap_enabled: boolean;
   allow_paths: string[];
 }
 
@@ -348,6 +418,17 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export const api = {
   meta: () => request<Meta>("/api/meta"),
+  debugFiles: (scan: string) => request<string[]>(`/api/scans/${scan}/debug/files`),
+  debugStart: (scan: string, start: { fingerprint: string } | { file: string; line: number; variable?: string }) =>
+    request<DebugSession>(`/api/scans/${scan}/debug/sessions`, { method: "POST", body: JSON.stringify(start) }),
+  debugStep: (sid: string, action: DebugAction) =>
+    request<DebugSession>(`/api/debug/${sid}/step`, { method: "POST", body: JSON.stringify({ action }) }),
+  debugBreakpoint: (sid: string, change: BreakpointChange) =>
+    request<DebugSession>(`/api/debug/${sid}/breakpoints`, { method: "POST", body: JSON.stringify(change) }),
+  debugVariable: (sid: string, name: string, tainted: boolean) =>
+    request<DebugSession>(`/api/debug/${sid}/variables`, { method: "POST", body: JSON.stringify({ name, tainted }) }),
+  dapVerify: (scan: string, fingerprint: string, body: DapRequest) =>
+    request<RuntimeProof>(`/api/scans/${scan}/findings/${fingerprint}/dap-verify`, { method: "POST", body: JSON.stringify(body) }),
   integrations: () => request<Integrations>("/api/integrations"),
   integrationSettings: () => request<IntegrationSettings>("/api/settings/integrations"),
   saveIntegrationSettings: (body: IntegrationSettings) =>

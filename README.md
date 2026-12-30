@@ -134,6 +134,28 @@ Docker Compose 中 `ARGUS_OSV_DB` 是容器内路径（如挂载目录下的 `/w
   API v1；同一问题在每个系统只建一次，重新扫描后仍显示关联工单。
 - 仅信任公共 CA 证书，使用内部 CA 的 GitLab / Jira / 禅道暂时无法通过 HTTPS 连接。
 
+## 断点审计
+
+**静态断点调试**（扫描结果的「断点审计」页，或发现项上的「断点调试」按钮）按语句重放污点分析，不执行任何代码：
+点击行号下断点（污点源 / 观察 / 危险点 / 净化），支持继续、单步跳过、步入、步出、上一步和重置，查看污点变量表与调用栈，
+并可手动净化或污染某个变量来验证修复方案。也可以从任意文件、行和变量开始。
+重放按语句顺序走过所有分支（标注「条件分支内」），循环只走一次，调用深度最多 8 层；会话保存在服务进程内存中。
+
+**动态验证（DAP）**默认关闭，需以 `ARGUS_DAP_ENABLED=true` 启动。服务端连接到你已启动的调试适配器，
+在发现项所在行下断点，可选地发送一次 HTTP 请求触发，并记录命中时的调用栈与局部变量。被调试程序需由你自行启动：
+
+| 预设 | 启动方式 | 填写的端口 |
+| --- | --- | --- |
+| Python | `python -m debugpy --listen 127.0.0.1:5678 app.py` | 5678 |
+| Go | `dlv exec ./app --headless --accept-multiclient --continue --listen=127.0.0.1:2345`（编译时加 `-gcflags=all=-N -l`） | 2345 |
+| Node.js | `node --inspect=127.0.0.1:9229 app.js`，另起 js-debug 的 `node dapDebugServer.js 8123 127.0.0.1` | 8123 |
+| Java | JVM 开启 JDWP，前面需要一个 DAP 适配器（如 java-debug）；未经实测 | 适配器端口 |
+
+- 只有填写了「攻击标记」且它出现在命中时的变量中，才能说明请求数据到达了该行；不填标记时只证明该行被执行到。
+- 开启后，审计员及以上角色可让服务端连接任意主机端口并发送 HTTP 请求，请只在可信网络和测试环境中启用。
+- 名称像密码、令牌的变量值和识别出的密钥会被遮盖，但实时变量仍可能包含业务敏感数据。
+- 测试：`ARGUS_TEST_PYTHON`（装有 debugpy、flask）、`ARGUS_TEST_JS_DEBUG`、`ARGUS_TEST_DLV` 未设置时对应用例直接通过。
+
 ## 增量扫描
 
 CLI 用 `--incremental --base <ref>`，API 在 `POST /api/scans` 里传 `base_ref`（别名 `base_commit`）、`head_ref`（仅 Git 仓库）、

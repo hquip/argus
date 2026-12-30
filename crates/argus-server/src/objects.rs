@@ -226,6 +226,19 @@ pub fn pack(files: &[(String, String)]) -> io::Result<Vec<u8>> {
     archive.into_inner()?.finish()
 }
 
+pub fn unpack_all(data: &[u8]) -> io::Result<Vec<(String, String)>> {
+    let mut archive = tar::Archive::new(GzDecoder::new(data));
+    let mut files = Vec::new();
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.to_string_lossy().into_owned();
+        let mut text = String::new();
+        entry.read_to_string(&mut text)?;
+        files.push((path, text));
+    }
+    Ok(files)
+}
+
 pub fn read_packed(data: &[u8], wanted: &str) -> io::Result<Option<String>> {
     let mut archive = tar::Archive::new(GzDecoder::new(data));
     for entry in archive.entries()? {

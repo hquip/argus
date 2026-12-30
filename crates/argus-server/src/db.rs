@@ -35,6 +35,8 @@ pub enum Kind {
     Integrations,
     /// Tickets raised per project.
     Tickets,
+    /// Runtime evidence gathered per project.
+    Proofs,
     /// Shared by all tenants, like users and sessions.
     Tenants,
 }
@@ -62,6 +64,7 @@ impl Kind {
             Kind::Sso => "sso",
             Kind::Integrations => "integrations",
             Kind::Tickets => "tickets",
+            Kind::Proofs => "proofs",
             Kind::Tenants => "tenants",
         }
     }
@@ -171,6 +174,8 @@ const MIGRATIONS: &[&str] = &[
        tenant_id TEXT NOT NULL DEFAULT 'default', PRIMARY KEY (tenant_id, id));
      CREATE TABLE tickets (id TEXT NOT NULL, body JSONB NOT NULL,
        tenant_id TEXT NOT NULL DEFAULT 'default', PRIMARY KEY (tenant_id, id));",
+    "CREATE TABLE proofs (id TEXT NOT NULL, body JSONB NOT NULL,
+       tenant_id TEXT NOT NULL DEFAULT 'default', PRIMARY KEY (tenant_id, id));",
 ];
 
 fn failed(e: postgres::Error) -> io::Error {
@@ -265,7 +270,7 @@ fn file_path(dir: &Path, kind: Kind, id: &str) -> io::Result<PathBuf> {
         Kind::Scans => dir.join(format!("scans/{id}.meta.json")),
         Kind::Results => dir.join(format!("scans/{id}.result.json")),
         Kind::AiOpinions => dir.join(format!("scans/{id}.ai.json")),
-        Kind::Users | Kind::Sessions | Kind::Projects | Kind::Tickets => {
+        Kind::Users | Kind::Sessions | Kind::Projects | Kind::Tickets | Kind::Proofs => {
             dir.join(format!("{}/{id}.json", kind.table()))
         }
         Kind::Triage

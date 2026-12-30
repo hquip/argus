@@ -210,6 +210,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     nats_prefix,
                     s3: argus_server::objects::S3Config::from_env(),
                     master_key: std::env::var("ARGUS_MASTER_KEY").ok(),
+                    dap: std::env::var("ARGUS_DAP_ENABLED").is_ok_and(|v| v == "true" || v == "1"),
                     osv_db: osv_db.filter(|p| !p.as_os_str().is_empty()),
                 },
             };

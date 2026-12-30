@@ -1,6 +1,7 @@
 //! Argus analysis engine: taint tracking, pattern rules, secret detection and SCA.
 
 pub mod bench;
+pub mod debug;
 mod diff;
 mod iac;
 mod ir;
@@ -207,6 +208,14 @@ fn collect(root: &Path, stats: &mut Stats, warnings: &mut Vec<String>) -> Vec<(S
         out.push((rel, text));
     }
     out
+}
+
+/// Masks anything in `text` that looks like a credential.
+pub fn redact(text: &str) -> String {
+    let (_, redactions) = secrets::scan(&[("value.txt".into(), text.into())]);
+    let mut text = text.to_string();
+    redactions.apply(&mut text);
+    text
 }
 
 fn code_line(lines: &[&str], line: usize) -> String {
