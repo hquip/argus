@@ -5,12 +5,16 @@ mod auth;
 mod db;
 mod hooks;
 mod intake;
+pub mod objects;
+mod pipeline;
 mod projects;
+pub mod queue;
 mod registry;
 mod report;
 mod store;
+pub mod worker;
 
-use argus_engine::{sarif, sbom, Options};
+use argus_engine::{sarif, sbom};
 use auth::{Actor, AuditDetail};
 use axum::extract::{DefaultBodyLimit, Multipart, Path as UrlPath, Query, Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
@@ -19,6 +23,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use db::Db;
+use objects::Objects;
+use pipeline::Input;
+use queue::Queue;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -51,7 +58,30 @@ pub struct Config {
     pub database_url: Option<String>,
     /// Require accounts; everyone is an administrator otherwise.
     pub auth: bool,
+    pub cluster: Cluster,
 }
+
+/// External services; without any, everything runs in this process on local disk.
+#[derive(Clone, Debug)]
+pub struct Cluster {
+    /// Hands scans to `argus-worker` processes when set.
+    pub nats_url: Option<String>,
+    /// Keeps the streams of several installations apart.
+    pub nats_prefix: String,
+    pub s3: Option<objects::S3Config>,
+}
+
+impl Default for Cluster {
+    fn default() -> Self {
+        Cluster {
+            nats_url: None,
+            nats_prefix: "argus".into(),
+            s3: None,
+        }
+    }
+}
+
+const LOCAL_CONCURRENCY: usize = 2;
 
 struct App {
     config: Config,
@@ -62,6 +92,8 @@ struct App {
     ai: ai::Ai,
     ai_calls: Arc<Semaphore>,
     workers: Semaphore,
+    objects: Objects,
+    queue: Option<Queue>,
 }
 
 type Shared = Arc<App>;
@@ -99,73 +131,166 @@ fn find(app: &App, id: &str) -> ApiResult<Scan> {
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "扫描不存在".into()))
 }
 
-enum Input {
-    /// URL, and the ref or commit to check out instead of the default branch.
-    Git(String, Option<String>),
-    Path(PathBuf),
-    Archive(String, Vec<u8>),
-    Demo,
+/// A ref to compare with, and whether to report only what the diff affects.
+#[derive(Clone, Default)]
+struct Range {
+    base: Option<String>,
+    diff_only: bool,
 }
 
-fn execute(app: &App, id: &str, input: Input) -> io::Result<()> {
+fn execute(app: &App, id: &str, input: Input, range: Range) -> io::Result<()> {
     app.store.set_running(id)?;
-    let work = intake::Workdir::create(&app.config.data_dir, id)?;
-    let root = match input {
-        Input::Git(url, reference) => {
-            intake::clone(&url, &work.0)?;
-            if let Some(reference) = reference {
-                intake::checkout(&url, &work.0, &reference)?;
-            }
-            work.0.join("repo")
-        }
-        Input::Path(path) => path,
-        Input::Archive(name, data) => {
-            intake::unpack(&name, &data, &work.0)?;
-            work.0.clone()
-        }
-        Input::Demo => {
-            intake::demo(&work.0)?;
-            work.0.clone()
-        }
-    };
-    let options = Options {
-        online: app.config.online,
+    let task = pipeline::Task {
+        data_dir: &app.config.data_dir,
+        id,
         rules: app.rules.rule_set(),
+        online: app.config.online,
+        incremental: pipeline::Incremental {
+            base: range.base,
+            diff_only: range.diff_only,
+            changes: None,
+        },
     };
-    let result = argus_engine::scan(&root, options)?;
-    app.store.finish(id, &result)
+    let stage = |text: &str| {
+        let _ = app.store.set_stage(id, text);
+    };
+    let (result, commit) = pipeline::run(task, input, &app.objects, &stage)?;
+    app.store.finish(id, &result, commit)
 }
 
-fn submit(app: &Shared, project: String, source: &str, input: Input) -> ApiResult<Response> {
+/// Records how a scan ended and tells whoever asked to be told.
+async fn conclude(app: Shared, id: String, error: Option<String>) {
+    let detail = error.clone().unwrap_or_default();
+    let action = match error {
+        None => "scan.completed",
+        Some(error) => {
+            if let Err(e) = app.store.fail(&id, error) {
+                eprintln!("error: cannot record failed scan {id}: {e}");
+            }
+            "scan.failed"
+        }
+    };
+    if let Err(e) = app.db.audit_append("system", action, &id, &detail) {
+        eprintln!("error: cannot audit scan {id}: {e}");
+    }
+    let _ = tokio::task::spawn_blocking(move || hooks::notify(&app, &id)).await;
+}
+
+async fn run_here(app: Shared, id: String, input: Input, range: Range) {
+    let Ok(permit) = app.workers.acquire().await else {
+        return;
+    };
+    let (worker, scan_id) = (app.clone(), id.clone());
+    let outcome =
+        tokio::task::spawn_blocking(move || execute(&worker, &scan_id, input, range)).await;
+    let error = match outcome {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(e.to_string()),
+        Err(_) => Some("扫描引擎异常退出".into()),
+    };
+    drop(permit);
+    conclude(app.clone(), id, error).await;
+}
+
+/// Puts what a worker cannot fetch itself into object storage.
+fn prepare(app: &App, id: &str, input: Input, range: Range) -> io::Result<queue::Job> {
+    let mut changes = None;
+    let store = |name: String, data: &[u8]| {
+        app.objects.put(&objects::input_key(id), data)?;
+        Ok::<_, io::Error>(queue::Source::Archive { name })
+    };
+    let source = match input {
+        Input::Git(url, reference) => queue::Source::Git { url, reference },
+        Input::Demo => queue::Source::Demo,
+        Input::Archive(name, data) => store(name, &data)?,
+        Input::Path(path) => {
+            // the archive has no history, so the commit and the diff are read here
+            app.store.set_commit(id, intake::head_commit(&path))?;
+            if let Some(base) = &range.base {
+                changes = Some(argus_engine::git_changes(&path, base, None)?);
+            }
+            let files = argus_engine::source_files(&path);
+            store("source.tar.gz".into(), &objects::pack(&files)?)?
+        }
+    };
+    let (custom_rules, disabled_rules) = app.rules.export();
+    Ok(queue::Job {
+        scan_id: id.into(),
+        source,
+        custom_rules,
+        disabled_rules,
+        online: app.config.online,
+        base: range.base,
+        diff_only: range.diff_only,
+        changes,
+    })
+}
+
+async fn dispatch(app: Shared, queue: Queue, id: String, input: Input, range: Range) {
+    let (server, scan_id) = (app.clone(), id.clone());
+    let prepared =
+        tokio::task::spawn_blocking(move || prepare(&server, &scan_id, input, range)).await;
+    let sent = match prepared {
+        Ok(Ok(job)) => queue.submit(&job).await,
+        Ok(Err(e)) => Err(e),
+        Err(e) => Err(io::Error::other(e)),
+    };
+    if let Err(e) = sent {
+        conclude(app, id, Some(format!("任务投递失败：{e}"))).await;
+    }
+}
+
+/// What the server itself does once a worker is through with a scan.
+fn settle(app: &App, id: &str) -> io::Result<Option<Option<String>>> {
+    app.objects.delete(&objects::input_key(id))?;
+    let Some(scan) = app.store.get(id) else {
+        return Ok(None);
+    };
+    if scan.state == ScanState::Done {
+        app.store
+            .reopen(&scan.project, scan.briefs.iter().map(|b| &b.fingerprint))?;
+    }
+    Ok(Some(scan.error))
+}
+
+async fn follow(app: Shared, queue: Queue) {
+    use futures_util::StreamExt;
+    loop {
+        let events = async { queue.event_consumer().await.ok()?.messages().await.ok() };
+        let Some(mut events) = events.await else {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            continue;
+        };
+        while let Some(Ok(message)) = events.next().await {
+            let id = String::from_utf8_lossy(&message.payload).into_owned();
+            let (server, scan_id) = (app.clone(), id.clone());
+            match tokio::task::spawn_blocking(move || settle(&server, &scan_id)).await {
+                Ok(Ok(ended)) => {
+                    let _ = message.ack().await;
+                    if let Some(error) = ended {
+                        conclude(app.clone(), id, error).await;
+                    }
+                }
+                Ok(Err(e)) => eprintln!("error: cannot settle scan {id}: {e}"),
+                Err(e) => eprintln!("error: cannot settle scan {id}: {e}"),
+            }
+        }
+    }
+}
+
+fn submit(
+    app: &Shared,
+    project: String,
+    source: &str,
+    input: Input,
+    range: Range,
+) -> ApiResult<Response> {
     let scan = app.store.create(project, source)?;
     let (app, id) = (app.clone(), scan.id.clone());
-    tokio::spawn(async move {
-        let Ok(permit) = app.workers.acquire().await else {
-            return;
-        };
-        let (worker, scan_id) = (app.clone(), id.clone());
-        let outcome = tokio::task::spawn_blocking(move || execute(&worker, &scan_id, input)).await;
-        let error = match outcome {
-            Ok(Ok(())) => None,
-            Ok(Err(e)) => Some(e.to_string()),
-            Err(_) => Some("扫描引擎异常退出".into()),
-        };
-        let detail = error.clone().unwrap_or_default();
-        let action = match error {
-            None => "scan.completed",
-            Some(error) => {
-                if let Err(e) = app.store.fail(&id, error) {
-                    eprintln!("error: cannot record failed scan {id}: {e}");
-                }
-                "scan.failed"
-            }
-        };
-        if let Err(e) = app.db.audit_append("system", action, &id, &detail) {
-            eprintln!("error: cannot audit scan {id}: {e}");
-        }
-        drop(permit);
-        let _ = tokio::task::spawn_blocking(move || hooks::notify(&app, &id)).await;
-    });
+    match app.queue.clone() {
+        Some(queue) => tokio::spawn(dispatch(app, queue, id, input, range)),
+        None => tokio::spawn(run_here(app, id, input, range)),
+    };
     let detail = AuditDetail(format!("{} {}", scan.id, scan.project));
     Ok((StatusCode::ACCEPTED, axum::Extension(detail), Json(scan)).into_response())
 }
@@ -175,28 +300,98 @@ struct NewScan {
     source: String,
     #[serde(default)]
     value: String,
+    /// Compare with this ref and scan incrementally.
+    #[serde(default, alias = "base_commit")]
+    base_ref: Option<String>,
+    /// Git only: the ref to scan instead of the default branch.
+    #[serde(default)]
+    head_ref: Option<String>,
+    #[serde(default)]
+    diff_only: bool,
 }
 
 async fn create_scan(State(app): State<Shared>, Json(body): Json<NewScan>) -> ApiResult<Response> {
     let value = body.value.trim().to_string();
+    let clean = |r: Option<String>| -> ApiResult<Option<String>> {
+        let r = r.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
+        if r.as_deref().is_some_and(|r| !argus_engine::valid_ref(r)) {
+            return Err(bad("无效的 Git 引用"));
+        }
+        Ok(r)
+    };
+    let range = Range {
+        base: clean(body.base_ref)?,
+        diff_only: body.diff_only,
+    };
+    let head = clean(body.head_ref)?;
+    if range.diff_only && range.base.is_none() {
+        return Err(bad("仅变更行需要指定对比基线"));
+    }
+    if head.is_some() && body.source != "git" {
+        return Err(bad("只有 Git 仓库可以指定目标分支，本地路径比较工作区"));
+    }
     match body.source.as_str() {
         "git" => {
             intake::check_git_url(&value)?;
-            submit(
-                &app,
-                intake::redact_url(&value),
-                "git",
-                Input::Git(value, None),
-            )
+            let project = intake::redact_url(&value);
+            submit(&app, project, "git", Input::Git(value, head), range)
         }
         "path" => {
             let path = intake::local_path(&value, &app.config.allow_paths)?;
             let project = path.display().to_string();
-            submit(&app, project, "path", Input::Path(path))
+            submit(&app, project, "path", Input::Path(path), range)
         }
-        "demo" => submit(&app, "argus-demo-app".into(), "demo", Input::Demo),
+        "demo" if range.base.is_none() => {
+            let project = "argus-demo-app".into();
+            submit(&app, project, "demo", Input::Demo, range)
+        }
+        "demo" => Err(bad("示例项目不支持增量扫描")),
         _ => Err(bad("未知的接入方式")),
     }
+}
+
+/// Liveness, without anything worth protecting.
+async fn health(State(app): State<Shared>) -> Response {
+    let ok = app.queue.as_ref().is_none_or(Queue::connected);
+    let status = if ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    let mode = if app.queue.is_some() {
+        "distributed"
+    } else {
+        "local"
+    };
+    let body = json!({ "status": if ok { "ok" } else { "degraded" }, "mode": mode });
+    (status, Json(body)).into_response()
+}
+
+async fn workers(State(app): State<Shared>) -> ApiResult<Json<Value>> {
+    let storage = json!({
+        "records": if app.db.is_postgres() { "postgres" } else { "file" },
+        "objects": app.objects.kind(),
+    });
+    let Some(queue) = &app.queue else {
+        let scans = app.store.list();
+        let count = |state| scans.iter().filter(|s| s.state == state).count();
+        return Ok(Json(json!({
+            "mode": "local",
+            "storage": storage,
+            "concurrency": LOCAL_CONCURRENCY,
+            "workers": [],
+            "queue": { "pending": count(ScanState::Queued), "running": count(ScanState::Running) },
+        })));
+    };
+    let workers = queue.workers().await?;
+    let (pending, running) = queue.depth().await?;
+    Ok(Json(json!({
+        "mode": "distributed",
+        "storage": storage,
+        "concurrency": workers.iter().map(|w| w.concurrency).sum::<usize>(),
+        "workers": workers,
+        "queue": { "pending": pending, "running": running },
+    })))
 }
 
 async fn upload(State(app): State<Shared>, mut form: Multipart) -> ApiResult<Response> {
@@ -226,7 +421,8 @@ async fn upload(State(app): State<Shared>, mut form: Multipart) -> ApiResult<Res
             .await
             .map_err(|_| ApiError(StatusCode::PAYLOAD_TOO_LARGE, "文件超过 64 MB".into()))?;
         let project = name.clone();
-        return submit(&app, project, "upload", Input::Archive(name, data.to_vec()));
+        let input = Input::Archive(name, data.to_vec());
+        return submit(&app, project, "upload", input, Range::default());
     }
     Err(bad("缺少 file 字段"))
 }
@@ -249,6 +445,8 @@ fn summary(scan: &Scan, triage: &HashMap<String, store::Triage>) -> Value {
         "created_at": scan.created_at, "finished_at": scan.finished_at, "error": scan.error,
         "languages": scan.languages, "files": scan.files, "lines": scan.lines,
         "duration_ms": scan.duration_ms, "total": scan.briefs.len(),
+        "incremental": scan.incremental, "commit": scan.commit,
+        "worker": scan.worker, "stage": scan.stage,
         "active": severity, "status": status,
     })
 }
@@ -279,7 +477,11 @@ async fn overview(State(app): State<Shared>) -> Json<Value> {
     let mut status: BTreeMap<String, usize> = BTreeMap::new();
     let mut titles: HashMap<String, (usize, String)> = HashMap::new();
     let mut languages: BTreeMap<String, usize> = BTreeMap::new();
-    for scan in scans.iter().filter(|s| s.state == ScanState::Done) {
+    // an incremental scan covers only part of a project
+    for scan in scans
+        .iter()
+        .filter(|s| s.state == ScanState::Done && s.incremental.is_none())
+    {
         if !seen.insert(scan.project.clone()) {
             continue;
         }
@@ -374,6 +576,14 @@ async fn delete_scan(
     projects::forget(&app, &scan)?;
     app.store.delete(&id)?;
     app.ai.forget(&id);
+    let server = app.clone();
+    tokio::task::spawn_blocking(move || {
+        for key in [objects::input_key(&id), objects::snapshot_key(&id)] {
+            if let Err(e) = server.objects.delete(&key) {
+                eprintln!("error: cannot delete {key}: {e}");
+            }
+        }
+    });
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -382,7 +592,7 @@ struct SourceQuery {
     path: String,
 }
 
-/// Source is served from the stored scan result, never from the filesystem.
+/// Source comes from the stored result or the archived snapshot, never from the filesystem.
 async fn source(
     State(app): State<Shared>,
     UrlPath(id): UrlPath<String>,
@@ -390,10 +600,21 @@ async fn source(
 ) -> ApiResult<Json<Value>> {
     find(&app, &id)?;
     let mut result = app.store.result(&id)?;
-    let content = result
-        .files
-        .remove(&q.path)
-        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "文件不存在".into()))?;
+    let content = match result.files.remove(&q.path) {
+        Some(content) => Some(content),
+        None => {
+            let (server, path) = (app.clone(), q.path.clone());
+            tokio::task::spawn_blocking(move || {
+                match server.objects.get(&objects::snapshot_key(&id))? {
+                    Some(data) => objects::read_packed(&data, &path),
+                    None => Ok(None),
+                }
+            })
+            .await
+            .map_err(io::Error::other)??
+        }
+    };
+    let content = content.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "文件不存在".into()))?;
     Ok(Json(json!({ "path": q.path, "content": content })))
 }
 
@@ -689,10 +910,36 @@ async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response 
     response
 }
 
+/// The application without a job queue.
 pub fn router(config: Config) -> io::Result<Router> {
+    if config.cluster.nats_url.is_some() {
+        return Err(io::Error::other("NATS 需要通过 `build` 连接"));
+    }
+    Ok(assemble(config, None)?.0)
+}
+
+/// Connects to the job queue if one is configured.
+pub async fn build(config: Config) -> io::Result<Router> {
+    let queue = match &config.cluster.nats_url {
+        Some(url) => Some(Queue::connect(url, &config.cluster.nats_prefix).await?),
+        None => None,
+    };
+    // storage clients block while they connect
+    let shared = queue.clone();
+    let (router, app) = tokio::task::spawn_blocking(move || assemble(config, shared))
+        .await
+        .map_err(io::Error::other)??;
+    if let Some(queue) = queue {
+        tokio::spawn(follow(app, queue));
+    }
+    Ok(router)
+}
+
+fn assemble(config: Config, queue: Option<Queue>) -> io::Result<(Router, Shared)> {
     std::fs::create_dir_all(&config.data_dir)?;
     let db = Arc::new(Db::open(&config.data_dir, config.database_url.as_deref())?);
-    let store = Store::open(db.clone())?;
+    let store = Store::open(db.clone(), queue.is_some())?;
+    let objects = Objects::open(&config.data_dir, config.cluster.s3.as_ref())?;
     let rules = registry::Registry::open(db.clone())?;
     let ai = ai::Ai::open(db.clone())?;
     let auth = auth::Auth::open(db.clone(), config.auth)?;
@@ -704,10 +951,14 @@ pub fn router(config: Config) -> io::Result<Router> {
         rules,
         ai,
         ai_calls: Arc::new(Semaphore::new(2)),
-        workers: Semaphore::new(2),
+        workers: Semaphore::new(LOCAL_CONCURRENCY),
+        objects,
+        queue,
     });
-    Ok(Router::new()
+    let router = Router::new()
         .route("/api/meta", get(meta))
+        .route("/api/health", get(health))
+        .route("/api/workers", get(workers))
         .route("/api/overview", get(overview))
         .route("/api/scans", get(list_scans).post(create_scan))
         .route(
@@ -728,7 +979,8 @@ pub fn router(config: Config) -> io::Result<Router> {
         .merge(ai::routes())
         .fallback(assets)
         .layer(middleware::from_fn_with_state(app.clone(), guard))
-        .with_state(app))
+        .with_state(app.clone());
+    Ok((router, app))
 }
 
 pub async fn serve(config: Config) -> io::Result<()> {
@@ -736,7 +988,7 @@ pub async fn serve(config: Config) -> io::Result<()> {
     if !addr.ip().is_loopback() && !config.auth {
         eprintln!("warning: listening on {addr} without authentication; anyone who can reach it can scan and read results");
     }
-    let router = router(config)?;
+    let router = build(config).await?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     println!("Argus 控制台: http://{addr}");
     axum::serve(listener, router).await

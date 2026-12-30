@@ -29,6 +29,7 @@ fn app(data: PathBuf) -> Router {
         online: false,
         database_url: None,
         auth: false,
+        cluster: Default::default(),
     })
     .unwrap()
 }

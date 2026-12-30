@@ -234,7 +234,7 @@ pub fn required(method: &Method, path: &str) -> Option<Role> {
     if !path.starts_with("/api/")
         || matches!(
             path,
-            "/api/auth/login" | "/api/auth/me" | "/api/meta" | "/api/webhooks/git"
+            "/api/auth/login" | "/api/auth/me" | "/api/meta" | "/api/health" | "/api/webhooks/git"
         )
     {
         return None;

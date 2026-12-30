@@ -325,6 +325,35 @@ impl Db {
         }
     }
 
+    /// Overwrites a record only if it still exists, so that deletion wins over a late writer.
+    pub fn replace<T: Serialize>(&self, kind: Kind, id: &str, value: &T) -> io::Result<bool> {
+        match &self.backend {
+            Backend::File(dir) => {
+                let path = file_path(dir, kind, id)?;
+                if !path.exists() {
+                    return Ok(false);
+                }
+                write_file(&path, &serde_json::to_vec(value)?)?;
+                Ok(true)
+            }
+            Backend::Postgres(jobs) => {
+                let id = id.to_string();
+                let text = serde_json::to_string(value)?;
+                Self::query(jobs, move |c| {
+                    let sql = format!(
+                        "UPDATE {} SET body = $2::text::jsonb WHERE id = $1",
+                        kind.table()
+                    );
+                    c.execute(&sql, &[&id, &text]).map(|n| n > 0)
+                })
+            }
+        }
+    }
+
+    pub fn is_postgres(&self) -> bool {
+        matches!(self.backend, Backend::Postgres(_))
+    }
+
     pub fn delete(&self, kind: Kind, id: &str) -> io::Result<()> {
         match &self.backend {
             Backend::File(dir) => match std::fs::remove_file(file_path(dir, kind, id)?) {

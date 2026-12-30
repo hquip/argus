@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { AiCard } from "./ai";
-import { api, CATEGORY_LABEL, SEVERITIES, SEVERITY_LABEL, STATUSES, STATUS_LABEL, type Category, type Dependency, type Evidence, type Finding, type Scan, type Severity, type Status } from "./api";
+import { api, CATEGORY_LABEL, SEVERITIES, SEVERITY_LABEL, STATUSES, STATUS_LABEL, type Category, type Dependency, type Evidence, type Finding, type Incremental, type Scan, type Severity, type Status } from "./api";
 import { CodeView, type Mark } from "./code";
 import { useLoad } from "./pages";
 import { useTheme } from "./theme";
@@ -88,6 +88,7 @@ function Detail({ scan, finding, onTriage, onAssessed }: { scan: Scan; finding: 
           <span className="chip">{CATEGORY_LABEL[finding.category]}</span>
           <span className="chip">{finding.cwe}</span>
           <span className="chip">OWASP {finding.owasp}</span>
+          {finding.incremental && <span className="chip inc">增量</span>}
         </div>
         <h2>{finding.title}</h2>
         <p>{finding.message}</p>
@@ -290,6 +291,7 @@ function Findings({ scan, reload, hide, setHide }: { scan: Scan; reload: () => v
                 <span className={`sevtext sev-${f.severity}`}>{SEVERITY_LABEL[f.severity]}</span>
                 <span>{CATEGORY_LABEL[f.category]}</span>
                 {f.diff === "new" && <span className="tag diff-new">新增</span>}
+                {f.incremental && <span className="tag inc">增量</span>}
                 {f.reachability && <ReachBadge value={f.reachability} />}
                 {f.status !== "open" && <span className={`tag st-${f.status}`}>{STATUS_LABEL[f.status]}</span>}
               </span>
@@ -359,6 +361,43 @@ function Dependencies({ scan, hide, setHide }: { scan: Scan } & ReachFilter) {
         </div>
       )}
     </>
+  );
+}
+
+function IncrementalSummary({ scan, scope }: { scan: Scan; scope: Incremental }) {
+  const [open, setOpen] = useState(false);
+  const [file, setFile] = useState<string>();
+  const source = useSource(scan.id, file);
+  const changed = scope.changed_files.length + scope.deleted_files.length;
+  const rows = [
+    ...scope.changed_files.map((f) => [f, "变更"]),
+    ...scope.dependent_files.map((f) => [f, "调用方"]),
+    ...scope.deleted_files.map((f) => [f, "已删除"]),
+  ];
+  return (
+    <div className="compare incremental-summary">
+      <b>增量扫描：变更 {changed} 文件</b>
+      <span>受影响的调用方 {scope.dependent_files.length} 文件</span>
+      <span className="muted mono">
+        {scope.base} → {scope.head || "工作区"}
+        {scan.commit ? ` @ ${scan.commit.slice(0, 8)}` : ""}
+      </span>
+      {scope.diff_only && <span className="muted">仅变更引入或影响的问题</span>}
+      <button className="proof-link" disabled={!rows.length} onClick={() => setOpen(!open)}>
+        {open ? "收起文件" : "查看文件"}
+      </button>
+      {open && (
+        <ul className="fixed-list changed-files">
+          {rows.map(([path, kind]) => (
+            <li key={path}>
+              <span className="muted">{kind}</span>{" "}
+              {kind === "已删除" ? <span className="mono">{path}</span> : <button className="proof-link" onClick={() => setFile(path)}>{path}</button>}
+            </li>
+          ))}
+        </ul>
+      )}
+      {open && file && <div className="viewer dep-viewer">{source === undefined ? <Empty>加载源码…</Empty> : <CodeView source={source} marks={[]} focus={1} />}</div>}
+    </div>
   );
 }
 
@@ -448,7 +487,7 @@ export function ScanDetail({ id }: { id: string }) {
             )}
           </p>
         </div>
-        {scan.state === "done" && role !== "viewer" && (
+        {scan.state === "done" && role !== "viewer" && !scan.incremental && (
           <button className="btn" onClick={() => toggleBaseline(!isBaseline)}>
             {isBaseline ? "取消基线" : "设为基线"}
           </button>
@@ -470,6 +509,7 @@ export function ScanDetail({ id }: { id: string }) {
         )}
       </div>
       {baselineError && <div className="alert">{baselineError}</div>}
+      {scan.state === "done" && scan.incremental && <IncrementalSummary scan={scan} scope={scan.incremental} />}
       {scan.state === "done" && <Comparison scan={scan} />}
       {batch && (
         <div className={`alert ${batch.error ? "" : "warn"}`} role="status">
@@ -481,8 +521,9 @@ export function ScanDetail({ id }: { id: string }) {
       {(scan.state === "queued" || scan.state === "running") && (
         <div className="hero">
           <div className="spinner" />
-          <h2>正在分析代码…</h2>
+          <h2>{scan.state === "queued" ? "排队等待中…" : `${scan.stage ?? "分析代码"}…`}</h2>
           <p>解析语法树、构建函数摘要、追踪数据流、检查密钥与依赖。</p>
+          {scan.worker && <p className="muted mono">执行节点 {scan.worker}</p>}
         </div>
       )}
       {scan.state === "done" && (

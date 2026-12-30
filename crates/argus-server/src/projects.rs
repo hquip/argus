@@ -75,7 +75,15 @@ pub fn diff(app: &App, scan: &Scan) -> io::Result<Option<Diff>> {
     if scan.state != ScanState::Done {
         return Ok(None);
     }
-    Ok(baseline(app, scan)?.map(|b| compare(&b.briefs, &scan.briefs, b.id.clone())))
+    Ok(baseline(app, scan)?.map(|b| {
+        let mut diff = compare(&b.briefs, &scan.briefs, b.id.clone());
+        // what an incremental scan did not look at is not thereby fixed
+        if let Some(scope) = &scan.incremental {
+            diff.fixed
+                .retain(|f| !scope.diff_only && scope.covers(&f.file));
+        }
+        diff
+    }))
 }
 
 /// Forgets a baseline that is being deleted.
@@ -90,7 +98,9 @@ pub fn forget(app: &App, scan: &Scan) -> io::Result<()> {
 
 fn describe(app: &App, name: &str, scans: &[Scan]) -> io::Result<Value> {
     let project = load(app, name)?;
-    let latest = scans.iter().find(|s| s.state == ScanState::Done);
+    let latest = scans
+        .iter()
+        .find(|s| s.state == ScanState::Done && s.incremental.is_none());
     let triage = app.store.triage(name);
     let (mut open, mut change) = (0, Value::Null);
     if let Some(latest) = latest {
@@ -171,6 +181,9 @@ async fn set_baseline(
     let scan = find(&app, &id)?;
     if scan.state != ScanState::Done {
         return Err(bad("扫描尚未完成"));
+    }
+    if scan.incremental.is_some() {
+        return Err(bad("增量扫描不能设为基线"));
     }
     save_baseline(&app, &scan, Some(id))
 }

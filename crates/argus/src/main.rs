@@ -32,6 +32,12 @@ enum Command {
         /// PostgreSQL 连接串；不设置时保存在数据目录
         #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
         database_url: Option<String>,
+        /// NATS 地址；设置后扫描由 argus-worker 执行
+        #[arg(long, env = "NATS_URL", hide_env_values = true)]
+        nats_url: Option<String>,
+        /// JetStream 流名前缀
+        #[arg(long, env = "ARGUS_NATS_PREFIX", default_value = "argus")]
+        nats_prefix: String,
         /// 启用账号登录与角色权限
         #[arg(long, env = "ARGUS_AUTH_ENABLED", value_parser = clap::builder::FalseyValueParser::new())]
         auth: bool,
@@ -54,6 +60,15 @@ enum Command {
         /// 同时写出 SPDX 2.3 SBOM
         #[arg(long)]
         sbom_spdx: Option<PathBuf>,
+        /// 增量扫描：只报告 Git 变更及其调用方涉及的问题
+        #[arg(long, requires = "base")]
+        incremental: bool,
+        /// 对比的分支或提交（与合并基点比较，包含未提交的改动）
+        #[arg(long, requires = "incremental")]
+        base: Option<String>,
+        /// 只保留由变更引入或影响的问题
+        #[arg(long, requires = "incremental")]
+        diff_only: bool,
     },
     /// 用 OWASP Benchmark 测试集给引擎打分
     Benchmark {
@@ -99,6 +114,8 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
             allow_hosts,
             offline,
             database_url,
+            nats_url,
+            nats_prefix,
             auth,
         } => {
             if allow_paths.is_empty() {
@@ -116,6 +133,11 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 online: !offline,
                 database_url: database_url.filter(|u| !u.is_empty()),
                 auth,
+                cluster: argus_server::Cluster {
+                    nats_url: nats_url.filter(|u| !u.is_empty()),
+                    nats_prefix,
+                    s3: argus_server::objects::S3Config::from_env(),
+                },
             };
             tokio::runtime::Runtime::new()?.block_on(argus_server::serve(config))?;
             Ok(ExitCode::SUCCESS)
@@ -128,11 +150,20 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
             fail_on,
             sbom_cdx,
             sbom_spdx,
+            incremental,
+            base,
+            diff_only,
         } => {
+            let changes = base
+                .filter(|_| incremental)
+                .map(|base| argus_engine::git_changes(&path, &base, None))
+                .transpose()?;
             let result = argus_engine::scan(
                 &path,
                 Options {
                     online: !offline,
+                    changes,
+                    diff_only,
                     ..Default::default()
                 },
             )?;
@@ -152,6 +183,14 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
                             f.file,
                             f.line,
                             f.title
+                        ));
+                    }
+                    if let Some(scope) = &result.incremental {
+                        out.push_str(&format!(
+                            "\n增量扫描：变更 {} 文件，受影响 {} 文件（基线 {}）",
+                            scope.changed_files.len() + scope.deleted_files.len(),
+                            scope.dependent_files.len(),
+                            scope.base
                         ));
                     }
                     out.push_str(&format!(

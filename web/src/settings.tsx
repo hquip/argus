@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, type AiSettings } from "./api";
 import { AuditLog, GateAndWebhooks, Users } from "./admin";
+import { RuntimeStatus } from "./runtime";
 import { Card, Empty } from "./ui";
 
 function AiSettingsCard() {
@@ -113,6 +114,7 @@ const TABS = [
   { id: "gate", label: "门禁与 Webhook" },
   { id: "users", label: "用户与角色" },
   { id: "audit", label: "审计日志" },
+  { id: "runtime", label: "运行状态" },
 ] as const;
 
 export function Settings({ tab }: { tab: string }) {
@@ -126,7 +128,7 @@ export function Settings({ tab }: { tab: string }) {
           </button>
         ))}
       </div>
-      {current === "ai" ? <AiSettingsCard /> : current === "gate" ? <GateAndWebhooks /> : current === "users" ? <Users /> : <AuditLog />}
+      {current === "ai" ? <AiSettingsCard /> : current === "runtime" ? <RuntimeStatus /> : current === "gate" ? <GateAndWebhooks /> : current === "users" ? <Users /> : <AuditLog />}
     </div>
   );
 }

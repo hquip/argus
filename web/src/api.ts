@@ -15,6 +15,7 @@ export interface TraceStep {
 }
 
 export interface Finding {
+  incremental?: boolean;
   fingerprint: string;
   rule_id: string;
   category: Category;
@@ -111,7 +112,34 @@ export interface Project {
   scans: { id: string; state: ScanState; created_at: number; source: string; total: number }[];
 }
 
+export interface Incremental {
+  base: string;
+  head: string;
+  changed_files: string[];
+  deleted_files: string[];
+  dependent_files: string[];
+  diff_only: boolean;
+}
+
+export interface Range {
+  base_ref: string;
+  head_ref?: string;
+  diff_only: boolean;
+}
+
+export interface WorkerStatus {
+  mode: "local" | "distributed";
+  storage: { records: "file" | "postgres"; objects: "local" | "s3" };
+  concurrency: number;
+  workers: { id: string; version: string; concurrency: number; active: string[]; completed: number; failed: number; started_at: number; last_seen: number }[];
+  queue: { pending: number; running: number };
+}
+
 export interface Scan {
+  incremental?: Incremental | null;
+  commit?: string | null;
+  worker?: string | null;
+  stage?: string | null;
   gate?: { passed: boolean; reasons: string[] } | null;
   diff?: {
     baseline: string;
@@ -232,8 +260,9 @@ export const api = {
   scans: () => request<Scan[]>("/api/scans"),
   scan: (id: string) => request<Scan>(`/api/scans/${id}`),
   remove: (id: string) => request<void>(`/api/scans/${id}`, { method: "DELETE" }),
-  create: (source: string, value = "") =>
-    request<Scan>("/api/scans", { method: "POST", body: JSON.stringify({ source, value }) }),
+  create: (source: string, value = "", range?: Range) =>
+    request<Scan>("/api/scans", { method: "POST", body: JSON.stringify({ source, value, ...range }) }),
+  workers: () => request<WorkerStatus>("/api/workers"),
   upload: (file: File) => {
     const form = new FormData();
     form.append("file", file);

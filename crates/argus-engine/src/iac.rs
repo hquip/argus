@@ -689,6 +689,7 @@ pub fn scan(files: &[(String, String)]) -> (Vec<Finding>, Vec<String>) {
                 reachability: None,
                 evidence: vec![],
                 call_chain: vec![],
+                incremental: false,
             });
         }
     }

@@ -112,18 +112,20 @@ fn run(mut command: Command, url: &str, what: &str) -> io::Result<()> {
     }
 }
 
-pub fn clone(url: &str, dest: &Path) -> io::Result<()> {
+/// `full` keeps the history and all branches, which comparing with another ref needs.
+pub fn clone(url: &str, dest: &Path, full: bool) -> io::Result<()> {
     check_git_url(url)?;
     let mut command = git();
-    command
-        .args(["clone", "--quiet", "--depth", "1", "--single-branch", "--"])
-        .arg(url)
-        .arg(dest.join("repo"));
+    command.args(["clone", "--quiet"]);
+    if !full {
+        command.args(["--depth", "1", "--single-branch"]);
+    }
+    command.arg("--").arg(url).arg(dest.join("repo"));
     run(command, url, "clone")
 }
 
 /// Switches a fresh clone to another ref or commit of the same remote.
-pub fn checkout(url: &str, dest: &Path, reference: &str) -> io::Result<()> {
+pub fn checkout(url: &str, dest: &Path, reference: &str, full: bool) -> io::Result<()> {
     let safe = !reference.starts_with('-')
         && reference
             .bytes()
@@ -133,10 +135,11 @@ pub fn checkout(url: &str, dest: &Path, reference: &str) -> io::Result<()> {
     }
     let repo = dest.join("repo");
     let mut fetch = git();
-    fetch
-        .arg("-C")
-        .arg(&repo)
-        .args(["fetch", "--quiet", "--depth", "1", "origin", reference]);
+    fetch.arg("-C").arg(&repo).args(["fetch", "--quiet"]);
+    if !full {
+        fetch.args(["--depth", "1"]);
+    }
+    fetch.args(["origin", reference]);
     run(fetch, url, "fetch")?;
     let mut switch = git();
     switch
@@ -144,6 +147,17 @@ pub fn checkout(url: &str, dest: &Path, reference: &str) -> io::Result<()> {
         .arg(&repo)
         .args(["checkout", "--quiet", "--detach", "FETCH_HEAD"]);
     run(switch, url, "checkout")
+}
+
+pub fn head_commit(repo: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !text.is_empty()).then_some(text)
 }
 
 /// Resolves a local path and requires it to sit under one of the allowed roots.

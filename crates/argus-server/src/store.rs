@@ -73,6 +73,44 @@ pub struct Scan {
     pub lines: usize,
     #[serde(default)]
     pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incremental: Option<argus_engine::Incremental>,
+    /// The Git commit that was scanned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// Which worker ran it, and what it is doing now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+}
+
+/// Marks a scan done and copies what lists need out of its result.
+pub fn complete(s: &mut Scan, result: &ScanResult) {
+    s.state = ScanState::Done;
+    s.stage = None;
+    s.finished_at = Some(now());
+    s.briefs = result
+        .findings
+        .iter()
+        .map(|f: &Finding| Brief {
+            fingerprint: f.fingerprint.clone(),
+            severity: f.severity,
+            category: f.category,
+            title: f.title.clone(),
+            file: f.file.clone(),
+            line: f.line,
+        })
+        .collect();
+    s.languages = result.stats.languages.clone();
+    s.files = result.stats.files;
+    s.lines = result.stats.lines;
+    s.duration_ms = result.stats.duration_ms;
+    s.incremental = result.incremental.clone();
+}
+
+fn pending(scan: &Scan) -> bool {
+    matches!(scan.state, ScanState::Queued | ScanState::Running)
 }
 
 type TriageMap = HashMap<String, HashMap<String, Triage>>;
@@ -86,6 +124,8 @@ pub struct Store {
     db: Arc<Db>,
     inner: Mutex<Inner>,
     counter: AtomicU64,
+    /// Workers change scans behind this process's back.
+    shared: bool,
 }
 
 pub fn now() -> u64 {
@@ -100,10 +140,10 @@ pub fn valid_id(id: &str) -> bool {
 }
 
 impl Store {
-    pub fn open(db: Arc<Db>) -> io::Result<Store> {
+    pub fn open(db: Arc<Db>, shared: bool) -> io::Result<Store> {
         let mut scans = BTreeMap::new();
         for mut scan in db.list::<Scan>(Kind::Scans)? {
-            if matches!(scan.state, ScanState::Queued | ScanState::Running) {
+            if !shared && pending(&scan) {
                 scan.state = ScanState::Failed;
                 scan.error = Some("服务重启，扫描中断".into());
             }
@@ -115,6 +155,7 @@ impl Store {
             db,
             inner: Mutex::new(Inner { scans, triage }),
             counter: AtomicU64::new(0),
+            shared,
         })
     }
 
@@ -141,6 +182,10 @@ impl Store {
             files: 0,
             lines: 0,
             duration_ms: 0,
+            incremental: None,
+            commit: None,
+            worker: None,
+            stage: None,
         };
         self.db.save(Kind::Scans, &scan.id, &scan)?;
         self.lock().scans.insert(scan.id.clone(), scan.clone());
@@ -161,65 +206,83 @@ impl Store {
         self.update(id, |s| s.state = ScanState::Running)
     }
 
+    pub fn set_stage(&self, id: &str, stage: &str) -> io::Result<()> {
+        self.update(id, |s| s.stage = Some(stage.into()))
+    }
+
+    pub fn set_commit(&self, id: &str, commit: Option<String>) -> io::Result<()> {
+        self.update(id, |s| s.commit = commit)
+    }
+
     pub fn fail(&self, id: &str, error: String) -> io::Result<()> {
         self.update(id, |s| {
             s.state = ScanState::Failed;
             s.finished_at = Some(now());
+            s.stage = None;
             s.error = Some(error);
         })
     }
 
-    pub fn finish(&self, id: &str, result: &ScanResult) -> io::Result<()> {
+    pub fn finish(&self, id: &str, result: &ScanResult, commit: Option<String>) -> io::Result<()> {
         self.db.save(Kind::Results, id, result)?;
         let Some(project) = self.get(id).map(|s| s.project) else {
             self.db.delete(Kind::Results, id)?;
             return Ok(());
         };
-        {
-            // a "fixed" finding that is still there goes back to review
-            let mut inner = self.lock();
-            if let Some(map) = inner.triage.get_mut(&project) {
-                for f in &result.findings {
-                    if let Some(t) = map.get_mut(&f.fingerprint) {
-                        if t.status == Status::Fixed {
-                            t.status = Status::Open;
-                            t.note = "复扫时再次发现，已重新打开".into();
-                            t.updated_at = now();
-                        }
-                    }
-                }
-                self.db.save(Kind::Triage, "triage", &inner.triage)?;
-            }
-        }
+        self.reopen(&project, result.findings.iter().map(|f| &f.fingerprint))?;
         self.update(id, |s| {
-            s.state = ScanState::Done;
-            s.finished_at = Some(now());
-            s.briefs = result
-                .findings
-                .iter()
-                .map(|f: &Finding| Brief {
-                    fingerprint: f.fingerprint.clone(),
-                    severity: f.severity,
-                    category: f.category,
-                    title: f.title.clone(),
-                    file: f.file.clone(),
-                    line: f.line,
-                })
-                .collect();
-            s.languages = result.stats.languages.clone();
-            s.files = result.stats.files;
-            s.lines = result.stats.lines;
-            s.duration_ms = result.stats.duration_ms;
+            s.commit = commit;
+            complete(s, result);
         })
     }
 
+    /// A "fixed" finding that is still there goes back to review.
+    pub fn reopen<'a>(
+        &self,
+        project: &str,
+        found: impl Iterator<Item = &'a String>,
+    ) -> io::Result<()> {
+        let mut inner = self.lock();
+        let Some(map) = inner.triage.get_mut(project) else {
+            return Ok(());
+        };
+        for fingerprint in found {
+            if let Some(t) = map.get_mut(fingerprint) {
+                if t.status == Status::Fixed {
+                    t.status = Status::Open;
+                    t.note = "复扫时再次发现，已重新打开".into();
+                    t.updated_at = now();
+                }
+            }
+        }
+        self.db.save(Kind::Triage, "triage", &inner.triage)
+    }
+
+    /// Takes over what a worker has written since.
+    fn refresh(&self, inner: &mut Inner) {
+        if !self.shared {
+            return;
+        }
+        for scan in inner.scans.values_mut().filter(|s| pending(s)) {
+            match self.db.load::<Scan>(Kind::Scans, &scan.id) {
+                Ok(Some(fresh)) => *scan = fresh,
+                Ok(None) => {}
+                Err(e) => eprintln!("error: cannot refresh scan {}: {e}", scan.id),
+            }
+        }
+    }
+
     pub fn get(&self, id: &str) -> Option<Scan> {
-        self.lock().scans.get(id).cloned()
+        let mut inner = self.lock();
+        self.refresh(&mut inner);
+        inner.scans.get(id).cloned()
     }
 
     /// Newest first.
     pub fn list(&self) -> Vec<Scan> {
-        self.lock().scans.values().rev().cloned().collect()
+        let mut inner = self.lock();
+        self.refresh(&mut inner);
+        inner.scans.values().rev().cloned().collect()
     }
 
     pub fn result(&self, id: &str) -> io::Result<ScanResult> {

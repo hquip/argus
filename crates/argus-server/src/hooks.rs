@@ -2,8 +2,9 @@
 
 use crate::auth::AuditDetail;
 use crate::db::Kind;
+use crate::pipeline::Input;
 use crate::store::{Scan, ScanState, Status};
-use crate::{bad, projects, submit, ApiError, ApiResult, App, Input, Shared};
+use crate::{bad, projects, submit, ApiError, ApiResult, App, Shared};
 use argus_engine::Severity;
 use axum::body::Bytes;
 use axum::extract::{Extension, State};
@@ -334,7 +335,8 @@ async fn receive(
     let detail = reference.clone().unwrap_or_default();
     app.db
         .audit_append("webhook", "scan.create", &project, &detail)?;
-    submit(&app, project, "git", Input::Git(url, reference))
+    let input = Input::Git(url, reference);
+    submit(&app, project, "git", input, Default::default())
 }
 
 pub(crate) fn routes() -> Router<Shared> {

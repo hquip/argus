@@ -28,7 +28,13 @@ function NewScan({ meta, onClose }: { meta?: Meta; onClose: () => void }) {
   const [file, setFile] = useState<File>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const ready = source === "demo" || (source === "upload" ? !!file : !!value.trim());
+  const [incremental, setIncremental] = useState(false);
+  const [base, setBase] = useState("");
+  const [head, setHead] = useState("");
+  const [diffOnly, setDiffOnly] = useState(false);
+  const diffable = source === "git" || source === "path";
+  const range = diffable && incremental ? { base_ref: base.trim(), head_ref: source === "git" && head.trim() ? head.trim() : undefined, diff_only: diffOnly } : undefined;
+  const ready = (source === "demo" || (source === "upload" ? !!file : !!value.trim())) && (!range || !!range.base_ref);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -36,7 +42,7 @@ function NewScan({ meta, onClose }: { meta?: Meta; onClose: () => void }) {
     setBusy(true);
     setError("");
     try {
-      const scan: Scan = source === "upload" ? await api.upload(file!) : await api.create(source, value);
+      const scan: Scan = source === "upload" ? await api.upload(file!) : await api.create(source, value, range);
       onClose();
       location.hash = `#/scans/${scan.id}`;
     } catch (err) {
@@ -64,7 +70,7 @@ function NewScan({ meta, onClose }: { meta?: Meta; onClose: () => void }) {
           <label className="field">
             仓库地址
             <input autoFocus value={value} onChange={(e) => setValue(e.target.value)} placeholder="https://github.com/org/repo.git" />
-            <small>浅克隆默认分支。私有仓库请使用本机已配置好的 SSH 凭据。</small>
+            <small>{incremental ? "克隆完整历史以便对比。" : "浅克隆默认分支。"}私有仓库请使用本机已配置好的 SSH 凭据。</small>
           </label>
         )}
         {source === "path" && (
@@ -91,6 +97,35 @@ function NewScan({ meta, onClose }: { meta?: Meta; onClose: () => void }) {
         )}
         {source === "demo" && (
           <div className="note">内置一个故意包含漏洞的示例项目（Go、Java、Python、TypeScript、PHP、C/C++、C#、Rust、Kotlin），用来快速体验。</div>
+        )}
+        {diffable && (
+          <fieldset className="incremental">
+            <label className="check">
+              <input type="checkbox" checked={incremental} onChange={(e) => setIncremental(e.target.checked)} />
+              增量扫描 <span className="muted">只分析 Git 变更及调用到它的文件</span>
+            </label>
+            {incremental && (
+              <>
+                <div className="refs">
+                  <label className="field">
+                    对比基线（分支或提交）
+                    <input value={base} onChange={(e) => setBase(e.target.value)} placeholder="main" />
+                  </label>
+                  {source === "git" && (
+                    <label className="field">
+                      目标分支（可选）
+                      <input value={head} onChange={(e) => setHead(e.target.value)} placeholder="默认分支" />
+                    </label>
+                  )}
+                </div>
+                <label className="check">
+                  <input type="checkbox" checked={diffOnly} onChange={(e) => setDiffOnly(e.target.checked)} />
+                  仅报告由变更引入或影响的问题
+                </label>
+                {source === "path" && <small className="muted">比较工作区（含未提交与未跟踪的文件）与基线的合并基点。</small>}
+              </>
+            )}
+          </fieldset>
         )}
         {error && <div className="alert">{error}</div>}
         <footer>

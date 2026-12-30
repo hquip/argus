@@ -634,6 +634,7 @@ pub fn scan(
                 reachability: Some(d.reachability),
                 evidence: d.evidence.clone(),
                 call_chain: d.call_chain.clone(),
+                incremental: false,
             });
         }
     }

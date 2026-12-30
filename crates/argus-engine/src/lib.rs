@@ -1,6 +1,7 @@
 //! Argus analysis engine: taint tracking, pattern rules, secret detection and SCA.
 
 pub mod bench;
+mod diff;
 mod iac;
 mod ir;
 mod lower;
@@ -19,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
 
+pub use diff::{git_changes, valid_ref, Changes, Incremental};
 pub use rules::{
     builtin as builtin_rules, dry_run, dry_run_builtin, parse_rule, RuleInfo, RuleKind, RuleSet,
     RuleSpec,
@@ -103,6 +105,9 @@ pub struct Finding {
     pub evidence: Vec<Evidence>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub call_chain: Vec<Evidence>,
+    /// Incremental scans only: the diff introduced or affects this finding.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incremental: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -123,6 +128,11 @@ pub struct ScanResult {
     pub warnings: Vec<String>,
     /// Redacted contents of files that findings point into.
     pub files: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incremental: Option<Incremental>,
+    /// Redacted contents of every file read, when a snapshot was asked for.
+    #[serde(skip)]
+    pub snapshot: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -130,6 +140,17 @@ pub struct Options {
     /// Query api.osv.dev with dependency names and versions.
     pub online: bool,
     pub rules: RuleSet,
+    /// Report only what these changes can affect.
+    pub changes: Option<Changes>,
+    /// With `changes`: drop findings the diff does not introduce or affect.
+    pub diff_only: bool,
+    /// Return redacted copies of all files in [`ScanResult::snapshot`].
+    pub snapshot: bool,
+}
+
+/// The files a scan of `root` would read.
+pub fn source_files(root: &Path) -> Vec<(String, String)> {
+    collect(root, &mut Stats::default(), &mut Vec::new())
 }
 
 /// Reads scannable text files under `root`. Symlinks are never followed.
@@ -282,6 +303,7 @@ fn taint_findings(files: &[(String, String)], rules: &RuleSet) -> (Vec<Finding>,
                 reachability: None,
                 evidence: vec![],
                 call_chain: vec![],
+                incremental: false,
             };
             if let Some(spec) = spec {
                 finding.rule_id = spec.id.clone();
@@ -338,6 +360,7 @@ fn constant_findings(
                 reachability: None,
                 evidence: vec![],
                 call_chain: vec![],
+                incremental: false,
             });
         }
     }
@@ -429,6 +452,13 @@ pub fn scan(root: &Path, options: Options) -> std::io::Result<ScanResult> {
     }
     findings.sort_by(|a, b| (a.severity, &a.file, a.line).cmp(&(b.severity, &b.file, b.line)));
     fingerprint(&mut findings);
+    // after fingerprinting, so that identities match those of a full scan
+    if let Some(changes) = &options.changes {
+        let mut scope = diff::scope(changes, &program);
+        scope.diff_only = options.diff_only;
+        diff::select(&mut findings, changes, &scope);
+        result.incremental = Some(scope);
+    }
 
     let wanted: BTreeSet<&str> = findings
         .iter()
@@ -455,6 +485,12 @@ pub fn scan(root: &Path, options: Options) -> std::io::Result<ScanResult> {
             let mut text = text.clone();
             redacted.apply(&mut text);
             result.files.insert(path.clone(), text);
+        }
+    }
+    if options.snapshot {
+        result.snapshot = files.clone();
+        for (_, text) in &mut result.snapshot {
+            redacted.apply(text);
         }
     }
     for d in &mut result.dependencies {

@@ -36,6 +36,7 @@ fn open(data: &Path, sources: &Path, auth: bool, database_url: Option<String>) -
         online: false,
         database_url,
         auth,
+        cluster: Default::default(),
     })
     .unwrap()
 }

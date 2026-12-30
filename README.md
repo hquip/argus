@@ -1,6 +1,6 @@
 # Argus 代码审计平台
 
-单一 Rust 二进制：分析引擎、HTTP API、Web 控制台和 CLI。无需数据库，运行时无需 Node.js。
+单一 Rust 二进制：分析引擎、HTTP API、Web 控制台和 CLI。无需数据库，运行时无需 Node.js；需要时可加 `argus-worker` 分布式执行。
 
 ## 启动
 
@@ -26,6 +26,7 @@ argus scan path/to/project
 argus scan path/to/project --format sarif -o argus.sarif --fail-on high   # CI 门禁
 argus scan path/to/project --sbom-cdx bom.cdx.json --sbom-spdx bom.spdx.json
 argus benchmark path/to/BenchmarkJava --split even                        # 引擎打分
+argus scan . --incremental --base main [--diff-only]                      # 增量扫描
 ```
 
 ## 能力
@@ -99,13 +100,39 @@ pattern 规则用 `pattern`（逐行正则）和可选的 `pattern-not`。
 - **Git Webhook**：`POST /api/webhooks/git`。GitHub 校验 `X-Hub-Signature-256`，GitLab 校验 `X-Gitlab-Token`；外部访问的域名需用 `--allow-host` 放行。结果不会回写到 GitHub / GitLab。
 - **Docker Compose**（含 PostgreSQL）：`docker compose up --build`（定义在 `deploy/docker-compose.yml`）。
 
-PostgreSQL 连接暂不支持 TLS；同一数据库只支持一个 Argus 实例；切换存储不会迁移已有数据。
+PostgreSQL 连接暂不支持 TLS；同一数据库只支持一个 Argus 服务端（Worker 可以有多个）；切换存储不会迁移已有数据。
+
+## 增量扫描
+
+CLI 用 `--incremental --base <ref>`，API 在 `POST /api/scans` 里传 `base_ref`（别名 `base_commit`）、`head_ref`（仅 Git 仓库）、
+`diff_only`，界面在「新建扫描」里勾选。以基线与目标的合并基点做对比；本地目录比较工作区，包含未提交和未跟踪的文件。
+扫描范围是变更文件和直接或间接调用到它们的文件，标记「增量」的问题由本次变更引入或影响；`diff_only` 只保留这些。
+解析和调用图仍覆盖整个项目，所以节省的时间有限。上传的压缩包不支持增量扫描；增量扫描不能设为基线。
+
+## 分布式部署
+
+```bash
+docker compose -f deploy/docker-compose.distributed.yml up --build --scale argus-worker=3
+```
+
+| 环境变量 | 作用 |
+| --- | --- |
+| `NATS_URL` | 设置后 `argus serve` 只投递任务（JetStream），由 `argus-worker` 执行；不设置则进程内执行 |
+| `ARGUS_NATS_PREFIX` | 流名前缀，默认 `argus` |
+| `ARGUS_WORKER_CONCURRENCY` / `ARGUS_WORKER_ID` | 每个 Worker 的并发数（默认 2）和名称 |
+| `S3_BUCKET`、`S3_ENDPOINT`、`S3_ACCESS_KEY`、`S3_SECRET_KEY`、`S3_REGION` | 源码快照存到 S3 兼容存储；不设置 `S3_BUCKET` 则存数据目录 |
+
+- Worker 与服务端必须使用同一个 `DATABASE_URL` 和 `S3_*`；不用数据库和 S3 时须共享同一数据目录。
+- Worker 崩溃后任务约 1 分钟后重新投递，最多执行 3 次；收到 SIGTERM 后做完手头的扫描再退出。
+- `GET /api/health`（无需登录）给出存活状态，`GET /api/workers` 给出节点与队列，界面在「设置 → 运行状态」。
+- 源码快照中识别出的密钥已打码，删除扫描时一并删除。排队中的任务输入（上传包、本地目录打包）是原始内容，完成后删除；
+  带凭据的 Git 地址会留在 NATS 队列里直到任务确认。NATS、对象存储都应只在内网开放。
 
 ## 局限（第一版）
 
 污点分析基于语法树和函数摘要，类型推断与框架建模都是有限的，会有漏报和误报；依赖漏洞的离线数据很有限；
 PHP、C/C++、C#、Rust、Kotlin 共用一套简化的语法降级：不展开 C 宏，不跟踪指针别名、C++ 模板和运算符重载；
-暂无增量扫描和 CI 集成插件。
+暂无 CI 集成插件。
 
 ## 开发
 

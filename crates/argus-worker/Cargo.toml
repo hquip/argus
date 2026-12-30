@@ -1,0 +1,9 @@
+[package]
+name = "argus-worker"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+argus-server = { version = "0.1.0", path = "../argus-server" }
+clap = { version = "4", features = ["derive", "env"] }
+tokio = { version = "1.55.1", features = ["full"] }

@@ -70,6 +70,15 @@ impl Registry {
         Ok(())
     }
 
+    /// Custom rules and switched off ids, in a form that can travel to a worker.
+    pub fn export(&self) -> (Vec<String>, Vec<String>) {
+        let saved = self.lock();
+        (
+            saved.custom.values().cloned().collect(),
+            saved.disabled.iter().cloned().collect(),
+        )
+    }
+
     pub fn rule_set(&self) -> RuleSet {
         let saved = self.lock();
         RuleSet {
