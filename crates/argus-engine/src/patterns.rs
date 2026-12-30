@@ -1,5 +1,6 @@
 //! Line-oriented pattern rules for risky constructs that need no data flow.
 
+use crate::cache::Cache;
 use crate::ir::Lang;
 use crate::rules::{RuleKind, RuleSpec, DOCKERFILE, FILE_GROUPS};
 use crate::secrets::MINIFIED_LINE;
@@ -82,7 +83,11 @@ fn finding(rule: &RuleSpec, path: &str, line: usize, text: &str) -> Finding {
 }
 
 /// Matches the built-in pattern rules and the given user-defined ones.
-pub fn scan(files: &[(String, String)], custom: &[RuleSpec]) -> Vec<Finding> {
+pub fn scan(
+    files: &[(String, String)],
+    custom: &[RuleSpec],
+    cache: Option<&Cache>,
+) -> Vec<Finding> {
     let regex = |p: &Option<String>| p.as_deref().and_then(|p| compile(p).ok());
     let compiled: Vec<_> = builtin()
         .iter()
@@ -98,7 +103,20 @@ pub fn scan(files: &[(String, String)], custom: &[RuleSpec]) -> Vec<Finding> {
         .filter_map(|r| Some((r, r.semgrep.as_ref()?)))
         .collect();
     let mut out = Vec::new();
+    let custom = cache.and_then(|_| serde_json::to_string(custom).ok());
     for (path, text) in files {
+        let entry = cache.zip(custom.as_ref()).map(|(cache, custom)| {
+            let key = cache.key([path.as_bytes(), text.as_bytes(), custom.as_bytes()]);
+            (cache, key)
+        });
+        if let Some(found) = entry
+            .as_ref()
+            .and_then(|(c, k)| c.get::<Vec<Finding>>("patterns", k))
+        {
+            out.extend(found);
+            continue;
+        }
+        let start = out.len();
         let rules: Vec<_> = compiled
             .iter()
             .filter(|(r, _, [_, only, unless])| {
@@ -118,14 +136,12 @@ pub fn scan(files: &[(String, String)], custom: &[RuleSpec]) -> Vec<Finding> {
                 }
             }
         }
-        if rules.is_empty() {
-            continue;
-        }
         let script = path.ends_with(".js") || path.ends_with(".css");
         let mut recent = [""; 3];
         // an instance that only writes YAML parses nothing
         let dumps_only = text.contains(".dump") && !text.contains(".load");
-        for (i, line) in text.lines().enumerate() {
+        let lines = (!rules.is_empty()).then(|| text.lines().enumerate());
+        for (i, line) in lines.into_iter().flatten() {
             // a minified bundle is build output, not source
             if is_comment(path, line) || (script && line.len() > MINIFIED_LINE) {
                 continue;
@@ -141,6 +157,9 @@ pub fn scan(files: &[(String, String)], custom: &[RuleSpec]) -> Vec<Finding> {
                     out.push(finding(rule, path, i + 1, line));
                 }
             }
+        }
+        if let Some((cache, key)) = &entry {
+            cache.put("patterns", key, &out[start..].to_vec());
         }
     }
     out

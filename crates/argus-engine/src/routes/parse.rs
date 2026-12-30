@@ -3,7 +3,9 @@
 use crate::lower;
 use tree_sitter::{Node, Parser};
 
-#[derive(Debug)]
+use crate::cache::Cache;
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Def {
     pub name: String,
     /// The enclosing class or impl, empty at top level.
@@ -45,6 +47,26 @@ const CLASSES: [&str; 4] = [
 ];
 
 impl<'a> Source<'a> {
+    pub fn cached(path: &'a str, text: &str, cache: Option<&Cache>) -> Option<Source<'a>> {
+        let Some(cache) = cache else {
+            return Source::parse(path, text);
+        };
+        lower::grammar(path)?;
+        let key = cache.key([path.as_bytes(), text.as_bytes()]);
+        if let Some((code, mask, funcs, classes)) = cache.get("routes", &key) {
+            return Some(Source {
+                path,
+                code,
+                mask,
+                funcs,
+                classes,
+            });
+        }
+        let s = Source::parse(path, text)?;
+        cache.put("routes", &key, &(&s.code, &s.mask, &s.funcs, &s.classes));
+        Some(s)
+    }
+
     pub fn parse(path: &'a str, text: &str) -> Option<Source<'a>> {
         let grammar = lower::grammar(path)?;
         let mut parser = Parser::new();

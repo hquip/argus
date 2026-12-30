@@ -1,6 +1,7 @@
 //! Joins MyBatis XML statements to the mapper interfaces that run them: each
 //! `${x}` becomes a SQL sink inside a method of the interface, located in the XML.
 
+use crate::cache::Cache;
 use crate::ir::{Call, Expr, Func, Lang, Module, Stmt};
 use regex::Regex;
 use std::collections::HashMap;
@@ -9,10 +10,25 @@ use std::collections::HashMap;
 pub fn program<'a>(
     files: &'a [(String, String)],
     props: &HashMap<String, String>,
+    cache: Option<&Cache>,
+    reused: &mut usize,
 ) -> Vec<(Module, &'a str)> {
+    // constants from `.properties` are folded into the IR
+    let constants = cache.map(|_| {
+        let mut entries: Vec<_> = props.iter().collect();
+        entries.sort();
+        crate::cache::digest(
+            entries
+                .iter()
+                .flat_map(|(k, v)| [k.as_bytes(), v.as_bytes()]),
+        )
+    });
     let mut modules: Vec<_> = files
         .iter()
-        .filter_map(|(path, text)| super::lower(path, text, props).map(|m| (m, text.as_str())))
+        .filter_map(|(path, text)| {
+            let module = lowered(path, text, props, &constants, cache, reused)?;
+            Some((module, text.as_str()))
+        })
         .collect();
     let mappers: Vec<_> = files
         .iter()
@@ -21,6 +37,28 @@ pub fn program<'a>(
         .collect();
     modules.extend(mappers);
     modules
+}
+
+fn lowered(
+    path: &str,
+    text: &str,
+    props: &HashMap<String, String>,
+    constants: &Option<String>,
+    cache: Option<&Cache>,
+    reused: &mut usize,
+) -> Option<Module> {
+    let (Some(cache), Some(constants)) = (cache, constants) else {
+        return super::lower(path, text, props);
+    };
+    super::language_of(path)?;
+    let key = cache.key([path.as_bytes(), text.as_bytes(), constants.as_bytes()]);
+    if let Some(module) = cache.get("ir", &key) {
+        *reused += 1;
+        return Some(module);
+    }
+    let module = super::lower(path, text, props)?;
+    cache.put("ir", &key, &module);
+    Some(module)
 }
 
 fn without_comments(xml: &str) -> String {

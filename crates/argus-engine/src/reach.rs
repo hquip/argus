@@ -8,7 +8,7 @@ use crate::lower;
 use crate::patterns::is_comment;
 use crate::sca::{Dependency, Evidence, Reachability};
 use crate::taint::{catalog, CallGraph, FuncId};
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::collections::{HashMap, VecDeque};
@@ -369,6 +369,14 @@ pub fn analyze(deps: &mut [Dependency], files: &[(String, String)], program: &Pr
         let Ok(pattern) = Regex::new(&probe.pattern) else {
             continue;
         };
+        // skips whole files quickly: matches wherever a single line could
+        let Ok(anywhere) = RegexBuilder::new(&probe.pattern)
+            .multi_line(true)
+            .crlf(true)
+            .build()
+        else {
+            continue;
+        };
         // only code belonging to the manifest's project counts
         let root = parent(&d.manifest);
         let mut searched = false;
@@ -384,6 +392,9 @@ pub fn analyze(deps: &mut [Dependency], files: &[(String, String)], program: &Pr
                 continue;
             }
             searched = true;
+            if !anywhere.is_match(text) {
+                continue;
+            }
             let found = text
                 .lines()
                 .enumerate()

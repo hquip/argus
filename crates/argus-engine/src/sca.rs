@@ -585,6 +585,7 @@ pub fn scan(
     osv_db: Option<&Path>,
     warnings: &mut Vec<String>,
     program: &reach::Program,
+    project: &crate::Project,
 ) -> (Vec<Dependency>, Vec<Finding>) {
     let mut deps = parse(files);
     if deps.len() > MAX_DEPENDENCIES {
@@ -593,7 +594,15 @@ pub fn scan(
         ));
         deps.truncate(MAX_DEPENDENCIES);
     }
-    reach::analyze(&mut deps, files, program);
+    match project.as_ref().and_then(|(c, k)| c.get("reach", k)) {
+        Some(analyzed) => deps = analyzed,
+        None => {
+            reach::analyze(&mut deps, files, program);
+            if let Some((cache, key)) = project {
+                cache.put("reach", key, &deps);
+            }
+        }
+    }
     licenses(&mut deps, files);
     if deps.is_empty() {
         return (deps, vec![]);

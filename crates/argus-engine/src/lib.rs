@@ -2,6 +2,7 @@
 
 pub mod airgap;
 pub mod bench;
+pub mod cache;
 pub mod callgraph;
 pub mod cpg;
 pub mod debug;
@@ -139,6 +140,9 @@ pub struct Stats {
     /// Lines of analysed source per language.
     pub languages: BTreeMap<String, usize>,
     pub skipped: usize,
+    /// Files whose lowered code came from the cache.
+    #[serde(default)]
+    pub cached_files: usize,
     pub duration_ms: u64,
 }
 
@@ -182,6 +186,8 @@ pub struct Options {
     pub prune_infeasible: bool,
     /// Also report findings in test code and copied front-end libraries.
     pub all_code: bool,
+    /// Reuse results for unchanged files across scans, kept in this directory.
+    pub cache: Option<std::path::PathBuf>,
 }
 
 /// The files a scan of `root` would read.
@@ -369,12 +375,40 @@ fn local_go_imports(modules: &mut [crate::ir::Module], files: &[(String, String)
     }
 }
 
-fn taint_findings(files: &[(String, String)], rules: &RuleSet) -> (Vec<Finding>, reach::Program) {
+/// The cache and the key for what the cross-file analyses depend on: every
+/// file, in order, and the rules.
+type Project<'a> = Option<(&'a cache::Cache, String)>;
+
+fn project<'a>(
+    cache: Option<&'a cache::Cache>,
+    files: &[(String, String)],
+    rules: &RuleSet,
+) -> Project<'a> {
+    let cache = cache?;
+    let mut disabled: Vec<&String> = rules.disabled.iter().collect();
+    disabled.sort();
+    let rules = serde_json::to_string(&(&rules.custom, disabled)).ok()?;
+    let parts = files.iter().flat_map(|(p, t)| [p.as_bytes(), t.as_bytes()]);
+    let key = cache.key(std::iter::once(rules.as_bytes()).chain(parts));
+    Some((cache, key))
+}
+
+fn taint_findings(
+    files: &[(String, String)],
+    rules: &RuleSet,
+    cache: Option<&cache::Cache>,
+    project: &Project,
+    reused: &mut usize,
+) -> (Vec<Finding>, reach::Program) {
     let props = properties(files);
-    let modules = lower::mybatis::program(files, &props);
+    let modules = lower::mybatis::program(files, &props, cache, reused);
     let lines: Vec<Vec<&str>> = modules.iter().map(|(_, t)| t.lines().collect()).collect();
     let mut modules: Vec<_> = modules.into_iter().map(|(m, _)| m).collect();
     local_go_imports(&mut modules, files);
+    lower::helpers::apply(&mut modules);
+    if let Some((findings, graph)) = project.as_ref().and_then(|(c, k)| c.get("taint", k)) {
+        return (findings, reach::Program { modules, graph });
+    }
     let (extra, custom) = rules::taint_extra(rules);
     let analysis = taint::analyze(&modules, extra);
     let findings = analysis
@@ -436,12 +470,30 @@ fn taint_findings(files: &[(String, String)], rules: &RuleSet) -> (Vec<Finding>,
             }
             Some(finding)
         })
-        .collect();
+        .collect::<Vec<_>>();
+    if let Some((cache, key)) = project {
+        cache.put("taint", key, &(&findings, &analysis.graph));
+    }
     let program = reach::Program {
         modules,
         graph: analysis.graph,
     };
     (findings, program)
+}
+
+fn idor_findings(
+    files: &[(String, String)],
+    cache: Option<&cache::Cache>,
+    project: &Project,
+) -> Vec<Finding> {
+    if let Some(found) = project.as_ref().and_then(|(c, k)| c.get("idor", k)) {
+        return found;
+    }
+    let found = routes::idor::scan(files, cache);
+    if let Some((cache, key)) = project {
+        cache.put("idor", key, &found);
+    }
+    found
 }
 
 /// Weak algorithms named through a constant, which the line patterns cannot see.
@@ -542,9 +594,21 @@ pub fn scan(root: &Path, options: Options) -> std::io::Result<ScanResult> {
     }
 
     let rules = &options.rules;
-    let (mut findings, program) = taint_findings(&files, rules);
-    findings.extend(patterns::scan(&files, &rules.custom));
-    findings.extend(routes::idor::scan(&files));
+    let cache = options.cache.as_deref().and_then(|dir| {
+        let cache = cache::Cache::open(dir);
+        if cache.is_none() {
+            result
+                .warnings
+                .push(format!("无法使用缓存目录 {}", dir.display()));
+        }
+        cache
+    });
+    let cache = cache.as_ref();
+    let project = project(cache, &files, rules);
+    let reused = &mut result.stats.cached_files;
+    let (mut findings, program) = taint_findings(&files, rules, cache, &project, reused);
+    findings.extend(patterns::scan(&files, &rules.custom, cache));
+    findings.extend(idor_findings(&files, cache, &project));
     findings.extend(constant_findings(&program, &files, &findings));
     let (secret_findings, mut redacted) = secrets::scan(&files);
     let (iac_findings, literals) = iac::scan(&files);
@@ -557,6 +621,7 @@ pub fn scan(root: &Path, options: Options) -> std::io::Result<ScanResult> {
         options.osv_db.as_deref(),
         &mut result.warnings,
         &program,
+        &project,
     );
     result.dependencies = dependencies;
     findings.extend(dependency_findings);

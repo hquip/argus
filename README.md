@@ -42,7 +42,17 @@ argus osv sync --output osv.db [--ecosystems npm,PyPI,Go]                 # 联�
 argus osv import --from ./dumps --output osv.db                           # 从 OSV zip/JSON 转储生成
 argus osv status --db osv.db
 argus scan path/to/project --offline --osv-db osv.db                      # 零网络依赖检测
+argus scan path/to/project --no-cache                                     # 不读写扫描缓存
 ```
+
+### 扫描缓存
+
+`scan` 与服务端默认在本机缓存分析结果，重复扫描只重做输入发生变化的部分，不联网。目录依次取 `ARGUS_CACHE_DIR`、`$XDG_CACHE_HOME/argus`、`~/.cache/argus`；`--no-cache` 或 `ARGUS_NO_CACHE=1` 关闭。
+
+- 按文件内容 SHA-256 缓存：语法解析后的中间表示、路由解析结果、模式规则命中。
+- 污点、越权和依赖可达性是跨文件分析，只有全部文件和规则都未变化时才复用；改动任意一个文件，这几步会整体重算。
+- 二进制更新后旧条目不再使用；超过 30 天的条目和超出 2 GB 的部分会被清理。百万行级项目约占 260 MB。
+- 缓存含源码片段（可能包括尚未脱敏的密钥），Unix 上仅属主可读写。能写该目录的人可以篡改扫描结果，不要放在共享可写位置。
 
 ## 能力
 

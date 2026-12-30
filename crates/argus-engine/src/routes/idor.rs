@@ -3,6 +3,7 @@
 
 use super::parse::{find, short, stem, Def, Source};
 use super::{declared, security, Route};
+use crate::cache::Cache;
 use crate::{Category, Evidence, Finding, Severity, TraceStep};
 use regex::Regex;
 use std::collections::{BTreeSet, HashSet};
@@ -391,10 +392,10 @@ fn entry_values(p: &Patterns, route: &Route, path: &str, def: &Def) -> BTreeSet<
     out
 }
 
-pub fn scan(files: &[(String, String)]) -> Vec<Finding> {
+pub fn scan(files: &[(String, String)], cache: Option<&Cache>) -> Vec<Finding> {
     let sources: Vec<Source> = files
         .iter()
-        .filter_map(|(path, text)| Source::parse(path, text))
+        .filter_map(|(path, text)| Source::cached(path, text, cache))
         .collect();
     let p = Patterns::new();
     let mut out: Vec<Finding> = Vec::new();

@@ -11,6 +11,9 @@ struct Cli {
     /// 严格离线模式：不访问任何公网主机，依赖比对只用本地漏洞库
     #[arg(long, global = true, env = "ARGUS_AIRGAP", value_parser = clap::builder::FalseyValueParser::new())]
     airgap: bool,
+    /// 不读写扫描缓存（缓存目录默认 ~/.cache/argus，可用 ARGUS_CACHE_DIR 指定）
+    #[arg(long, global = true, env = "ARGUS_NO_CACHE", value_parser = clap::builder::FalseyValueParser::new())]
+    no_cache: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -432,6 +435,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     diff_only,
                     prune_infeasible,
                     all_code,
+                    cache: argus_engine::cache::default_dir(),
                     ..Default::default()
                 },
             )?;
@@ -468,6 +472,12 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn std::error::Error>> {
                         result.stats.lines,
                         result.stats.duration_ms
                     ));
+                    if result.stats.cached_files > 0 {
+                        out.push_str(&format!(
+                            "\n复用缓存: {} 个文件未重新解析",
+                            result.stats.cached_files
+                        ));
+                    }
                     if let Some(tool) = &result.decompiler_used {
                         out.push_str(&format!(
                             "\n反编译源码: {} 个 class（{tool}），行号与原始源码不一致",
@@ -597,6 +607,9 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     if cli.airgap {
         argus_engine::airgap::enable();
+    }
+    if cli.no_cache {
+        argus_engine::cache::disable();
     }
     run(cli.command).unwrap_or_else(|e| {
         eprintln!("error: {e}");

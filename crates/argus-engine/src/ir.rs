@@ -1,8 +1,9 @@
 //! Language-independent intermediate representation consumed by the taint engine.
 
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{HashMap, HashSet};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Lang {
     Go,
     Java,
@@ -77,7 +78,7 @@ impl Lang {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Expr {
     Ident(String),
     Field(Box<Expr>, String),
@@ -95,7 +96,7 @@ pub enum Expr {
     Closure(Box<Func>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Call {
     pub recv: Option<Expr>,
     pub name: String,
@@ -104,7 +105,7 @@ pub struct Call {
     pub is_new: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Stmt {
     Assign {
         targets: Vec<Expr>,
@@ -131,7 +132,7 @@ pub enum Stmt {
     },
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Param {
     pub name: String,
     pub ty: Option<String>,
@@ -140,7 +141,7 @@ pub struct Param {
     pub line: usize,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Func {
     pub name: String,
     pub class: Option<String>,
@@ -152,7 +153,7 @@ pub struct Func {
     pub entry: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Module {
     pub path: String,
     pub lang: Lang,
@@ -162,13 +163,30 @@ pub struct Module {
     /// Methods declared without a body; calls to them stay external.
     pub declarations: Vec<Func>,
     /// (class, field) -> declared type.
+    #[serde(with = "crate::cache::pairs")]
     pub fields: HashMap<(String, String), String>,
     /// class -> implemented interfaces / base classes.
     pub supertypes: HashMap<String, Vec<String>>,
     /// Classes a Spring container instantiates and injects.
     pub beans: HashSet<String>,
     /// (mapper class, method) -> (`@Param` name, parameter).
+    #[serde(with = "crate::cache::pairs")]
     pub sql_aliases: HashMap<(String, String), Vec<(String, String)>>,
     /// Weak algorithms chosen through a constant: (line, pattern rule id).
+    #[serde(deserialize_with = "rule_ids")]
     pub weak: Vec<(usize, &'static str)>,
+}
+
+/// Weak entries name a built-in pattern rule.
+fn rule_ids<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<(usize, &'static str)>, D::Error> {
+    Vec::<(usize, String)>::deserialize(d)?
+        .into_iter()
+        .map(|(line, id)| {
+            crate::patterns::builtin()
+                .iter()
+                .find(|r| r.id == id)
+                .map(|r| (line, r.id.as_str()))
+                .ok_or_else(|| serde::de::Error::custom("unknown rule"))
+        })
+        .collect()
 }

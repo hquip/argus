@@ -140,6 +140,7 @@ impl<'a> Engine<'a> {
             summary: Summary::default(),
             constructing: None,
             built: Vec::new(),
+            derived: Default::default(),
         };
         if let Some(r) = &mut self.recorder {
             r.stack.push((id.0, title(func), func.line));

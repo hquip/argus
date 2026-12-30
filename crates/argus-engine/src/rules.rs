@@ -443,13 +443,13 @@ pub fn dry_run(spec: &RuleSpec, language: &str, code: &str) -> Result<Vec<Findin
         RuleKind::Iac => iac::scan(&files).0,
         _ if spec.id.starts_with("custom/") || spec.semgrep.is_some() => {
             rules.custom.push(spec.clone());
-            let mut out = patterns::scan(&files, &rules.custom);
-            out.extend(crate::taint_findings(&files, &rules).0);
+            let mut out = patterns::scan(&files, &rules.custom, None);
+            out.extend(crate::taint_findings(&files, &rules, None, &None, &mut 0).0);
             out
         }
         _ => {
-            let mut out = patterns::scan(&files, &[]);
-            out.extend(crate::taint_findings(&files, &rules).0);
+            let mut out = patterns::scan(&files, &[], None);
+            out.extend(crate::taint_findings(&files, &rules, None, &None, &mut 0).0);
             out
         }
     };

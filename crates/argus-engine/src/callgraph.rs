@@ -54,7 +54,7 @@ pub struct Chain {
 impl Graph {
     pub fn new(files: &[(String, String)]) -> Graph {
         let props = crate::properties(files);
-        let modules: Vec<_> = lower::mybatis::program(files, &props)
+        let modules: Vec<_> = lower::mybatis::program(files, &props, None, &mut 0)
             .into_iter()
             .map(|(module, _)| module)
             .collect();

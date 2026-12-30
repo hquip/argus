@@ -4,6 +4,7 @@ mod clike;
 mod fold;
 mod go;
 mod guard;
+pub mod helpers;
 mod java;
 mod java_const;
 mod js;

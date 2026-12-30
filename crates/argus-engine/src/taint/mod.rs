@@ -219,9 +219,10 @@ pub type FuncId = (usize, usize);
 type FieldKey = (Lang, String, String);
 
 /// Who calls whom, for reachability analysis.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct CallGraph {
     /// caller -> (callee, call line)
+    #[serde(with = "crate::cache::pairs")]
     pub edges: BTreeMap<FuncId, BTreeSet<(FuncId, usize)>>,
     /// Edges to callbacks matched by name alone: (caller, callee, line).
     pub guessed: BTreeSet<(FuncId, FuncId, usize)>,
@@ -353,6 +354,9 @@ struct Frame<'a> {
     /// stored in it.
     constructing: Option<String>,
     built: Vec<(String, Val)>,
+    /// A variable computed from another to be checked in its place:
+    /// (source, what a check of it may say about the source).
+    derived: HashMap<String, (String, u64)>,
 }
 
 /// A data-flow question asked in place of the built-in sources and sinks.
@@ -512,6 +516,7 @@ impl<'a> Engine<'a> {
             summary: Summary::default(),
             constructing: None,
             built: Vec::new(),
+            derived: HashMap::new(),
         };
         let mut state = State::default();
         for (i, p) in func.params.iter().enumerate() {
@@ -581,12 +586,24 @@ impl<'a> Engine<'a> {
                 mask,
                 needs_normalized,
             } => {
-                if let Some(val) = state.vars.get_mut(var) {
-                    for t in val {
-                        if !needs_normalized || t.cleared & NORMALIZED != 0 {
-                            t.cleared |= mask;
+                let (mut name, mut mask) = (var.as_str(), *mask);
+                let mut normalized = false;
+                // bounded, since `x = clean(x)` points at itself
+                for _ in 0..4 {
+                    if let Some(val) = state.vars.get_mut(name) {
+                        for t in val {
+                            if !needs_normalized || normalized || t.cleared & NORMALIZED != 0 {
+                                t.cleared |= mask;
+                            }
                         }
                     }
+                    let Some((source, limit)) = frame.derived.get(name).filter(|d| d.0 != name)
+                    else {
+                        break;
+                    };
+                    // a canonical form passes the check on to what it was made from
+                    normalized |= *limit == u64::MAX;
+                    (name, mask) = (source, mask & limit);
                 }
             }
             Stmt::Expr(e) => {
@@ -619,6 +636,14 @@ impl<'a> Engine<'a> {
                     }
                     _ => None,
                 };
+                // Go returns the error beside the value
+                if let ([Expr::Ident(name), ..], [value]) = (targets.as_slice(), values.as_slice())
+                {
+                    match derivation(value) {
+                        Some(from) => frame.derived.insert(name.clone(), from),
+                        None => frame.derived.remove(name),
+                    };
+                }
                 frame.constructing = fresh.clone();
                 frame.built.clear();
                 let vals: Vec<Val> = values.iter().map(|v| self.eval(frame, state, v)).collect();
@@ -892,6 +917,18 @@ impl<'a> Engine<'a> {
     }
 
     fn resolve(&self, frame: &Frame<'a>, state: &State, call: &Call) -> Vec<FuncId> {
+        let mut found = self.resolve_name(frame, state, call);
+        // Java picks the overload that takes this many arguments
+        if self.modules[frame.module].lang == Lang::Java {
+            let fits = |id: &FuncId| self.modules[id.0].funcs[id.1].params.len() == call.args.len();
+            if found.iter().any(fits) {
+                found.retain(fits);
+            }
+        }
+        found
+    }
+
+    fn resolve_name(&self, frame: &Frame<'a>, state: &State, call: &Call) -> Vec<FuncId> {
         let module = &self.modules[frame.module];
         let lang = module.lang;
         let func = |id: FuncId| &self.modules[id.0].funcs[id.1];
@@ -1262,10 +1299,15 @@ impl<'a> Engine<'a> {
     /// A variable's own taint plus whatever it holds under individual keys.
     fn whole(&self, state: &State, name: &str, mut val: Val) -> Val {
         let prefix = format!("{name}\0");
-        for (k, v) in &state.vars {
-            if k.starts_with(&prefix) {
-                merge(&mut val, v.clone());
-            }
+        let mut members: Vec<_> = state
+            .vars
+            .iter()
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .collect();
+        // the order decides which trace is reported
+        members.sort_unstable_by_key(|m| m.0);
+        for (_, v) in members {
+            merge(&mut val, v.clone());
         }
         for item in state.lists.get(name).into_iter().flatten() {
             merge(&mut val, item.clone());
@@ -1527,8 +1569,15 @@ impl<'a> Engine<'a> {
             Expr::Addr(v) => self.eval(frame, state, v),
             Expr::Union(parts) | Expr::List(parts) => {
                 let mut out = Val::new();
-                for p in parts {
-                    let v = self.eval(frame, state, p);
+                for (i, p) in parts.iter().enumerate() {
+                    let mut v = self.eval(frame, state, p);
+                    // a request path starts with `/`, so appended to something
+                    // it cannot choose the host; nor can what follows one
+                    if (i > 0 && is_request_path(p)) || parts[..i].iter().any(fixes_host) {
+                        for t in &mut v {
+                            t.cleared |= Vuln::Ssrf.bit() | Vuln::Redirect.bit();
+                        }
+                    }
                     merge(&mut out, v);
                 }
                 out
@@ -1983,6 +2032,68 @@ impl<'a> Engine<'a> {
 }
 
 /// Does a user-written name (`run` or `Db.run`) refer to this call?
+/// The variable a canonical path or a URL's host is computed from.
+fn derivation(value: &Expr) -> Option<(String, u64)> {
+    let Expr::Call(call) = value else {
+        return None;
+    };
+    let limit = match call.name.as_str() {
+        "normalize" | "getCanonicalPath" | "getCanonicalFile" | "toRealPath" | "toAbsolutePath"
+        | "realpath" | "abspath" | "Clean" => u64::MAX,
+        "getHost" | "Hostname" | "urlparse" | "urlsplit" | "URL" | "URI" | "create" | "Parse"
+        | "getByName" | "gethostbyname" | "ip_address" | "ParseIP" => {
+            Vuln::Ssrf.bit() | Vuln::Redirect.bit()
+        }
+        _ => return None,
+    };
+    fn root(e: &Expr) -> Option<&str> {
+        match e {
+            Expr::Ident(name) => Some(name),
+            Expr::Field(base, _) => root(base),
+            Expr::Call(c) => c
+                .args
+                .first()
+                .and_then(root)
+                .or_else(|| c.recv.as_ref().and_then(root)),
+            _ => None,
+        }
+    }
+    // `path.normalize(x)` names a package first, `x.normalize()` the value
+    let from = call
+        .args
+        .first()
+        .and_then(root)
+        .or_else(|| call.recv.as_ref().and_then(root))?;
+    Some((from.to_string(), limit))
+}
+
+/// Literal text after which a URL's host is already decided.
+fn fixes_host(e: &Expr) -> bool {
+    match e {
+        Expr::Lit(text) => {
+            let text = text.trim_matches(['"', '\'', '`']);
+            text.ends_with('?')
+                || text
+                    .split_once("://")
+                    .is_some_and(|(_, rest)| rest.len() > 1 && rest.contains('/'))
+        }
+        Expr::Union(parts) => parts.iter().any(fixes_host),
+        _ => false,
+    }
+}
+
+fn is_request_path(e: &Expr) -> bool {
+    match e {
+        Expr::Call(c) => matches!(
+            c.name.as_str(),
+            "getRequestURI" | "getServletPath" | "getPathInfo" | "getQueryString"
+        ),
+        // a call can be lowered together with what it reads directly
+        Expr::Union(parts) => parts.first().is_some_and(is_request_path),
+        _ => false,
+    }
+}
+
 fn names(path: &str, callee: &str, name: &str) -> bool {
     callee == name || path == name || path.ends_with(&format!(".{name}"))
 }
